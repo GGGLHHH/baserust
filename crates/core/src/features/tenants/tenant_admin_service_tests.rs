@@ -1,0 +1,551 @@
+//! [`TenantAdminService`] 的单元测试(内存 idm 仓储当假适配器)。`tenant_admin_service.rs` 用 `#[path]` 把本文件挂成它的
+//! `mod tests`(测试比产品代码还长;这样 `tenant_admin_service.rs` 仍是单文件的叶子模块)。
+
+use super::*;
+use crate::features::tenants::static_member_profiles::StaticMemberProfiles;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use idm::{
+    InMemoryMemberRepo, InMemoryRoleRepo, InMemorySessionRepo, InMemoryTenantRepo,
+    InMemoryUserRepo, NewRole, NewUser,
+};
+
+fn new_user<'fields>(username: &'fields str, email: Option<&'fields str>) -> NewUser<'fields> {
+    NewUser {
+        username,
+        email,
+        password_hash: "hash",
+    }
+}
+
+use crate::features::tenants::ports::{MemberSearchPage, MemberSearchRow};
+
+struct Env {
+    service: TenantAdminService,
+    users: Arc<InMemoryUserRepo>,
+    tenants: Arc<InMemoryTenantRepo>,
+    members: Arc<InMemoryMemberRepo>,
+    sessions: Arc<InMemorySessionRepo>,
+    roles: Arc<InMemoryRoleRepo>,
+}
+
+/// 内存装配:各 idm 仓储共享存储;角色目录 superadmin(平台)/ admin、user(租户)。
+async fn env_with(search: Option<Arc<dyn MemberSearchIndex>>) -> Env {
+    let users = InMemoryUserRepo::new();
+    let roles = InMemoryRoleRepo::new_shared_with(&users);
+    let sessions = InMemorySessionRepo::new_shared_with(&users);
+    let members = InMemoryMemberRepo::new_shared_with(&users);
+    let tenants = InMemoryTenantRepo::new_shared_with(&users);
+    for role in RoleName::ALL {
+        roles
+            .upsert(
+                NewRole {
+                    name: role.as_str(),
+                    display_name: role.display_name(),
+                    scope: role.scope(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    let users = Arc::new(users);
+    let tenants = Arc::new(tenants);
+    let members = Arc::new(members);
+    let sessions = Arc::new(sessions);
+    let roles = Arc::new(roles);
+    let service = TenantAdminService::new(
+        tenants.clone(),
+        members.clone(),
+        users.clone(),
+        roles.clone(),
+        sessions.clone(),
+        Arc::new(StaticMemberProfiles::new()),
+        search,
+    );
+    Env {
+        service,
+        users,
+        tenants,
+        members,
+        sessions,
+        roles,
+    }
+}
+
+async fn account(env: &Env, name: &str) -> Uuid {
+    env.users
+        .create_with_roles(new_user(name, None), &[], None)
+        .await
+        .unwrap()
+        .id
+}
+
+async fn tenant(env: &Env, slug: &str) -> TenantId {
+    let fields = NewTenant { slug, name: slug };
+    let created = env.tenants.create(fields, None).await.unwrap();
+    TenantId::try_new(created.id).unwrap()
+}
+
+/// 在 `tenant` 里给 `user` 建一个活跃会话(refresh hash = `hash`)。
+async fn session(env: &Env, user: Uuid, tenant: TenantId, hash: &str) {
+    env.sessions
+        .create(
+            user,
+            Some(tenant.as_uuid()),
+            hash,
+            time::OffsetDateTime::now_utc() + time::Duration::hours(1),
+            None,
+        )
+        .await
+        .unwrap();
+}
+
+async fn active(env: &Env, hash: &str) -> bool {
+    env.sessions
+        .find_active(hash, time::OffsetDateTime::now_utc())
+        .await
+        .unwrap()
+        .is_some()
+}
+
+/// 移出成员 = 吊销他在**该租户**的会话(别的租户的会话不动);重试(成员行已没了)回 404 但照样补吊销。
+#[tokio::test]
+async fn remove_member_revokes_sessions_in_that_tenant_only() {
+    let env = env_with(None).await;
+    let tenant_a = tenant(&env, "a").await;
+    let tenant_b = tenant(&env, "b").await;
+    let bob = account(&env, "bob").await;
+    for tenant_id in [tenant_a, tenant_b] {
+        env.service
+            .put_member(tenant_id, bob, &[RoleName::User], None)
+            .await
+            .unwrap();
+    }
+    session(&env, bob, tenant_a, "in-a").await;
+    session(&env, bob, tenant_b, "in-b").await;
+
+    env.service
+        .remove_member(tenant_a, bob, None)
+        .await
+        .unwrap();
+    assert!(!active(&env, "in-a").await, "该租户的会话应被吊销");
+    assert!(active(&env, "in-b").await, "别的租户的会话不动");
+
+    // 模拟「上次移出成功、吊销失败」:成员行已没了、会话还活着 → 重试回 404,但会话被补吊销
+    env.members
+        .remove(member_key(tenant_b, bob), None)
+        .await
+        .unwrap();
+    assert!(active(&env, "in-b").await);
+    assert!(matches!(
+        env.service.remove_member(tenant_b, bob, None).await,
+        Err(AppError::NotFound)
+    ));
+    assert!(!active(&env, "in-b").await, "重试应补吊销");
+}
+
+/// 成员仓储包装:**第一次** `get` 回 None(模拟「查时还不是成员、加入前被并发加进来」),其余转给内存实现。
+struct StaleGet {
+    inner: Arc<InMemoryMemberRepo>,
+    /// 还没回过那一次 None。
+    first_get: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl MemberRepo for StaleGet {
+    async fn add(
+        &self,
+        member: MemberKey,
+        role_ids: &[Uuid],
+        by: Option<&str>,
+    ) -> Result<idm::Membership, idm::IdmError> {
+        self.inner.add(member, role_ids, by).await
+    }
+    async fn remove(&self, member: MemberKey, by: Option<&str>) -> Result<(), idm::IdmError> {
+        self.inner.remove(member, by).await
+    }
+    async fn set_status(
+        &self,
+        member: MemberKey,
+        status: idm::MemberStatus,
+        by: Option<&str>,
+    ) -> Result<(), idm::IdmError> {
+        self.inner.set_status(member, status, by).await
+    }
+    async fn set_roles(
+        &self,
+        member: MemberKey,
+        role_ids: &[Uuid],
+        by: Option<&str>,
+    ) -> Result<(), idm::IdmError> {
+        self.inner.set_roles(member, role_ids, by).await
+    }
+    async fn get(&self, member: MemberKey) -> Result<Option<idm::Membership>, idm::IdmError> {
+        if self.first_get.swap(false, Ordering::SeqCst) {
+            return Ok(None);
+        }
+        self.inner.get(member).await
+    }
+    async fn list_by_tenant(
+        &self,
+        tenant_id: Uuid,
+        page: &ListPage,
+    ) -> Result<idm::ListResult<idm::Membership>, idm::IdmError> {
+        self.inner.list_by_tenant(tenant_id, page).await
+    }
+    async fn memberships_for_user(
+        &self,
+        user_id: Uuid,
+    ) -> Result<Vec<idm::Membership>, idm::IdmError> {
+        self.inner.memberships_for_user(user_id).await
+    }
+    async fn touch_last_used(&self, member: MemberKey) -> Result<(), idm::IdmError> {
+        self.inner.touch_last_used(member).await
+    }
+}
+
+/// PUT 成员:账号不存在 / 已删 → 404,且**不落任何成员关系**(先查账号再写)。
+#[tokio::test]
+async fn put_member_unknown_or_deleted_account_is_404_without_writing() {
+    let env = env_with(None).await;
+    let acme = tenant(&env, "acme").await;
+    let ghost = Uuid::now_v7();
+    assert!(matches!(
+        env.service
+            .put_member(acme, ghost, &[RoleName::User], None)
+            .await,
+        Err(AppError::NotFound)
+    ));
+    assert!(
+        env.members
+            .get(member_key(acme, ghost))
+            .await
+            .unwrap()
+            .is_none(),
+        "不存在的账号不该落成员关系"
+    );
+
+    let dave = account(&env, "dave").await;
+    env.users.soft_delete(dave, None).await.unwrap();
+    assert!(matches!(
+        env.service
+            .put_member(acme, dave, &[RoleName::User], None)
+            .await,
+        Err(AppError::NotFound)
+    ));
+    assert!(
+        env.members
+            .get(member_key(acme, dave))
+            .await
+            .unwrap()
+            .is_none(),
+        "已删的账号不该落成员关系"
+    );
+}
+
+/// PUT 成员幂等:加入时撞上「已是成员」(并发加入)→ 改走全量换角色,不报 409。
+#[tokio::test]
+async fn put_member_falls_back_to_set_roles_on_conflict() {
+    let env = env_with(None).await;
+    let acme = tenant(&env, "acme").await;
+    let carol = account(&env, "carol").await;
+    env.service
+        .put_member(acme, carol, &[RoleName::Admin], None)
+        .await
+        .unwrap();
+    let racy = TenantAdminService::new(
+        env.tenants.clone(),
+        Arc::new(StaleGet {
+            inner: env.members.clone(),
+            first_get: AtomicBool::new(true),
+        }),
+        env.users.clone(),
+        env.roles.clone(),
+        env.sessions.clone(),
+        Arc::new(StaticMemberProfiles::new()),
+        None,
+    );
+    let member = racy
+        .put_member(acme, carol, &[RoleName::User], None)
+        .await
+        .unwrap();
+    assert_eq!(member.roles, vec![RoleName::User]);
+    let back = env.service.member_role_names(acme, carol).await.unwrap();
+    assert_eq!(back, vec!["user".to_string()]);
+}
+
+/// 停用租户 = 吊销该租户里所有人的会话;别的租户的会话不动;恢复不会让旧会话复活。
+#[tokio::test]
+async fn suspend_tenant_revokes_its_sessions() {
+    let env = env_with(None).await;
+    let tenant_a = tenant(&env, "a").await;
+    let tenant_b = tenant(&env, "b").await;
+    let bob = account(&env, "bob").await;
+    let carol = account(&env, "carol").await;
+    for (tenant_id, user_id) in [(tenant_a, bob), (tenant_a, carol), (tenant_b, bob)] {
+        env.service
+            .put_member(tenant_id, user_id, &[], None)
+            .await
+            .unwrap();
+    }
+    session(&env, bob, tenant_a, "bob-a").await;
+    session(&env, carol, tenant_a, "carol-a").await;
+    session(&env, bob, tenant_b, "bob-b").await;
+    let put = |status| UpdateTenant {
+        name: "a".into(),
+        status,
+    };
+    env.service
+        .update_tenant(tenant_a.as_uuid(), put(TenantStatus::Suspended), None)
+        .await
+        .unwrap();
+    env.service
+        .update_tenant(tenant_a.as_uuid(), put(TenantStatus::Active), None)
+        .await
+        .unwrap();
+    assert!(!active(&env, "bob-a").await);
+    assert!(!active(&env, "carol-a").await);
+    assert!(active(&env, "bob-b").await);
+}
+
+fn page() -> PageParams {
+    PageParams::Offset {
+        page: 1,
+        size: 20,
+        with_total: true,
+    }
+}
+
+#[tokio::test]
+async fn add_member_by_exact_username_only() {
+    let env = env_with(None).await;
+    let acme = tenant(&env, "acme").await;
+    let alice = env
+        .users
+        .create_with_roles(new_user("alice", Some("alice@x.io")), &[], None)
+        .await
+        .unwrap()
+        .id;
+    let add = |username: &str, roles: Vec<RoleName>| AddMember {
+        username: username.into(),
+        roles,
+    };
+    for miss in ["alice@x.io", "Alice", "ali", "nobody"] {
+        assert!(
+            matches!(
+                env.service.add_member(acme, add(miss, vec![]), None).await,
+                Err(AppError::AccountNotFound)
+            ),
+            "{miss}"
+        );
+    }
+    // 平台角色 → 422(先于查账号)
+    assert!(matches!(
+        env.service
+            .add_member(acme, add("nobody", vec![RoleName::Superadmin]), None)
+            .await,
+        Err(AppError::Validation(_))
+    ));
+    let member = env
+        .service
+        .add_member(
+            acme,
+            add(" alice ", vec![RoleName::User, RoleName::User]),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(member.id, alice);
+    assert_eq!(member.roles, vec![RoleName::User]);
+    assert_eq!(member.status, MemberStatus::Active);
+    assert!(matches!(
+        env.service
+            .add_member(acme, add("alice", vec![]), None)
+            .await,
+        Err(AppError::Conflict(_))
+    ));
+}
+
+#[tokio::test]
+async fn members_are_scoped_to_their_tenant() {
+    let env = env_with(None).await;
+    let tenant_a = tenant(&env, "a").await;
+    let tenant_b = tenant(&env, "b").await;
+    let bob = account(&env, "bob").await;
+    env.service
+        .put_member(tenant_b, bob, &[RoleName::Admin], None)
+        .await
+        .unwrap();
+    assert!(
+        env.service
+            .list_members(tenant_a, &ListMembers::default(), page())
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    for result in [
+        env.service
+            .set_member_roles(tenant_a, bob, &[RoleName::User], None)
+            .await
+            .err(),
+        env.service.remove_member(tenant_a, bob, None).await.err(),
+        env.service.member_role_names(tenant_a, bob).await.err(),
+    ] {
+        assert!(matches!(result, Some(AppError::NotFound)), "{result:?}");
+    }
+    // b 里的成员关系没动
+    let list = env
+        .service
+        .list_members(tenant_b, &ListMembers::default(), page())
+        .await
+        .unwrap();
+    assert_eq!(list.items.len(), 1);
+    assert_eq!(list.items[0].roles, vec![RoleName::Admin]);
+}
+
+#[tokio::test]
+async fn put_member_adds_then_replaces_roles() {
+    let env = env_with(None).await;
+    let acme = tenant(&env, "acme").await;
+    let carol = account(&env, "carol").await;
+    let member = env
+        .service
+        .put_member(acme, carol, &[RoleName::Admin], None)
+        .await
+        .unwrap();
+    assert_eq!(member.roles, vec![RoleName::Admin]);
+    let member = env
+        .service
+        .put_member(acme, carol, &[], None)
+        .await
+        .unwrap();
+    assert!(member.roles.is_empty());
+    assert!(matches!(
+        env.service
+            .put_member(acme, Uuid::now_v7(), &[], None)
+            .await,
+        Err(AppError::NotFound)
+    ));
+}
+
+#[tokio::test]
+async fn update_tenant_renames_and_suspends() {
+    let env = env_with(None).await;
+    let created = env
+        .service
+        .create_tenant(
+            CreateTenant {
+                slug: "acme".into(),
+                name: "Acme".into(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let updated = env
+        .service
+        .update_tenant(
+            created.id,
+            UpdateTenant {
+                name: "Acme Inc".into(),
+                status: TenantStatus::Suspended,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (updated.name.as_str(), updated.status),
+        ("Acme Inc", TenantStatus::Suspended)
+    );
+    assert_eq!(updated.slug, "acme");
+    assert!(matches!(
+        env.service.get_tenant(Uuid::now_v7()).await,
+        Err(AppError::NotFound)
+    ));
+    assert!(matches!(
+        env.service.tenant_scope(Uuid::nil()).await,
+        Err(AppError::NotFound)
+    ));
+}
+
+#[tokio::test]
+async fn list_without_search_backend_rejects_q() {
+    let env = env_with(None).await;
+    let acme = tenant(&env, "acme").await;
+    let filter = ListMembers {
+        query: Some("x".into()),
+    };
+    assert!(matches!(
+        env.service.list_members(acme, &filter, page()).await,
+        Err(AppError::Validation(_))
+    ));
+    // 纯空白 q 不算搜索
+    let filter = ListMembers {
+        query: Some("  ".into()),
+    };
+    assert!(
+        env.service
+            .list_members(acme, &filter, page())
+            .await
+            .is_ok()
+    );
+}
+
+/// 假投影:回放预置行(测投影分支的映射,不测查询语义)。
+struct FakeIndex(Vec<MemberSearchRow>);
+
+#[async_trait::async_trait]
+impl MemberSearchIndex for FakeIndex {
+    async fn query(
+        &self,
+        _tenant: TenantId,
+        _query: Option<&str>,
+        _page: &PageParams,
+    ) -> Result<MemberSearchPage, AppError> {
+        Ok(MemberSearchPage {
+            rows: self.0.clone(),
+            total: Some(self.0.len() as u64),
+            next_after: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn list_with_search_backend_maps_projection_rows() {
+    let id = Uuid::now_v7();
+    let row = |status: Option<&str>| MemberSearchRow {
+        user_id: id,
+        username: "dora".into(),
+        email: None,
+        display_name: Some("Dora".into()),
+        roles: vec!["admin".into(), "legacy".into()],
+        status: status.map(str::to_owned),
+    };
+    let env = env_with(Some(Arc::new(FakeIndex(vec![row(Some("inactive"))])))).await;
+    let acme = tenant(&env, "acme").await;
+    let filter = ListMembers {
+        query: Some("do".into()),
+    };
+    let got = env
+        .service
+        .list_members(acme, &filter, page())
+        .await
+        .unwrap();
+    assert_eq!(got.items.len(), 1);
+    let member = &got.items[0];
+    assert_eq!(member.display_name.as_deref(), Some("Dora"));
+    assert_eq!(member.roles, vec![RoleName::Admin], "闭集外角色名跳过");
+    assert_eq!(member.status, MemberStatus::Inactive);
+
+    let bad = env_with(Some(Arc::new(FakeIndex(vec![row(Some("weird"))])))).await;
+    let acme = tenant(&bad, "acme").await;
+    assert!(matches!(
+        bad.service
+            .list_members(acme, &ListMembers::default(), page())
+            .await,
+        Err(AppError::Internal(_))
+    ));
+}

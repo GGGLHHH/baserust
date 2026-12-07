@@ -20,7 +20,7 @@
 //! covers: PUT /api/v1/admin/auth/users/{id}/profile
 //! covers: POST /api/v1/admin/auth/users/{id}/avatar
 
-mod http_support;
+use crate::http_support;
 
 use baserust::app::AppContentService;
 use bytes::Bytes;
@@ -30,12 +30,12 @@ use baserust::app::adapters::ContentAvatarProbe;
 use baserust::features::profile::{InMemoryProfileRepo, ProfileService};
 use baserust::kernel::authorization::Permission;
 use http_support::{
-    expect, expect_error, expect_json, mint, superadmin_token, user_token, Client, TestServer,
-    ADMIN, DEFAULT_TENANT, PASSWORD, SUPERADMIN, USER,
+    ADMIN, Client, DEFAULT_TENANT, PASSWORD, SUPERADMIN, TestServer, USER, expect, expect_error,
+    expect_json, mint, superadmin_token, user_token,
 };
 use reqwest::multipart::{Form, Part};
 use reqwest::{Method, Response, StatusCode};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 const PROFILES: &str = "/api/v1/frontend/profiles";

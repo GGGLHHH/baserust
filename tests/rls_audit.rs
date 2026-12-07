@@ -20,12 +20,12 @@ use sqlx::FromRow;
 use std::collections::BTreeSet;
 use std::env;
 
-use baserust::app::app_state::{connect_system_for_schema, Schema};
+use baserust::app::app_state::{Schema, connect_system_for_schema};
 use baserust::infra::config::Config;
 use baserust::infra::pg::tenant_transaction;
 use baserust::kernel::tenant_id::TenantId;
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::PgPool;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use uuid::Uuid;
 
 /// 受审计的 schema(= 拆了账号的三个 schema;idm、ops 不拆、不审)。

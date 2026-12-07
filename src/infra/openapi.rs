@@ -1,10 +1,10 @@
 //! OpenAPI 文档:文档根 [`ApiDoc`]、oauth2 scope 声明、按 [`crate::infra::operation_permissions`] 表给每个
 //! operation 注入 `security`(含 admin 组闸与条件权限),以及 `/docs` 与 `/api-docs/*` 路由。
 
+use axum::Router;
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use axum::Router;
 use serde_json::Value;
 use utoipa::openapi::path::Operation;
 use utoipa::openapi::security::{
@@ -21,7 +21,7 @@ use crate::features::widget::adapters::http::dto::WidgetSortField;
 use crate::infra::http::error::ApiError;
 use crate::infra::http::sort_order::SortOrder;
 use crate::infra::operation_permissions::{
-    conditional_permissions, operation_authorization, PermissionRequirement,
+    PermissionRequirement, conditional_permissions, operation_authorization,
 };
 use crate::kernel::app_error::AppError;
 use crate::kernel::authorization::{self, Permission};
@@ -136,10 +136,12 @@ pub fn inject_operation_security(api: &mut OpenApiSpec) {
             let mut requirements: Vec<Vec<String>> = match entry.permission {
                 PermissionRequirement::LoginOnly => vec![Vec::new()],
                 PermissionRequirement::All(permissions) => {
-                    vec![permissions
-                        .iter()
-                        .map(|&permission| permission_wire(permission))
-                        .collect()]
+                    vec![
+                        permissions
+                            .iter()
+                            .map(|&permission| permission_wire(permission))
+                            .collect(),
+                    ]
                 }
                 PermissionRequirement::Any(permissions) => permissions
                     .iter()
@@ -289,13 +291,13 @@ mod tests {
     fn security_scopes_declared_and_within_catalog() {
         let spec = serde_json::to_value(router::api_spec()).unwrap();
 
-        let declared: BTreeSet<String> = spec["components"]["securitySchemes"][OAUTH2_SCHEME]
-            ["flows"]["password"]["scopes"]
-            .as_object()
-            .expect("oauth2 password scopes 应存在")
-            .keys()
-            .cloned()
-            .collect();
+        let declared: BTreeSet<String> =
+            spec["components"]["securitySchemes"][OAUTH2_SCHEME]["flows"]["password"]["scopes"]
+                .as_object()
+                .expect("oauth2 password scopes 应存在")
+                .keys()
+                .cloned()
+                .collect();
         let catalog: BTreeSet<String> = Permission::ALL
             .iter()
             .map(|p| permission_wire(*p))

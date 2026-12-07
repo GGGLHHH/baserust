@@ -17,15 +17,15 @@ use idm::{InMemoryMemberRepo, InMemoryTenantRepo};
 use serde_json::Value;
 use std::sync::Arc;
 
+use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::response::Response;
-use axum::Router;
 use tower::ServiceExt; // oneshot
 
 use uuid::Uuid;
 
-use baserust::app::{build_router, AppState, Mount};
+use baserust::app::{AppState, Mount, build_router};
 use baserust::features::auth::{AppTokenSigner, AppTokenVerifier};
 use baserust::features::widget::{InMemoryWidgetRepo, StaticUserDirectory, WidgetService};
 use baserust::kernel::authorization::{Permission, Policy};
@@ -366,10 +366,12 @@ async fn preview_proxies_bytes_inline_on_memory_backend() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()["content-type"], "image/png");
-    assert!(response.headers()["content-disposition"]
-        .to_str()
-        .unwrap()
-        .starts_with("inline"));
+    assert!(
+        response.headers()["content-disposition"]
+            .to_str()
+            .unwrap()
+            .starts_with("inline")
+    );
     // inline + 用户可控 mime = XSS 面,sandbox 必须在(恶意 html/svg 拿不到 app origin)。
     assert_eq!(response.headers()["content-security-policy"], "sandbox");
     assert_eq!(body_bytes(response).await, b"png-bytes".to_vec());

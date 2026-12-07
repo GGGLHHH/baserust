@@ -14,7 +14,7 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::{signal, time};
 
-use crate::app::{build_router, monitoring, AppState, Mount};
+use crate::app::{AppState, Mount, build_router, monitoring};
 use crate::infra::config::Config;
 use crate::infra::monitor::logs;
 use crate::infra::monitor::report::InstanceRole;
@@ -180,12 +180,12 @@ fn init_tracing(config: &Config) -> anyhow::Result<()> {
     use std::path::Path;
     use std::sync::Mutex;
 
-    use crate::infra::monitor::logs::LogCaptureLayer;
     use crate::infra::monitor::DbTimingLayer;
+    use crate::infra::monitor::logs::LogCaptureLayer;
     use tracing_subscriber::filter::filter_fn;
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
-    use tracing_subscriber::{fmt, EnvFilter, Layer};
+    use tracing_subscriber::{EnvFilter, Layer, fmt};
     let prod = config.app_environment.is_production();
 
     // 文件日志**仅在设置了 LOG_FILE 时启用**:

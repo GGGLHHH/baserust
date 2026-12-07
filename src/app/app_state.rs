@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use async_nats::ConnectOptions;
-use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
 use time::Duration;
 
 use crate::app::adapters::{
@@ -269,8 +269,7 @@ impl AppState {
                     } else {
                         PresignUrlStyle::Absolute
                     },
-                })
-                .await;
+                });
                 (Arc::new(store), "minio".to_owned())
             }
             None => {
@@ -369,14 +368,12 @@ impl AppState {
         // 旧头像修复(幂等,见 app::avatar_repair):profiles 引用的、还在默认租户里的头像 content 转成个人内容。
         // 与 seed_authorization 同理不门控 seed_on_start —— prod 升级后第一次启动就要修好,否则旧头像全部显示不出来。
         // 要 app 池(读 profiles)+ content system 池(BYPASSRLS 改 content 各表);内存模式没有旧数据,跳过。
-        if needs_app {
-            if let (Some(app), Some(content_system)) = (&app_pool, &content_system_pool) {
-                avatar_repair::repair_legacy_avatars(avatar_repair::AvatarRepairPools {
-                    app,
-                    content_system,
-                })
-                .await?;
-            }
+        if needs_app && let (Some(app), Some(content_system)) = (&app_pool, &content_system_pool) {
+            avatar_repair::repair_legacy_avatars(avatar_repair::AvatarRepairPools {
+                app,
+                content_system,
+            })
+            .await?;
         }
         // 启动期不变量:账号引用的 role(平台 + 租户)都得有策略条目
         policy.assert_roles_covered(seed_data.granted_roles().iter().map(String::as_str))?;
@@ -710,15 +707,10 @@ pub async fn connect_for_schema(config: &Config, schema: Schema) -> anyhow::Resu
         Schema::Ops => config.ops_database_url(),
     };
     match url {
-        Some(url) => Ok(Some(connect_pool(&url, RUNTIME_POOL_MAX).await?)),
+        Some(url) => Ok(Some(connect_pool(&url, config.db_pool_max).await?)),
         None => Ok(None),
     }
 }
-
-/// 运行时账号连接池上限(请求路径)。
-const RUNTIME_POOL_MAX: u32 = 10;
-/// system 账号连接池上限:只跑后台任务 / 平台级读,用不了几条。
-const SYSTEM_POOL_MAX: u32 = 4;
 
 /// 按 `schema` 起 **system 账号**(`<schema>_system`,BYPASSRLS)的连接池。只有拆了账号的
 /// app / content / search 有;idm / ops 不拆 → `None`。未配置对应 `*_DB_HOST` → `None`(内存模式)。
@@ -736,23 +728,26 @@ pub async fn connect_system_for_schema(
     };
     match url {
         Some(url) => Ok(Some(
-            connect_pool(&url, SYSTEM_POOL_MAX).await.with_context(|| {
-                format!(
-                    "连接 {schema:?} 的 system 账号失败(老库先补账号:just db-ensure-roles,\
+            connect_pool(&url, config.db_system_pool_max)
+                .await
+                .with_context(|| {
+                    format!(
+                        "连接 {schema:?} 的 system 账号失败(老库先补账号:just db-ensure-roles,\
                      或部署脚本跑 scripts/initdb/10-tenancy-roles.sh)"
-                )
-            })?,
+                    )
+                })?,
         )),
         None => Ok(None),
     }
 }
 
 /// 连接 Postgres 并建连接池。范式:`PgPool` 自带连接池,无需 deadpool。
+/// 上限来自配置(`DB_POOL_MAX` / `DB_SYSTEM_POOL_MAX`);配成 0 的池永远拿不到连接,所以按 1 处理。
 async fn connect_pool(url: &str, max_connections: u32) -> anyhow::Result<PgPool> {
     // 不在 app 启动时跑迁移:schema 变更由 sqlx-cli 显式执行(just migrate),是受控部署步骤,
     // 而非 app 启动副作用 —— 避免多实例并发抢迁移、回滚困难、启动期改 schema 等风险。
     PgPoolOptions::new()
-        .max_connections(max_connections)
+        .max_connections(max_connections.max(1))
         .connect(url)
         .await
         .context("连接 Postgres 失败")
@@ -788,7 +783,9 @@ mod tests {
         };
         assert!(config.seed_on_start(), "prod + SEED_FILE:账号 seed 该跑");
         assert!(
-            !should_apply_mock(&config, /* needs_app= */ true, /* needs_idm= */ true),
+            !should_apply_mock(
+                &config, /* needs_app= */ true, /* needs_idm= */ true
+            ),
             "但 demo 数据绝不能进生产库"
         );
     }
@@ -823,14 +820,18 @@ mod tests {
             ops_db_host: Some("unreachable.invalid".into()),
             ..Config::default()
         };
-        assert!(connect_system_for_schema(&config, Schema::Idm)
-            .await
-            .unwrap()
-            .is_none());
-        assert!(connect_system_for_schema(&config, Schema::Ops)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            connect_system_for_schema(&config, Schema::Idm)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            connect_system_for_schema(&config, Schema::Ops)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     /// prod + 内嵌 dev 密钥 → 启动拒(公钥全进程;私钥仅 needs_idm)。

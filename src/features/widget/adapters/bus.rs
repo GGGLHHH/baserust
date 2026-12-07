@@ -11,8 +11,8 @@
 
 use async_nats::{Client, Subscriber};
 use async_trait::async_trait;
-use sqlx::postgres::PgListener;
 use sqlx::PgPool;
+use sqlx::postgres::PgListener;
 
 use super::http::dto::WidgetEvent as Wire;
 use crate::features::widget::ports::{EventBus, EventSubscription};

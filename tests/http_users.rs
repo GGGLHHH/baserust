@@ -20,7 +20,7 @@
 //! covers: POST /api/v1/admin/auth/users/{id}/password
 //! covers: GET /api/v1/admin/auth/roles
 
-mod http_support;
+use crate::http_support;
 
 use idm::RoleScope;
 use std::collections::HashSet;
@@ -28,11 +28,11 @@ use std::sync::Arc;
 
 use baserust::kernel::authorization::{Permission, Policy, RoleName};
 use http_support::{
-    expect, expect_error, expect_json, mint, Client, TestServer, ADMIN, DEFAULT_TENANT, PASSWORD,
-    SUPERADMIN, USER,
+    ADMIN, Client, DEFAULT_TENANT, PASSWORD, SUPERADMIN, TestServer, USER, expect, expect_error,
+    expect_json, mint,
 };
 use reqwest::{Method, StatusCode};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 const USERS: &str = "/api/v1/admin/auth/users";

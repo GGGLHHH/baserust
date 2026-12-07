@@ -1,5 +1,6 @@
 //! auth_audit 仓储端口的**内存适配器**(默认实现 + 测试替身)。与 PG 的过滤/排序/统计口径 parity。
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Mutex;
@@ -119,7 +120,7 @@ impl AuthEventRepo for InMemoryAuthEventRepo {
             .iter()
             .filter(|r| matches_query(r, query, needle.as_deref()))
             .collect();
-        items.sort_by(|a, b| b.id.cmp(&a.id)); // id v7 DESC
+        items.sort_by_key(|event| Reverse(event.id)); // id v7 DESC
         let out: Vec<AuthEventRow> = items
             .iter()
             .map(|event| {
@@ -218,7 +219,7 @@ impl AuthEventRepo for InMemoryAuthEventRepo {
             .into_iter()
             .map(|(key, count)| ReasonCount { key, count })
             .collect();
-        reasons.sort_by(|a, b| b.count.cmp(&a.count));
+        reasons.sort_by_key(|reason| Reverse(reason.count));
 
         let mut type_counts: HashMap<AuthEventType, i64> = HashMap::new();
         for event in in_range.iter() {
@@ -232,7 +233,7 @@ impl AuthEventRepo for InMemoryAuthEventRepo {
             .into_iter()
             .map(|(key, count)| TypeCount { key, count })
             .collect();
-        types.sort_by(|a, b| b.count.cmp(&a.count));
+        types.sort_by_key(|entry| Reverse(entry.count));
 
         let mut ip_stats: HashMap<String, IpTally> = HashMap::new();
         for event in in_range.iter() {
@@ -447,14 +448,18 @@ mod tests {
         assert_eq!((bucket1.success, bucket1.failure), (0, 1));
 
         assert_eq!(stats.reasons.len(), 2);
-        assert!(stats
-            .reasons
-            .iter()
-            .any(|r| r.key == FailureReason::BadPassword && r.count == 1));
-        assert!(stats
-            .reasons
-            .iter()
-            .any(|r| r.key == FailureReason::UnknownUser && r.count == 1));
+        assert!(
+            stats
+                .reasons
+                .iter()
+                .any(|r| r.key == FailureReason::BadPassword && r.count == 1)
+        );
+        assert!(
+            stats
+                .reasons
+                .iter()
+                .any(|r| r.key == FailureReason::UnknownUser && r.count == 1)
+        );
 
         assert_eq!(stats.types.len(), 1, "三条都是 auth.login_succeeded");
         assert_eq!(stats.types[0].count, 3);

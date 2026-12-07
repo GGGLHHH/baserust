@@ -10,11 +10,10 @@ use std::error::Error;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use aws_config::BehaviorVersion;
-use aws_sdk_s3::config::{Builder as S3ConfigBuilder, Credentials, Region};
+use aws_sdk_s3::Client;
+use aws_sdk_s3::config::{BehaviorVersion, Builder as S3ConfigBuilder, Credentials, Region};
 use aws_sdk_s3::presigning::PresigningConfig;
 use aws_sdk_s3::primitives::ByteStream;
-use aws_sdk_s3::Client;
 use bytes::Bytes;
 use content::{ContentError, ObjectStore, StoredObjectMetadata, UploadRequest};
 use time::OffsetDateTime;
@@ -64,8 +63,11 @@ impl S3ObjectStore {
     /// 建 minio/S3 客户端:显式 endpoint + region + **静态凭据** + `force_path_style(true)`
     /// (minio 必须走 path-style,否则 SDK 默认 vhost-style 解析不到桶)。
     /// 凭据从 config 显式给(不走 SDK 的环境/profile 默认链)——脚手架要可控、可零环境变量复现。
+    /// 所以直接建 S3 的 `Config`,不经 `aws-config`:那个 crate 的用处就是那条默认链(环境变量 / profile / SSO / STS),
+    /// 这里一样都不用,却要为它多编 sso / ssooidc / sts 三个 SDK。HTTP 客户端、重试、超时由 `BehaviorVersion` 给默认值。
     /// `presign_url_style` 见 [`PresignUrlStyle`]。
-    pub async fn new(settings: S3Settings<'_>) -> Self {
+    #[must_use]
+    pub fn new(settings: S3Settings<'_>) -> Self {
         let S3Settings {
             endpoint,
             region,
@@ -75,14 +77,11 @@ impl S3ObjectStore {
             presign_url_style,
         } = settings;
         let credentials = Credentials::new(access_key, secret_key, None, None, "static");
-        let shared = aws_config::defaults(BehaviorVersion::latest())
+        let s3_config = S3ConfigBuilder::new()
+            .behavior_version(BehaviorVersion::latest())
             .region(Region::new(region.to_owned()))
             .endpoint_url(endpoint)
             .credentials_provider(credentials)
-            .load()
-            .await;
-        // force_path_style 是 S3 专属设置,只能落 s3 的 Config builder(不在通用 aws_config 上)。
-        let s3_config = S3ConfigBuilder::from(&shared)
             .force_path_style(true)
             .build();
         Self {
@@ -262,8 +261,7 @@ mod tests {
             access_key: "minio",
             secret_key: "minio12345",
             presign_url_style: PresignUrlStyle::Absolute, // host 来自 endpoint
-        })
-        .await;
+        });
         let download = store
             .download_url("k1/k2", Some("报表 \"final\".pdf"))
             .await
@@ -326,8 +324,7 @@ mod tests {
             access_key: "minio",
             secret_key: "minio12345",
             presign_url_style: PresignUrlStyle::Relative,
-        })
-        .await;
+        });
         let download = store
             .download_url("k1/k2", Some("f.pdf"))
             .await

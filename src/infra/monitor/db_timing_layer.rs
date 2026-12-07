@@ -4,10 +4,10 @@
 
 use std::time::Instant;
 
-use tracing::{span, Metadata, Subscriber};
+use tracing::{Metadata, Subscriber, span};
+use tracing_subscriber::Layer;
 use tracing_subscriber::layer::Context;
 use tracing_subscriber::registry::LookupSpan;
-use tracing_subscriber::Layer;
 
 /// 数据库操作 span 的名字前缀。
 pub const DB_SPAN_PREFIX: &str = "pg.";

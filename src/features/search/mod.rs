@@ -9,10 +9,9 @@
 //! 原有路径(`features::search::model` 等)不变;本 crate 只放适配器。
 
 pub use baserust_core::features::search::{
-    in_memory_search_index_repo, model, rebuild, search_index_repo, AccountCreated,
-    AccountIndexRow, AccountUpdated, AdminUserIndexRow, DisplayNameSource, IdmSources,
-    InMemorySearchIndexRepo, IndexQuery, IndexQueryResult, IndexSort, RebuildCounts,
-    SearchIndexRepo, Watermarks,
+    AccountCreated, AccountIndexRow, AccountUpdated, AdminUserIndexRow, DisplayNameSource,
+    IdmSources, InMemorySearchIndexRepo, IndexQuery, IndexQueryResult, IndexSort, RebuildCounts,
+    SearchIndexRepo, Watermarks, in_memory_search_index_repo, model, rebuild, search_index_repo,
 };
 
 pub mod adapters;

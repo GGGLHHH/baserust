@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use async_nats::jetstream;
-use async_nats::jetstream::consumer::{pull, AckPolicy, Consumer};
+use async_nats::jetstream::consumer::{AckPolicy, Consumer, pull};
 use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::Value;
@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 use crate::features::auth_audit::auth_event_bus::AuthEventBus;
 use crate::features::auth_audit::auth_event_repo::AuthEventRepo;
-use crate::features::auth_audit::model::{to_row, AuthEventRow, AuthEventType, NewAuthEvent};
+use crate::features::auth_audit::model::{AuthEventRow, AuthEventType, NewAuthEvent, to_row};
 use crate::infra::jet_stream_publisher::{DurableConsumer, STREAM_NAME};
 use crate::infra::monitor::ProjectorOutcome;
 use crate::infra::telemetry;
@@ -187,10 +187,8 @@ impl AuthEventProjector {
                         }
                     };
                     telemetry::record_projector_message(&self.name, outcome, &message);
-                    if should_ack {
-                        if let Err(error) = message.ack().await {
-                            tracing::warn!(error = %error, "projector ack 失败");
-                        }
+                    if should_ack && let Err(error) = message.ack().await {
+                        tracing::warn!(error = %error, "projector ack 失败");
                     }
                 }
                 changed = shutdown.changed() => {

@@ -11,9 +11,9 @@ use time::OffsetDateTime;
 
 use super::histogram::Histogram;
 use super::store::{
-    hour_start, DbOperationTotals, InstanceDbOperationTotals, InstanceRouteTotals, LogEntry,
-    LogPage, LogQuery, MinuteRecord, OpsStore, PeriodTotals, PurgeCounts, Retention, RouteTotals,
-    SeriesRow, Service, Severity, StoredLog, Tier,
+    DbOperationTotals, InstanceDbOperationTotals, InstanceRouteTotals, LogEntry, LogPage, LogQuery,
+    MinuteRecord, OpsStore, PeriodTotals, PurgeCounts, Retention, RouteTotals, SeriesRow, Service,
+    Severity, StoredLog, Tier, hour_start,
 };
 use crate::kernel::time_range::TimeRange;
 
@@ -30,8 +30,7 @@ impl PgOpsStore {
     }
 }
 
-const TOTAL_COLUMNS: &str =
-    "requests, errors_4xx, errors_5xx, latency_buckets, db_calls, db_latency_buckets, \
+const TOTAL_COLUMNS: &str = "requests, errors_4xx, errors_5xx, latency_buckets, db_calls, db_latency_buckets, \
      outbox_published, outbox_failures, projector_processed, projector_failed, in_flight_max, \
      pool_in_use_max, pool_max, sse_max, projector_pending_max, rss_bytes_max, cpu_percent_max";
 

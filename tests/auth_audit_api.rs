@@ -13,16 +13,16 @@ use serde_json::Value;
 use std::sync::Arc;
 use time::OffsetDateTime;
 
+use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::response::Response;
-use axum::Router;
 use tower::ServiceExt; // oneshot
 
 use uuid::Uuid;
 
 use baserust::app::adapters::InProcessProfileDirectory;
-use baserust::app::{build_router, AppState};
+use baserust::app::{AppState, build_router};
 use baserust::features::auth::{AppTokenSigner, AppTokenVerifier};
 use baserust::features::auth_audit::{
     AuthAuditService, AuthEventRepo, InMemoryAuthEventRepo, NewAuthEvent,

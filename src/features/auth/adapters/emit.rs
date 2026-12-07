@@ -7,9 +7,9 @@
 //! 不匹配 —— 不显式格式化会让每条事件在投影时变成 Poison(见 `auth_audit::auth_event_projector::apply_message`)。
 
 use idm::OutboxRepo;
-use serde_json::{json, Value};
-use time::format_description::well_known::Rfc3339;
+use serde_json::{Value, json};
 use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 use crate::features::auth_audit::{AuthChannel, AuthEventType, FailureReason};

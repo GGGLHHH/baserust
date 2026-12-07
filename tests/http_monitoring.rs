@@ -7,20 +7,20 @@
 //! covers: GET /api/v1/admin/monitoring/logs
 //! covers: POST /api/v1/public/client-errors
 
-mod http_support;
+use crate::http_support;
 
 use std::sync::Arc;
 use uuid::Uuid;
 
-use baserust::app::monitoring::MonitoringSetup;
 use baserust::app::Mount;
+use baserust::app::monitoring::MonitoringSetup;
 use baserust::infra::config::Config;
 use baserust::infra::monitor::histogram::Histogram;
 use baserust::infra::monitor::store::{
-    minute_start, LogEntry, MemoryOpsStore, MinuteRecord, OpsStore, PeriodTotals, RouteTotals,
-    Service, Severity,
+    LogEntry, MemoryOpsStore, MinuteRecord, OpsStore, PeriodTotals, RouteTotals, Service, Severity,
+    minute_start,
 };
-use http_support::{expect, expect_json, mint, TestServer, ADMIN, PASSWORD, SUPERADMIN};
+use http_support::{ADMIN, PASSWORD, SUPERADMIN, TestServer, expect, expect_json, mint};
 use reqwest::StatusCode;
 use serde_json::Value;
 use time::{Duration, OffsetDateTime};

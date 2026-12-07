@@ -5,7 +5,7 @@ use baserust::features::widget::EventSubscription;
 use std::time::Duration;
 
 use baserust::features::widget::{EventBus, MemoryEventBus, WidgetEvent};
-use baserust::kernel::tenant_id::{TenantId, DEFAULT_TENANT_ID};
+use baserust::kernel::tenant_id::{DEFAULT_TENANT_ID, TenantId};
 use tokio::time::timeout;
 use uuid::Uuid;
 

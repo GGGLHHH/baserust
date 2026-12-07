@@ -3,8 +3,8 @@
 //! (不开 feature)不编译本文件;`just test-nats` 连它一起跑。
 #![cfg(feature = "nats-conformance")]
 
-use async_nats::jetstream::consumer::{pull, DeliverPolicy};
-use async_nats::{jetstream, HeaderMap};
+use async_nats::jetstream::consumer::{DeliverPolicy, pull};
+use async_nats::{HeaderMap, jetstream};
 use baserust::infra::jet_stream_publisher::JetStreamPublisher;
 use baserust::infra::outbox::OutboundEvent;
 use std::env;

@@ -9,9 +9,9 @@
 //! 原有路径(`features::users::model` 等)不变;本 crate 只放适配器。
 
 pub use baserust_core::features::users::{
-    model, ports, static_profile_directory, AdminUserView, ListUsers, ProfileBrief,
-    ProfileDirectory, Role, StaticProfileDirectory, UserAdminService, UserSearchFilter,
-    UserSearchIndex, UserSearchPage, UserSearchRow, UserSearchSort, UserSortField,
+    AdminUserView, ListUsers, ProfileBrief, ProfileDirectory, Role, StaticProfileDirectory,
+    UserAdminService, UserSearchFilter, UserSearchIndex, UserSearchPage, UserSearchRow,
+    UserSearchSort, UserSortField, model, ports, static_profile_directory,
 };
 
 pub mod adapters;

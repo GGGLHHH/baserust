@@ -15,14 +15,14 @@ use serde_json::{Map, Value};
 use time::OffsetDateTime;
 use tokio::sync::mpsc;
 use tracing::field::{Field, Visit};
-use tracing::{span, Event, Level, Metadata, Subscriber};
+use tracing::{Event, Level, Metadata, Subscriber, span};
+use tracing_subscriber::Layer;
 use tracing_subscriber::layer::Context;
 use tracing_subscriber::registry::LookupSpan;
-use tracing_subscriber::Layer;
 
 use super::lock_or_reset;
 use super::monitor::RequestOutcome;
-use super::store::{classify_service, LogEntry, LogOrigin, Severity};
+use super::store::{LogEntry, LogOrigin, Severity, classify_service};
 
 /// 队列容量:写库跟不上时最多积这么多条,再多就丢。
 const QUEUE_CAPACITY: usize = 10_000;
@@ -67,7 +67,7 @@ static SINK: LazyLock<Sink> = LazyLock::new(|| {
 
 /// 取走队列的接收端(写入任务启动时调一次;第二次调返回 `None`)。
 ///
-/// 存接收端的锁按 [`lock_or_reset`] 的锁中毒策略处理:中毒时重置成 `None`(当作已被取走),
+/// 存接收端的锁按 [`lock_or_reset()`] 的锁中毒策略处理:中毒时重置成 `None`(当作已被取走),
 /// 不读里面的数据。锁内只有一次 `Option::take`,持锁时不会 panic,实际不会走到那一步。
 #[must_use = "接收端只能取一次,丢掉它日志队列就再也没有消费者"]
 pub fn take_receiver() -> Option<mpsc::Receiver<LogEntry>> {

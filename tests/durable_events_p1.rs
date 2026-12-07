@@ -17,7 +17,7 @@
 #![cfg(all(feature = "pg-conformance", feature = "nats-conformance"))]
 
 use async_nats::jetstream;
-use async_nats::jetstream::consumer::{pull, DeliverPolicy};
+use async_nats::jetstream::consumer::{DeliverPolicy, pull};
 use serde_json::Value;
 use sqlx::PgPool;
 use std::env;
@@ -27,7 +27,7 @@ use tokio::sync::watch;
 use futures_util::StreamExt;
 use uuid::Uuid;
 
-use baserust::app::app_state::{connect_for_schema, Schema};
+use baserust::app::app_state::{Schema, connect_for_schema};
 use baserust::app::{AppState, Mount};
 use baserust::features::profile::PutProfile;
 use baserust::infra::config::Config;

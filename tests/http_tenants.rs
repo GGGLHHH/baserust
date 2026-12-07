@@ -15,14 +15,14 @@
 //! covers: PUT /api/v1/admin/auth/members/{user_id}/roles
 //! covers: DELETE /api/v1/admin/auth/members/{user_id}
 
-mod http_support;
+use crate::http_support;
 
 use http_support::{
-    expect, expect_error, expect_json, member_token, Client, TestServer, ADMIN, DEFAULT_TENANT,
-    PASSWORD, SUPERADMIN, USER,
+    ADMIN, Client, DEFAULT_TENANT, PASSWORD, SUPERADMIN, TestServer, USER, expect, expect_error,
+    expect_json, member_token,
 };
 use reqwest::StatusCode;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 const TENANTS: &str = "/api/v1/admin/platform/tenants";

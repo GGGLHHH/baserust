@@ -147,8 +147,7 @@ async fn memory_profile_upsert_emits_profile_updated_outbox_event() {
 
 // ── PG 入口(镜像 widget_repo_conformance 的 harness)──
 #[cfg(feature = "pg-conformance")]
-#[path = "support/mod.rs"]
-mod support;
+use crate::support;
 
 #[cfg(feature = "pg-conformance")]
 mod pg {

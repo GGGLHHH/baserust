@@ -9,10 +9,10 @@
 //! 原有路径(`features::auth_audit::model` 等)不变;本 crate 只放适配器。
 
 pub use baserust_core::features::auth_audit::{
-    auth_event_bus, auth_event_repo, auth_retention_job, in_memory_auth_event_repo, model,
     AuthAuditService, AuthChannel, AuthEventBus, AuthEventQuery, AuthEventRepo, AuthEventRow,
     AuthEventType, AuthOutcome, AuthRetentionJob, AuthStats, FailureReason, InMemoryAuthEventRepo,
-    NewAuthEvent,
+    NewAuthEvent, auth_event_bus, auth_event_repo, auth_retention_job, in_memory_auth_event_repo,
+    model,
 };
 
 pub mod adapters;

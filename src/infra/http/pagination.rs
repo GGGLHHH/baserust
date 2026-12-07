@@ -4,8 +4,8 @@
 //! 为什么双模式:任意跳页需 OFFSET、深翻 O(log n) 需 keyset,一条 SQL 不可兼得 ——
 //! 所以两套并存,按参数选。默认 offset(后台管理跳页),带 cursor 即切高性能模式。
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Deserializer, Serialize};
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;

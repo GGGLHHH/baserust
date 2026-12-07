@@ -5,14 +5,14 @@
 //! covers: GET /api/v1/frontend/auth/tenants
 //! covers: POST /api/v1/frontend/auth/switch-tenant
 
-mod http_support;
+use crate::http_support;
 
 use http_support::{
-    expect, expect_error, expect_json, mint, superadmin_token, Client, TestServer, ADMIN,
-    DEFAULT_TENANT, PASSWORD, SUPERADMIN, USER,
+    ADMIN, Client, DEFAULT_TENANT, PASSWORD, SUPERADMIN, TestServer, USER, expect, expect_error,
+    expect_json, mint, superadmin_token,
 };
 use reqwest::{Response, StatusCode};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 const PERMS_ME: &str = "/api/v1/frontend/permissions/me";

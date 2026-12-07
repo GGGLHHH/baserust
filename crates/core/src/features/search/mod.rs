@@ -10,5 +10,5 @@ pub use model::{
     AccountCreated, AccountIndexRow, AccountUpdated, AdminUserIndexRow, IndexQuery,
     IndexQueryResult, IndexSort,
 };
-pub use rebuild::{rebuild, DisplayNameSource, IdmSources, RebuildCounts, Watermarks};
+pub use rebuild::{DisplayNameSource, IdmSources, RebuildCounts, Watermarks, rebuild};
 pub use search_index_repo::SearchIndexRepo;

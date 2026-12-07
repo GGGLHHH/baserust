@@ -25,7 +25,7 @@ use uuid::Uuid;
 use super::dto::{AvatarForm, ProfileResponse, PutProfileRequest};
 use crate::app::app_state::AppState;
 use crate::features::profile::model::{
-    is_allowed_avatar_mime, ProfileView, PutProfile, PutProfileOutcome,
+    ProfileView, PutProfile, PutProfileOutcome, is_allowed_avatar_mime,
 };
 use crate::infra::authorization::TokenScope;
 use crate::infra::http::audit::{Audit, CurrentUser};

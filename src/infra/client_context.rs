@@ -6,9 +6,9 @@ use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
 
 use axum::extract::{ConnectInfo, FromRequestParts};
+use axum::http::HeaderMap;
 use axum::http::header::USER_AGENT;
 use axum::http::request::Parts;
-use axum::http::HeaderMap;
 
 /// 认证事件的来源维度。channel(public/admin)由 handler 决定,不在此。
 #[derive(Clone, Debug, Default)]
@@ -140,7 +140,7 @@ pub struct TrustedHops(pub usize);
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve_client_ip, truncate_context_text, IpSources, MAX_CONTEXT_TEXT_CHARS};
+    use super::{IpSources, MAX_CONTEXT_TEXT_CHARS, resolve_client_ip, truncate_context_text};
     use std::net::{IpAddr, Ipv4Addr};
 
     fn ip(text: &str) -> IpAddr {

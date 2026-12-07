@@ -176,11 +176,13 @@ async fn member_index_scoped_by_tenant(repo: &dyn SearchIndexRepo, reader: &dyn 
         vec!["user".to_owned()],
         "两个租户的租户角色互不影响"
     );
-    assert!(reader
-        .get_member(tenant_b, second_user)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        reader
+            .get_member(tenant_b, second_user)
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     // 租户角色 / 状态:守卫(旧 seq 跳过)+ 只动本租户那一行。
     repo.apply_member_roles_set(tenant_a, first_user, &["user".to_owned()], 15)

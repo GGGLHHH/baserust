@@ -16,7 +16,7 @@
 //! covers: GET /api/v1/frontend/widgets/stats
 //! covers: GET /api/v1/admin/widgets
 
-mod http_support;
+use crate::http_support;
 
 use baserust::app::router;
 use serde_json::Value;
@@ -24,8 +24,8 @@ use std::sync::Arc;
 
 use baserust::kernel::authorization::{Permission, Policy};
 use http_support::{
-    admin_scoped, expect, expect_error, expect_json, mint, next_sse_event, user_token, Client,
-    TestServer, ADMIN, DEFAULT_TENANT,
+    ADMIN, Client, DEFAULT_TENANT, TestServer, admin_scoped, expect, expect_error, expect_json,
+    mint, next_sse_event, user_token,
 };
 use reqwest::{Method, StatusCode};
 use serde_json::json;
@@ -320,6 +320,8 @@ async fn sse_stream_receives_created_event() {
     let response = admin.get(&format!("{WIDGETS}/events")).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()["content-type"], "text/event-stream");
+    // 给前面的反代(nginx)看:这一个响应不要缓冲、逐帧透传(显式约定,见 app/router.rs)。
+    assert_eq!(response.headers()["x-accel-buffering"], "no");
     let mut stream = response.bytes_stream();
     let mut buffer = String::new();
 
@@ -330,6 +332,15 @@ async fn sse_stream_receives_created_event() {
         event.contains(r#""name":"sse-demo""#),
         "应含 widget JSON: {event}"
     );
+}
+
+/// 普通 JSON 响应不带 `X-Accel-Buffering`:反代照常缓冲(慢客户端不占着 app 的连接),只有 SSE 逐帧透传。
+#[tokio::test]
+async fn json_responses_keep_proxy_buffering() {
+    let (_server, admin) = start().await;
+    let response = admin.get(WIDGETS).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response.headers().get("x-accel-buffering").is_none());
 }
 
 /// SSE 行级 ownership:user 收不到别人的 widget,照收自己的。
@@ -727,7 +738,7 @@ async fn admin_list_for_platform_admin_with_user_tenant_role_is_own_only() {
 #[tokio::test]
 async fn tenant_admin_sees_admin_widget_list() {
     let server = TestServer::start().await; // seed 策略
-                                            // 别人(superadmin 在默认租户里也是 admin)建一个,admin 自己建一个
+    // 别人(superadmin 在默认租户里也是 admin)建一个,admin 自己建一个
     let other = server
         .login(http_support::SUPERADMIN, http_support::PASSWORD)
         .await;

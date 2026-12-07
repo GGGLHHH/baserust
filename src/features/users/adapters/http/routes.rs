@@ -514,11 +514,13 @@ mod tests {
         assert!(forbidden(&[], &["superadmin"]), "授出");
         assert!(forbidden(&["superadmin"], &[]), "撤掉");
         assert!(forbidden(&["superadmin"], &["platform_admin"]), "换掉");
-        assert!(assert_superadmin_untouched(
-            &to_strings(&["superadmin"]),
-            &to_strings(&["superadmin", "platform_admin"])
-        )
-        .is_ok());
+        assert!(
+            assert_superadmin_untouched(
+                &to_strings(&["superadmin"]),
+                &to_strings(&["superadmin", "platform_admin"])
+            )
+            .is_ok()
+        );
         assert!(
             assert_superadmin_untouched(&to_strings(&[]), &to_strings(&["platform_admin"])).is_ok()
         );

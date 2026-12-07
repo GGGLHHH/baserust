@@ -13,7 +13,8 @@ npx degit GGGLHHH/baserust my-app    # 只拉当前快照,无 .git;进去再 git
 
 ## 开发环境
 
-- Rust 工具链版本由仓库根的 `rust-toolchain.toml` 决定(`rustup` 会自动装);命令用 [just](https://github.com/casey/just)。
+- Rust 工具链版本由仓库根的 `rust-toolchain.toml` 决定(现为 1.100,`rustup` 会自动装;`Dockerfile` 的构建镜像用同一个版本);命令用 [just](https://github.com/casey/just)。
+  两个 crate 都是 edition 2024。最低支持的 Rust 版本(MSRV)是 `Cargo.toml` 的 `rust-version`(现为 1.94,由 sqlx 0.9 决定),CI 的 MSRV job 守着。
 - `just lint` / `just fmt` 另外要 nightly 的 rustfmt(Google Rust 风格指南要求的三项格式化配置只有 nightly 支持):
   `rustup toolchain install nightly --profile minimal --component rustfmt`。
 
@@ -147,8 +148,23 @@ just test          # 默认:零 DB,单测 + API 集成 + 黑盒 HTTP 验收 + Op
 just test-http     # 只跑黑盒 HTTP 验收(tests/http_*.rs:真实端口 + reqwest,换 web 框架时原样当验收标准)
 just pg-test-grant # 一次性:给 app_owner(sqlx::test 建库 / 迁移的账号)授 CREATEDB + CREATE ON DATABASE
 just test-pg       # repo conformance 打真 PG(sqlx::test 临时库以 app_owner 迁移、仓储走运行时账号 app;再加 RLS 审计)
-just test-all      # 内存 + PG + NATS
+just test-nats     # 事件总线契约 + JetStream 冒烟打真 NATS
+just test-s3       # S3ObjectStore 打真 minio(上传 / 读回 / presign 的 URL 真能用;动了 aws-sdk 的 feature 之后跑)
+just test-all      # 内存 + PG + NATS + minio
+just deny          # 依赖的漏洞公告 / 许可证 / 来源(cargo-deny,配置在 deny.toml;动了依赖之后跑,CI 每次都跑)
 ```
+
+集成测试按「进程级全局状态能否共存」归成三个二进制:`api`(进程内接口与规则测试)、`http`(黑盒 HTTP 验收)、
+`conformance`(仓储 / 总线契约),另有三个必须独占进程的单测(见 `Cargo.toml` 的 `[[test]]`)。文件仍然平铺在 `tests/` 下,
+由分组根 `tests/{api,http,conformance}.rs` 用 `mod` 引入 —— **新加的测试文件要在对应的根里登记一行 `mod`**,漏了
+`test_groups` 守卫会报红。单跑一个文件的测试:`cargo test --test http http_users::`。
+
+这么分是因为每个测试二进制都要链接整个应用:原先 `tests/` 下每个文件一个二进制(四十多个),改一行库代码要全部重链,
+默认并发下还会把内存提交量打爆(Windows 上报「页面文件太小」)。合并之后,再加上 dev profile 里依赖不带调试信息
+(`[profile.dev.package."*"] debug = false`),重编时间和 `target/` 的体积都降到原来的几分之一。
+
+要量「改了某处有没有变快」:`examples/loadgen.rs` 是一个只依赖 reqwest + tokio 的压测小工具(并发请求、吞吐、延迟分位数),
+用法见它的文件头。
 
 防漂移:`widget_repo_contract` 一份契约,内存实现和 PG 实现各跑一遍,任一方在软删过滤/分页/幂等/审计上偏离立刻被抓。
 

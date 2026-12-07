@@ -17,15 +17,15 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::time;
 
+use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::response::Response;
-use axum::Router;
 use tower::ServiceExt; // oneshot
 
 use uuid::Uuid;
 
-use baserust::app::{build_router, AppState};
+use baserust::app::{AppState, build_router};
 use baserust::features::auth::{AppTokenSigner, AppTokenVerifier};
 use baserust::features::widget::{InMemoryWidgetRepo, WidgetService};
 use baserust::kernel::authorization::{Permission, Policy};

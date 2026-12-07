@@ -8,7 +8,7 @@
 //! 结束(含断言失败 panic)由 [`Cleanup`] 的 drop 再清一次 —— 失败也不在共享库里留脏数据。
 #![cfg(feature = "pg-conformance")]
 
-use baserust::app::avatar_repair::{repair_legacy_avatars, AvatarRepairPools};
+use baserust::app::avatar_repair::{AvatarRepairPools, repair_legacy_avatars};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{AssertSqlSafe, PgPool};
 use std::{env, thread};

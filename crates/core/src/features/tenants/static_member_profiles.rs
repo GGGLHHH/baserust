@@ -47,10 +47,12 @@ mod tests {
         let got = profiles.batch(&[id, Uuid::now_v7()]).await.unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!(got[&id].display_name.as_deref(), Some("A"));
-        assert!(StaticMemberProfiles::new()
-            .batch(&[id])
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(
+            StaticMemberProfiles::new()
+                .batch(&[id])
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }

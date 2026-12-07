@@ -2,8 +2,8 @@ use std::fs;
 use std::net::SocketAddr;
 
 use anyhow::Context;
-use figment::providers::Env;
 use figment::Figment;
+use figment::providers::Env;
 use serde::Deserialize;
 
 use crate::infra::percent;
@@ -111,6 +111,15 @@ pub struct Config {
     /// mock 样本数据文件路径,`MOCK_FILE`。未设 → 编译期嵌入的 `mock.toml`。
     #[serde(default)]
     pub mock_file: Option<String>,
+
+    /// 运行时账号连接池(请求路径)的连接数上限,`DB_POOL_MAX`,默认 10。**每个 schema 一个池**:一个进程最多连
+    /// app / idm / content / search / ops 五个,再加三个 system 池([`Config::db_system_pool_max`])。
+    /// 调大之前先算 Postgres 的 `max_connections`(默认 100)够不够所有进程、所有池分。配 0 按 1 处理。
+    #[serde(default = "default_db_pool_max")]
+    pub db_pool_max: u32,
+    /// system 账号连接池(后台任务 / 平台级读)的连接数上限,`DB_SYSTEM_POOL_MAX`,默认 4。配 0 按 1 处理。
+    #[serde(default = "default_db_system_pool_max")]
+    pub db_system_pool_max: u32,
 
     /// app schema 的数据库连接,按 role 分字段(镜像 Go 的 `AppDBConfig`)。
     /// 用 app role 连接,靠 role 的 search_path 落到 app schema,代码/SQL 都不写 schema 前缀。
@@ -276,6 +285,12 @@ fn default_bind_addr() -> SocketAddr {
 fn default_db_port() -> u16 {
     5432
 }
+fn default_db_pool_max() -> u32 {
+    10
+}
+fn default_db_system_pool_max() -> u32 {
+    4
+}
 fn default_db_database() -> String {
     "baserust".into()
 }
@@ -356,6 +371,8 @@ impl Default for Config {
             log_file: None,
             seed_file: None,
             mock_file: None,
+            db_pool_max: default_db_pool_max(),
+            db_system_pool_max: default_db_system_pool_max(),
             app_db_host: None,
             app_db_port: default_db_port(),
             app_db_database: default_db_database(),
@@ -710,6 +727,24 @@ mod tests {
         assert_eq!(development.app_environment, Profile::Development);
     }
 
+    /// 连接池上限:不配就是 10 / 4(原先写死在代码里的值),`DB_POOL_MAX` / `DB_SYSTEM_POOL_MAX` 可调。
+    #[test]
+    fn pool_limits_default_to_previous_constants_and_are_configurable() {
+        let defaults: Config = Figment::new().extract().expect("全缺省应能解析");
+        assert_eq!(defaults.db_pool_max, 10);
+        assert_eq!(defaults.db_system_pool_max, 4);
+        assert_eq!(Config::default().db_pool_max, 10);
+        assert_eq!(Config::default().db_system_pool_max, 4);
+
+        let config: Config = Figment::new()
+            .merge(Serialized::default("db_pool_max", 25))
+            .merge(Serialized::default("db_system_pool_max", 2))
+            .extract()
+            .expect("连接池上限应能解析");
+        assert_eq!(config.db_pool_max, 25);
+        assert_eq!(config.db_system_pool_max, 2);
+    }
+
     fn config_with_host(host: Option<&str>) -> Config {
         Config {
             app_db_host: host.map(Into::into),
@@ -768,10 +803,12 @@ mod tests {
         );
         // 空串当没设(compose 里 `${X:-}` 会传空串进来)
         config.app_db_system_user = Some(String::new());
-        assert!(config
-            .app_system_database_url()
-            .unwrap()
-            .starts_with("postgres://app_system:"));
+        assert!(
+            config
+                .app_system_database_url()
+                .unwrap()
+                .starts_with("postgres://app_system:")
+        );
 
         let config = Config {
             content_db_host: Some("pg".into()),

@@ -8,11 +8,11 @@ use idm::NewUser;
 use std::fmt::Debug;
 use std::sync::{Arc, Mutex};
 use tracing::field::{Field, Visit};
-use tracing::{subscriber, Event, Level, Subscriber};
-use tracing_subscriber::layer::{Context, SubscriberExt};
+use tracing::{Event, Level, Subscriber, subscriber};
 use tracing_subscriber::Layer;
+use tracing_subscriber::layer::{Context, SubscriberExt};
 
-use baserust::app::seed::{apply, IdmSeedRepos, SeedData};
+use baserust::app::seed::{IdmSeedRepos, SeedData, apply};
 use idm::{
     FakeHasher, InMemoryMemberRepo, InMemoryRoleRepo, InMemoryTenantRepo, InMemoryUserRepo,
     UserRepo,

@@ -3,9 +3,8 @@
 //! 无 feature 时整文件 cfg 掉 → 0 测试(默认 `cargo test` 零 DB 不受影响)。
 #![cfg(feature = "pg-conformance")]
 
-// support 与 widget conformance 共用(各 test target 独立编译,各自 `#[path]` 引入不冲突)。
-#[path = "support/mod.rs"]
-mod support;
+// support 由分组根 tests/conformance.rs 声明一次,这里和 widget / profile conformance 共用。
+use crate::support;
 
 use baserust::app::policy_repo;
 use baserust::app::seed::SeedData;
@@ -91,12 +90,14 @@ async fn reseed_adds_new_perms_and_platform_admin_to_existing_store(
     .execute(&runtime_pool)
     .await?;
     let before = policy_repo::load_policy(&runtime_pool).await.unwrap();
-    assert!(!before
-        .permissions_for(RoleNames {
-            platform: &["superadmin".to_owned()],
-            tenant: &[],
-        })
-        .contains(&Permission::OpsRead));
+    assert!(
+        !before
+            .permissions_for(RoleNames {
+                platform: &["superadmin".to_owned()],
+                tenant: &[],
+            })
+            .contains(&Permission::OpsRead)
+    );
 
     policy_repo::seed_authorization(&runtime_pool, &seed)
         .await
@@ -241,23 +242,27 @@ async fn cross_scope_rows_are_ignored_on_load(pool: PgPool) -> sqlx::Result<()> 
         (vec!["superadmin".to_owned()], vec![]),
         (vec![], vec!["superadmin".to_owned()]),
     ] {
-        assert!(!policy
-            .permissions_for(RoleNames {
-                platform: &platform,
-                tenant: &tenant,
-            })
-            .contains(&Permission::WidgetRead));
+        assert!(
+            !policy
+                .permissions_for(RoleNames {
+                    platform: &platform,
+                    tenant: &tenant,
+                })
+                .contains(&Permission::WidgetRead)
+        );
     }
     for (platform, tenant) in [
         (vec!["admin".to_owned()], vec![]),
         (vec![], vec!["admin".to_owned()]),
     ] {
-        assert!(!policy
-            .permissions_for(RoleNames {
-                platform: &platform,
-                tenant: &tenant,
-            })
-            .contains(&Permission::UsersAdmin));
+        assert!(
+            !policy
+                .permissions_for(RoleNames {
+                    platform: &platform,
+                    tenant: &tenant,
+                })
+                .contains(&Permission::UsersAdmin)
+        );
     }
     Ok(())
 }

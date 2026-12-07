@@ -3,8 +3,8 @@
 
 use std::time::{Duration, Instant};
 
-use async_nats::connection::State as ConnectionState;
 use async_nats::Client;
+use async_nats::connection::State as ConnectionState;
 use futures_util::future;
 use sqlx::PgPool;
 use tokio::time;

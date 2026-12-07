@@ -4,11 +4,11 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::response::Response;
-use axum::{body, Router};
+use axum::{Router, body};
 use idm::LoginInput;
 use tower::ServiceExt;
 
-use baserust::app::{build_router, AppState, Mount};
+use baserust::app::{AppState, Mount, build_router};
 use baserust::infra::config::Config;
 
 async fn setup() -> (Router, AppState) {

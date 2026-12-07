@@ -488,7 +488,7 @@ impl MemoryOpsStore {
         }
     }
 
-    /// 中毒 → 按 [`lock_or_reset`] 的锁中毒策略清空重来(内存版只是最近一段的缓存,丢了可以接受)。
+    /// 中毒 → 按 [`lock_or_reset()`] 的锁中毒策略清空重来(内存版只是最近一段的缓存,丢了可以接受)。
     fn lock(&self) -> MutexGuard<'_, MemoryInner> {
         lock_or_reset(&self.inner, MemoryInner::new)
     }

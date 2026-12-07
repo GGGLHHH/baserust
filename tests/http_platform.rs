@@ -7,9 +7,9 @@
 //! covers: GET /readyz
 //! covers: GET /api/v1/frontend/permissions/me
 
-mod http_support;
+use crate::http_support;
 
-use http_support::{expect, expect_error, expect_json, TestServer, ADMIN, PASSWORD, USER};
+use http_support::{ADMIN, PASSWORD, TestServer, USER, expect, expect_error, expect_json};
 use reqwest::{Method, StatusCode};
 
 #[tokio::test]
@@ -156,10 +156,12 @@ async fn cors_dev_permissive() {
         "预检应成功: {}",
         preflight.status()
     );
-    assert!(preflight
-        .headers()
-        .get("access-control-allow-origin")
-        .is_some());
+    assert!(
+        preflight
+            .headers()
+            .get("access-control-allow-origin")
+            .is_some()
+    );
 
     let response = client
         .request(Method::GET, "/api/v1/frontend/widgets")

@@ -25,7 +25,7 @@
 //! covers: GET /api/v1/frontend/contents/{id}/objects
 //! covers: GET /api/v1/frontend/contents/{id}/preview
 
-mod http_support;
+use crate::http_support;
 
 use baserust::app::AppContentService;
 use bytes::Bytes;
@@ -34,12 +34,12 @@ use std::sync::Arc;
 use baserust::kernel::authorization::{Permission, Policy};
 use content::ObjectStore as _;
 use http_support::{
-    admin_scoped, expect, expect_error, expect_json, mint, user_token, Client, TestServer, ADMIN,
-    PASSWORD, USER,
+    ADMIN, Client, PASSWORD, TestServer, USER, admin_scoped, expect, expect_error, expect_json,
+    mint, user_token,
 };
 use reqwest::multipart::{Form, Part};
 use reqwest::{Method, Response, StatusCode};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 const CONTENTS: &str = "/api/v1/frontend/contents";
@@ -664,8 +664,10 @@ async fn upload_lands_in_current_tenant() {
     .await;
     assert_eq!(prepared["content"]["tenant_id"], tenant_id, "{prepared}");
     let id = string_of(&prepared["content"]["id"]);
-    assert!(string_of(&prepared["object"]["object_key"])
-        .starts_with(&format!("tenants/{tenant_id}/{id}/")));
+    assert!(
+        string_of(&prepared["object"]["object_key"])
+            .starts_with(&format!("tenants/{tenant_id}/{id}/"))
+    );
     assert_eq!(list_ids(&client).await.len(), 3);
 }
 
@@ -1339,8 +1341,10 @@ async fn prepare_upload_on_memory_backend_signals_fallback() {
     assert_eq!(prepared["object"]["status"], "created");
     assert_eq!(prepared["object"]["file_name"], "a.txt");
     let id = string_of(&prepared["content"]["id"]);
-    assert!(string_of(&prepared["object"]["object_key"])
-        .starts_with(&format!("tenants/{DEFAULT_TENANT}/{id}/")));
+    assert!(
+        string_of(&prepared["object"]["object_key"])
+            .starts_with(&format!("tenants/{DEFAULT_TENANT}/{id}/"))
+    );
 
     let metadata = expect_json(
         user.get(&format!("{CONTENTS}/{id}/metadata")).await,

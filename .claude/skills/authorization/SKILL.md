@@ -34,7 +34,7 @@ oauth2 scopes = "which perm gates this op". Ownership is runtime/data-dependent 
 
 | truth | file |
 |---|---|
-| which perms exist | `Permission` enum — `crates/core/src/kernel/authorization.rs`(OpenAPI schema 标记类型 `PermissionSchema` 在 `src/infra/authorization.rs`) |
+| which perms exist | `Permission` enum — `crates/core/src/kernel/authorization/permission.rs`(OpenAPI schema 标记类型 `PermissionSchema` 在 `src/infra/authorization.rs`) |
 | endpoint → perm (**docs**) | `infra/operation_permissions.rs` — add one row |
 | endpoint → perm (**enforce**) | the handler's `require_scoped` |
 | role → perms | `RoleName::default_permissions` → `role_permissions` 表(运行期可改) |

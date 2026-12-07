@@ -12,15 +12,15 @@ use axum::extract::State;
 use axum::http::{Request, StatusCode};
 use axum::middleware::from_fn_with_state;
 use axum::routing::{delete, get, post};
-use axum::{body, Router};
+use axum::{Router, body};
 use baserust::features::auth::ScopedTenant;
 use baserust::kernel::tenant_id::DEFAULT_TENANT_ID;
 use serde_json::Value;
 use tower::ServiceExt; // oneshot
 use uuid::Uuid;
 
-use baserust::app::{build_router, AppState, Mount};
-use baserust::features::auth::{authenticate, AppTokenSigner};
+use baserust::app::{AppState, Mount, build_router};
+use baserust::features::auth::{AppTokenSigner, authenticate};
 use baserust::infra::authorization::TokenScope;
 use baserust::infra::config::Config;
 use baserust::infra::http::audit::CurrentUser;

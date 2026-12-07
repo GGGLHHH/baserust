@@ -7,7 +7,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use idm::OutboxRepo;
 
-use crate::infra::outbox::{build_outbox_item, OutboxItem, OutboxRecordRef, OutboxSource};
+use crate::infra::outbox::{OutboxItem, OutboxRecordRef, OutboxSource, build_outbox_item};
 use crate::kernel::app_error::AppError;
 
 /// idm 发件箱 → relay 的 `OutboxSource`(subject 前缀 `events.idm.`)。

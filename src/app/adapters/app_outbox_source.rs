@@ -10,7 +10,7 @@
 use async_trait::async_trait;
 
 use crate::features::profile::{AppOutboxRecord, InMemoryAppOutbox, PgAppOutbox};
-use crate::infra::outbox::{build_outbox_item, OutboxItem, OutboxRecordRef, OutboxSource};
+use crate::infra::outbox::{OutboxItem, OutboxRecordRef, OutboxSource, build_outbox_item};
 use crate::kernel::app_error::AppError;
 
 fn to_item(record: AppOutboxRecord) -> OutboxItem {

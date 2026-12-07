@@ -18,6 +18,7 @@ use serde::Deserialize;
 use crate::app::seed::{self, IdmSeedRepos, SeedData, TenantSeed, UserSeed};
 use crate::features::profile::{ProfileFields, ProfileRepo};
 use crate::features::widget::WidgetRepo;
+use crate::kernel::app_error::AppError;
 use crate::kernel::authorization::RoleName;
 use crate::kernel::pagination::PageParams;
 use crate::kernel::tenant_id::TenantId;
@@ -176,7 +177,8 @@ pub async fn apply(
 
     // widget 按租户写:`tenant`(slug)缺省 = `default`(seed 声明的默认租户)。slug 经 idm 解析成 id ——
     // 租户不存在就报错,不会悄悄落到别处。幂等键 = (租户, created_by, name),每个租户第一次用到时载入已有行。
-    // ponytail: 每租户取一页(上限 100);mock 是 demo 小数据,够用。真要大量样本再改 keyset 遍历。
+    // 幂等键每租户只载一页(上限 100):mock 是 demo 小数据,多数时候够用。租户里的 widget 超过一页时,已有的 mock 行
+    // 可能不在这一页里 —— 那种情况由下面的唯一约束兜住(Conflict = 已经在了,跳过),不遍历全表。
     let mut seen: HashMap<String, TenantWidgets> = HashMap::new();
     let mut created = 0usize;
     for widget_seed in &data.widgets {
@@ -207,12 +209,19 @@ pub async fn apply(
         if keys.contains(&key) {
             continue; // 幂等:同租户 + 同 owner + 同 name 已存在 → 跳过
         }
-        widgets
+        match widgets
             .create(*tenant, key.name.clone(), key.created_by.clone())
             .await
-            .map_err(|e| anyhow::anyhow!("建 mock widget `{}` 失败: {e:?}", widget_seed.name))?;
+        {
+            Ok(_) => created += 1,
+            // 同租户 + 同创建者 + 同名的唯一约束报冲突 = 这一条已经在了(只是不在上面载入的那一页里):跳过。
+            // 演示数据不该因此让应用起不来。
+            Err(AppError::Conflict(_)) => {}
+            Err(error) => {
+                anyhow::bail!("建 mock widget `{}` 失败: {error:?}", widget_seed.name);
+            }
+        }
         keys.insert(key);
-        created += 1;
     }
 
     // profile:owner(username)解析成 user_id 主键 → upsert(主键即去重,天然幂等,无需 seen 集)。
@@ -320,6 +329,93 @@ password = "p"
 platform_roles = ["nope"]"#);
     }
 
+    /// 租户里的 widget 超过一页(幂等键只载第一页)时,已有的 mock widget 不在幂等键里 —— 再跑一遍不许因为
+    /// 撞唯一约束而报错(那会让非生产环境的应用起不来),也不许重复创建。
+    #[tokio::test]
+    async fn apply_survives_a_tenant_with_more_widgets_than_one_page() {
+        let users = InMemoryUserRepo::new();
+        let roles = InMemoryRoleRepo::new_shared_with(&users);
+        let tenants = InMemoryTenantRepo::new_shared_with(&users);
+        let members = InMemoryMemberRepo::new_shared_with(&users);
+        let repos = IdmSeedRepos {
+            users: &users,
+            roles: &roles,
+            tenants: &tenants,
+            members: &members,
+        };
+        let default_tenant = NewTenant {
+            slug: "default",
+            name: "默认组织",
+        };
+        tenants
+            .upsert_fixed(DEFAULT_TENANT_ID.as_uuid(), default_tenant, None)
+            .await
+            .unwrap();
+        let admin = NewUser {
+            username: "admin",
+            email: None,
+            password_hash: "h",
+        };
+        let admin = users.create(admin, None).await.unwrap();
+        let widgets = InMemoryWidgetRepo::new();
+        let profiles = InMemoryProfileRepo::new();
+        let data = MockData {
+            widgets: vec![WidgetSeed {
+                name: "admin-w".into(),
+                owner: "admin".into(),
+                tenant: None,
+            }],
+            profiles: vec![],
+            tenants: vec![],
+            members: vec![],
+            users: vec![],
+        };
+
+        apply(&widgets, &profiles, repos, &FakeHasher, &data)
+            .await
+            .unwrap();
+        // 之后同一个租户里又多出一百多条(开发时在界面上建的):mock 那一条被挤出第一页。
+        for index in 0..120 {
+            widgets
+                .create(
+                    DEFAULT_TENANT_ID,
+                    format!("bulk-{index}"),
+                    Some(admin.id.to_string()),
+                )
+                .await
+                .unwrap();
+        }
+
+        apply(&widgets, &profiles, repos, &FakeHasher, &data)
+            .await
+            .expect("已有的 mock widget 不在第一页时,再跑一遍也应成功");
+
+        let mut mock_rows = 0;
+        for page in 1..=2 {
+            let params = PageParams::Offset {
+                page,
+                size: 100,
+                with_total: false,
+            };
+            let listed = widgets
+                .list(
+                    DEFAULT_TENANT_ID,
+                    &params,
+                    None,
+                    Default::default(),
+                    Default::default(),
+                )
+                .await
+                .unwrap();
+            mock_rows += listed
+                .items
+                .iter()
+                .filter(|widget| widget.name == "admin-w")
+                .count();
+        }
+        assert_eq!(mock_rows, 1, "mock widget 不应重复创建");
+    }
+
     /// 幂等:同一份 mock 跑两遍,widget 不重复创建、profile 值稳定、演示租户 / 成员关系不重复。
     #[tokio::test]
     async fn apply_is_idempotent() {
@@ -380,22 +476,26 @@ platform_roles = ["nope"]"#);
                 display_name: Some("Uma".into()),
                 phone: None,
             }],
-            tenants: vec![toml::from_str(
-                r#"slug = "demo"
+            tenants: vec![
+                toml::from_str(
+                    r#"slug = "demo"
 name = "演示组织""#,
-            )
-            .unwrap()],
+                )
+                .unwrap(),
+            ],
             members: vec![MemberSeed {
                 username: "user".into(),
                 tenant: "demo".into(),
                 roles: vec!["user".into()],
             }],
-            users: vec![toml::from_str(
-                r#"username = "pa"
+            users: vec![
+                toml::from_str(
+                    r#"username = "pa"
 password = "pwd"
 platform_roles = ["platform_admin"]"#,
-            )
-            .unwrap()],
+                )
+                .unwrap(),
+            ],
         };
 
         apply(&widgets, &profiles, repos, &FakeHasher, &data)

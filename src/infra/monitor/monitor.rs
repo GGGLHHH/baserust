@@ -1,5 +1,5 @@
-//! 进程内监控的本体 [`Monitor`]:累计计数、环形快照、窗口 / 历史 / 每分钟落盘的增量计算,
-//! 以及请求统计中间件 [`track_requests`]。模块总览见上一级 [`crate::infra::monitor`]。
+//! 进程内监控的本体 [`Monitor`]:累计计数、环形快照、窗口 / 历史 / 每分钟落盘的增量计算。
+//! 请求统计中间件在 `track_requests.rs`,锁中毒策略在 `lock_or_reset.rs`;模块总览见上一级 [`crate::infra::monitor`]。
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -7,14 +7,11 @@ use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use std::{cmp, mem};
 
-use axum::extract::{MatchedPath, Request};
-use axum::middleware::Next;
-use axum::response::Response;
 use metrics_process::collector;
 use time::OffsetDateTime;
 
 use super::histogram::Histogram;
-use super::logs;
+use super::lock_or_reset;
 use super::report::{
     DbOperationStats, DependencyCheck, HistoryPoint, InstanceReport, InstanceRole, OutboxStatus,
     PoolStatus, ProcessStatus, ProjectorStatus, RouteStats, SseStatus, TrafficSummary,
@@ -28,21 +25,6 @@ pub const RETENTION: Duration = Duration::from_secs(3600);
 /// 环形缓冲容量:保留期内的快照数 + 1 个基线。
 const CAPACITY: usize = (RETENTION.as_secs() / SAMPLE_INTERVAL.as_secs()) as usize + 1;
 
-/// 不计入请求统计的路径:探针 / 指标抓取 / 监控页自己的轮询(否则监控页开着就成了流量主力)。
-const UNTRACKED_PATHS: [&str; 5] = [
-    "/health",
-    "/livez",
-    "/readyz",
-    "/metrics",
-    "/internal/monitoring",
-];
-/// 监控接口自己(实时 / 历史 / 日志)也不计入。
-const UNTRACKED_PREFIX: &str = "/api/v1/admin/monitoring";
-
-fn is_untracked(path: &str) -> bool {
-    UNTRACKED_PATHS.contains(&path) || path.starts_with(UNTRACKED_PREFIX)
-}
-
 /// 没匹配上任何路由的请求(404 扫描等)统一记成这个,防止任意 URL 把统计表撑爆。
 pub const UNMATCHED_ROUTE: &str = "unmatched";
 
@@ -51,38 +33,6 @@ pub const UNMATCHED_ROUTE: &str = "unmatched";
 pub fn global() -> &'static Monitor {
     static MONITOR: LazyLock<Monitor> = LazyLock::new(Monitor::new);
     &MONITOR
-}
-
-/// 请求统计中间件(挂在 `build_router` 的中间件栈里,panic 兜底之外,保证 500 也被记到)。
-pub async fn track_requests(request: Request, next: Next) -> Response {
-    if is_untracked(request.uri().path()) {
-        return next.run(request).await;
-    }
-    let route = request.extensions().get::<MatchedPath>().map_or_else(
-        || UNMATCHED_ROUTE.to_owned(),
-        |matched| matched.as_str().to_owned(),
-    );
-    let method = request.method().as_str().to_owned();
-    let request_id = request
-        .headers()
-        .get("x-request-id")
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned);
-    let monitor = global();
-    let _in_flight = monitor.request_started();
-    let started = Instant::now();
-    let response = next.run(request).await;
-    let status = response.status().as_u16();
-    let elapsed = started.elapsed();
-    let outcome = RequestOutcome {
-        method: &method,
-        route: &route,
-        status,
-        elapsed,
-    };
-    monitor.record_request(outcome);
-    logs::record_access(request_id, outcome);
-    response
 }
 
 /// 请求统计的键:方法 + 路由模板。字段顺序决定排序(先方法、再路由)。
@@ -346,33 +296,6 @@ impl GaugePeak {
     }
 }
 
-/// 取锁,锁中毒时按下面的**锁中毒策略**换成新状态。永不 panic、永不报错。
-///
-/// # 锁中毒策略
-///
-/// 本项目统一的做法:保护**可以丢弃**的进程内状态的 `Mutex` 都照此处理(监控各锁、内存版监控存储、
-/// 前端错误上报的限流器、日志队列的接收端;新加的同类锁也一样)。中毒(之前有人持锁时 panic)时:
-///
-/// - **绝不读**中毒锁里的数据:它可能只改了一半;
-/// - 整份换成 `fresh()` 给的新状态,再 `clear_poison`,之后照常工作;
-/// - 不 panic、不永久报错:这些锁在请求路径或后台循环上(`track_requests` 还在 `CatchPanicLayer`
-///   之外,在那 panic 会直接断开连接),为一份可丢的状态让服务出错或功能永久失效不值得。
-///
-/// 丢掉状态后哪些量会跟着出错、怎么补偿,由各调用处自己写清(例如 [`Monitor`] 的「锁中毒」一节)。
-/// 状态不能丢的锁不适用这条策略:例如核心 crate 内存仓储里的业务数据,中毒时 `expect` panic,
-/// 请求经 `CatchPanicLayer` 变成 500,同样不读中毒数据。
-pub(crate) fn lock_or_reset<T>(mutex: &Mutex<T>, fresh: impl FnOnce() -> T) -> MutexGuard<'_, T> {
-    match mutex.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => {
-            let mut guard = poisoned.into_inner();
-            *guard = fresh();
-            mutex.clear_poison();
-            guard
-        }
-    }
-}
-
 fn counter_key(kind: &str, name: &str, field: &str) -> String {
     format!("{kind}:{name}:{field}")
 }
@@ -628,21 +551,21 @@ impl Monitor {
     fn process_status(&self, cpu_usage: CpuUsage) -> ProcessStatus {
         let metrics = collector::collect();
         let mut cpu = self.cpu();
-        if cpu_usage == CpuUsage::Refresh {
-            if let Some(total) = metrics.cpu_seconds_total {
-                let now = Instant::now();
-                if let Some(previous) = cpu.last {
-                    let wall = now.duration_since(previous.at).as_secs_f64();
-                    if wall > 0.0 {
-                        let busy = total - previous.cpu_seconds_total;
-                        cpu.percent = Some((busy / wall * 100.0).max(0.0));
-                    }
+        if cpu_usage == CpuUsage::Refresh
+            && let Some(total) = metrics.cpu_seconds_total
+        {
+            let now = Instant::now();
+            if let Some(previous) = cpu.last {
+                let wall = now.duration_since(previous.at).as_secs_f64();
+                if wall > 0.0 {
+                    let busy = total - previous.cpu_seconds_total;
+                    cpu.percent = Some((busy / wall * 100.0).max(0.0));
                 }
-                cpu.last = Some(CpuSample {
-                    at: now,
-                    cpu_seconds_total: total,
-                });
             }
+            cpu.last = Some(CpuSample {
+                at: now,
+                cpu_seconds_total: total,
+            });
         }
         ProcessStatus {
             rss_bytes: metrics.resident_memory_bytes,
@@ -1372,9 +1295,11 @@ mod tests {
             monitor.sse_closed("widgets");
         }
         let report = monitor.report(InstanceRole::Combined, vec![], vec![]);
-        assert!(sse_connections(&report)
-            .iter()
-            .all(|&connections| connections >= 0));
+        assert!(
+            sse_connections(&report)
+                .iter()
+                .all(|&connections| connections >= 0)
+        );
         monitor.sse_opened("widgets");
         monitor.sse_closed("widgets");
         monitor.sse_closed("widgets");

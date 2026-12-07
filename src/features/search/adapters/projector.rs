@@ -8,7 +8,7 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_nats::jetstream::consumer::{pull, AckPolicy, Consumer};
+use async_nats::jetstream::consumer::{AckPolicy, Consumer, pull};
 use async_nats::jetstream::{self, AckKind, Message};
 use serde::Deserialize;
 use time::OffsetDateTime;
@@ -264,10 +264,8 @@ impl Projector {
                         }
                     };
                     telemetry::record_projector_message(&self.name, outcome, &message);
-                    if should_ack {
-                        if let Err(error) = message.ack().await {
-                            tracing::warn!(error = %error, "projector ack 失败");
-                        }
+                    if should_ack && let Err(error) = message.ack().await {
+                        tracing::warn!(error = %error, "projector ack 失败");
                     }
                 }
                 changed = shutdown.changed() => {

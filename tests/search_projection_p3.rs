@@ -9,8 +9,9 @@
 //! `just check`/`just test`/`just lint` 全不受影响。跑它:`just test-search`
 //! (需全栈:先 `just up` 起 pg + nats + `just migrate-search`,`.env` 配好 pg + NATS_URL)。
 //!
-//! **关键设置**:`.env` 不设 `SEARCH_DB_HOST` → 默认无投影 backend。本测试在 `Config::try_new` **前**
-//! 补上 `SEARCH_DB_*`(只补没设的:环境里已给的 host / port 优先,方便指向别的测试库)才装得出 projector。
+//! **关键设置**:`.env` 不设 `SEARCH_DB_HOST` → 默认无投影 backend。本测试给 `Config` 补上 `SEARCH_DB_*`
+//! (只补进程环境里没设的:环境里已给的 host / port 优先,方便指向别的测试库;直接给字段赋值,不改进程环境变量)
+//! 才装得出 projector。
 //!
 //! **独立 durable**:dev server(若在跑)用固定 durable `admin_user_projector`;JetStream 同名
 //! durable 竞争投递(每条只给一个消费者)。故本测试**不** spawn `background.projector`,自建一个
@@ -19,7 +20,7 @@
 #![cfg(all(feature = "pg-conformance", feature = "nats-conformance"))]
 
 use async_nats::jetstream;
-use async_nats::jetstream::consumer::{pull, AckPolicy};
+use async_nats::jetstream::consumer::{AckPolicy, pull};
 use baserust::infra::jet_stream_publisher::DurableConsumer;
 use idm::{MemberKey, NewTenant};
 use sqlx::PgPool;
@@ -32,9 +33,9 @@ use tokio::time;
 use uuid::Uuid;
 
 use baserust::app::adapters::ProfileDisplayNames;
-use baserust::app::app_state::{connect_for_schema, connect_system_for_schema, Schema};
+use baserust::app::app_state::{Schema, connect_for_schema, connect_system_for_schema};
 use baserust::app::{AppState, Mount};
-use baserust::features::auth::adapters::emit::{emit_auth_event, success_data, SuccessEventData};
+use baserust::features::auth::adapters::emit::{SuccessEventData, emit_auth_event, success_data};
 use baserust::features::auth_audit::adapters::auth_event_projector::AuthEventProjector;
 use baserust::features::auth_audit::{
     AuthChannel, AuthEventQuery, AuthEventRepo, AuthEventType, PgAuthEventRepo,
@@ -42,7 +43,7 @@ use baserust::features::auth_audit::{
 use baserust::features::profile::{PgProfileRepo, PutProfile};
 use baserust::features::search::projector::Projector;
 use baserust::features::search::{
-    rebuild, AdminUserIndexRow, IdmSources, PgSearchIndexRepo, SearchIndexRepo, Watermarks,
+    AdminUserIndexRow, IdmSources, PgSearchIndexRepo, SearchIndexRepo, Watermarks, rebuild,
 };
 use baserust::features::users::model::CreateUser;
 use baserust::features::users::{ListUsers, UserSortField};
@@ -50,7 +51,7 @@ use baserust::infra::client_context::ClientContext;
 use baserust::infra::config::Config;
 use baserust::kernel::audit::AuditContext;
 use baserust::kernel::pagination::PageParams;
-use baserust::kernel::tenant_id::{TenantId, DEFAULT_TENANT_ID};
+use baserust::kernel::tenant_id::{DEFAULT_TENANT_ID, TenantId};
 use idm::{MemberRepo, PgMemberRepo, PgTenantRepo, PgUserRepo, RegisterInput, TenantRepo};
 
 /// 轮询 `index_repo.get_member(tenant, user_id)` 直到 `predicate(&row)` 为真或超时;超时 → `None`。
@@ -67,21 +68,19 @@ async fn poll_member(
             .get_member(tenant, user_id)
             .await
             .expect("get_member 投影行不应报错")
+            && predicate(&row)
         {
-            if predicate(&row) {
-                return Some(row);
-            }
+            return Some(row);
         }
         time::sleep(Duration::from_millis(500)).await;
     }
     None
 }
 
-/// 只在环境里没设时才设(环境优先:`SEARCH_DB_PORT=15821` 之类指向测试库)。
-fn set_default_env(key: &str, value: &str) {
-    if env::var_os(key).is_none() {
-        env::set_var(key, value);
-    }
+/// 进程环境里没设这个变量 → 用测试缺省(环境优先:`SEARCH_DB_PORT=15821` 之类指向测试库)。
+/// 要在载入 `.env` **之前**问:dotenvy 会把 `.env` 的值写进进程环境,之后就分不清是谁设的。
+fn unset_in_env(key: &str) -> bool {
+    env::var_os(key).is_none()
 }
 
 /// 迁移要用 owner 账号(spec §4.4:运行时账号只有 DML,建不了表):同一个库,账号换成
@@ -101,15 +100,32 @@ async fn owner_pool(runtime: &PgPool, prefix: &str, runtime_user: &str) -> anyho
 
 #[tokio::test(flavor = "multi_thread")]
 async fn relay_and_projectors_work_with_rls_on() -> anyhow::Result<()> {
-    // 1. **先补 SEARCH_DB_*(Config::try_new 前)** 再载 .env —— dotenvy 默认不覆盖已设 env,
-    //    .env 无 SEARCH_DB_* → 我们设的值存活。默认端口 5432,本地 compose 的 PG 在 5821。
-    set_default_env("SEARCH_DB_HOST", "localhost");
-    set_default_env("SEARCH_DB_PORT", "5821");
-    set_default_env("SEARCH_DB_USER", "search");
-    set_default_env("SEARCH_DB_PASSWORD", "pwd");
-    set_default_env("SEARCH_DB_DATABASE", "baserust");
+    // 1. **SEARCH_DB_* 的测试缺省**:进程环境里没设的才补,优先级同以前(进程环境 > 测试缺省 > .env)。
+    //    先记下哪些没设,再载 .env,`Config::try_new` 之后直接给 Config 字段赋值 —— 不改进程环境变量
+    //    (2024 edition 的 `env::set_var` 是 unsafe,而工作区 `unsafe_code = "forbid"`)。
+    //    默认端口 5432,本地 compose 的 PG 在 5821。
+    let default_host = unset_in_env("SEARCH_DB_HOST");
+    let default_port = unset_in_env("SEARCH_DB_PORT");
+    let default_user = unset_in_env("SEARCH_DB_USER");
+    let default_password = unset_in_env("SEARCH_DB_PASSWORD");
+    let default_database = unset_in_env("SEARCH_DB_DATABASE");
     dotenvy::from_path(".env").ok();
-    let config = Config::try_new()?;
+    let mut config = Config::try_new()?;
+    if default_host {
+        config.search_db_host = Some("localhost".to_owned());
+    }
+    if default_port {
+        config.search_db_port = 5821;
+    }
+    if default_user {
+        config.search_db_user = "search".to_owned();
+    }
+    if default_password {
+        config.search_db_password = "pwd".to_owned();
+    }
+    if default_database {
+        config.search_db_database = "baserust".to_owned();
+    }
     assert!(
         config.search_database_url().is_some(),
         "缺 SEARCH backend:测试应已设 SEARCH_DB_HOST"

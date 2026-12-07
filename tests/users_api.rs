@@ -13,19 +13,19 @@ use baserust::kernel::tenant_id::DEFAULT_TENANT_ID;
 use idm::{InMemoryMemberRepo, InMemoryTenantRepo, NewRole, RoleScope, SessionRepo, UserRepo};
 use serde_json::Value;
 use std::sync::Arc;
-use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 
+use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::response::Response;
-use axum::Router;
 use tower::ServiceExt; // oneshot
 
 use uuid::Uuid;
 
 use baserust::app::adapters::InProcessProfileDirectory;
-use baserust::app::{build_router, AppState};
+use baserust::app::{AppState, build_router};
 use baserust::features::auth::{AppTokenSigner, AppTokenVerifier};
 use baserust::features::profile::{
     InMemoryProfileRepo, ProfileRepo, ProfileService, StaticAvatarProbe,

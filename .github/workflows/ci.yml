@@ -92,3 +92,27 @@ jobs:
           PGPASSWORD: baserust
       - name: Test against Postgres
         run: just test-pg
+
+  # Cargo.toml 声明的最低 Rust 版本(rust-version)真的能编过:两个 crate、全部 feature(不含测试)。
+  # 版本只写在 Cargo.toml 一处(crates/core 的 rust-version 跟它保持一致),这里读出来用。
+  msrv:
+    name: MSRV
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read rust-version
+        id: msrv
+        run: echo "version=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)" >> "$GITHUB_OUTPUT"
+      - name: Install toolchain
+        run: rustup toolchain install ${{ steps.msrv.outputs.version }} --profile minimal
+      - uses: Swatinem/rust-cache@v2
+      - name: Check
+        run: cargo +${{ steps.msrv.outputs.version }} check --workspace --all-features --locked
+
+  # 依赖的漏洞公告 / 许可证 / 来源(配置在 deny.toml;本机 `just deny`)。
+  deny:
+    name: cargo-deny
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2

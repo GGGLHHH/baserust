@@ -6,16 +6,16 @@
 //!
 //! 平台管理员都经真实接口产生:superadmin 后台登录 → 角色目录取 `platform_admin` → 建号授予 → 该账号后台登录。
 
-mod http_support;
+use crate::http_support;
 
-use reqwest::multipart::{Form, Part};
 use reqwest::Response;
+use reqwest::multipart::{Form, Part};
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
 
 use baserust::features::users::UserAdminService;
 use http_support::{
-    expect, expect_error, expect_json, Client, TestServer, ADMIN, PASSWORD, SUPERADMIN, USER,
+    ADMIN, Client, PASSWORD, SUPERADMIN, TestServer, USER, expect, expect_error, expect_json,
 };
 use reqwest::StatusCode;
 use serde_json::json;
@@ -457,9 +457,11 @@ async fn platform_admin_cannot_grant_platform_admin() {
     let (_platform_admin, platform_admin) = appoint(&server, &superadmin, "pa1").await;
     let platform_admin_role = role_id(&superadmin, "platform_admin").await; // 拿 superadmin 看得到的 id 去试
 
-    assert!(!catalog_names(&platform_admin)
-        .await
-        .contains(&"platform_admin".to_owned()));
+    assert!(
+        !catalog_names(&platform_admin)
+            .await
+            .contains(&"platform_admin".to_owned())
+    );
     expect_error(
         platform_admin.post_json(
             USERS,
@@ -581,9 +583,11 @@ async fn superadmin_role_never_grantable_via_api() {
     let superadmin = server.login_admin(SUPERADMIN, PASSWORD).await;
     let (_platform_admin, platform_admin) = appoint(&server, &superadmin, "pa1").await;
 
-    assert!(!catalog_names(&superadmin)
-        .await
-        .contains(&"superadmin".to_owned()));
+    assert!(
+        !catalog_names(&superadmin)
+            .await
+            .contains(&"superadmin".to_owned())
+    );
 
     // 建号带 superadmin:superadmin 本人、平台管理员都 403
     for client in [&superadmin, &platform_admin] {

@@ -641,11 +641,9 @@ async fn memory_tenant_isolation() {
 }
 
 // ── 入口 2:PG(需 --features pg-conformance + DATABASE_URL 连 app_owner + 跑着的 pg;仓储走运行时账号)──
-// support 提到顶层声明:#[path] 基目录是 tests/,正确指向 tests/support/mod.rs
-// (放进 mod pg 内会被推成 tests/pg/support/mod.rs)。
+// support 由分组根 tests/conformance.rs 声明一次(tests/support/mod.rs),这里引进来给 mod pg 用。
 #[cfg(feature = "pg-conformance")]
-#[path = "support/mod.rs"]
-mod support;
+use crate::support;
 
 #[cfg(feature = "pg-conformance")]
 mod pg {

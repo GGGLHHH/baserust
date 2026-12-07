@@ -9,9 +9,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::Router;
 use axum::extract::State;
 use axum::routing::get;
-use axum::Router;
 use reqwest::Client;
 use time::{Duration as TimeDuration, OffsetDateTime};
 use tokio::sync::watch;
@@ -19,9 +19,9 @@ use tokio::time::{self as tokio_time, Instant as TokioInstant};
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
+use crate::app::Mount;
 use crate::app::app_state::AppState;
 use crate::app::probes::Probes;
-use crate::app::Mount;
 use crate::infra::authorization::TokenScope;
 use crate::infra::config::Config;
 use crate::infra::http::audit::CurrentUser;
@@ -37,7 +37,7 @@ use crate::infra::monitor::store::{
     self, InstanceDbOperationTotals, InstanceRouteTotals, LogEntry, LogPage, LogQuery,
     MemoryOpsStore, OpsStore, PeriodTotals, Retention, Severity, StoredLog,
 };
-use crate::infra::monitor::{self, logs, SAMPLE_INTERVAL};
+use crate::infra::monitor::{self, SAMPLE_INTERVAL, logs};
 use crate::infra::telemetry::MetricsSampler;
 use crate::kernel::app_error::AppError;
 use crate::kernel::authorization::Permission;
@@ -329,10 +329,10 @@ pub async fn list_monitoring_logs(
     if !(1..=200).contains(&query.size) || query.page == 0 {
         return Err(AppError::Validation("size 需在 1~200 之间,page 从 1 开始".to_owned()).into());
     }
-    if let (Some(from), Some(to)) = (query.from, query.to) {
-        if from > to {
-            return Err(AppError::Validation("from 不能晚于 to".to_owned()).into());
-        }
+    if let (Some(from), Some(to)) = (query.from, query.to)
+        && from > to
+    {
+        return Err(AppError::Validation("from 不能晚于 to".to_owned()).into());
     }
     let log_query = LogQuery {
         from: query.from,

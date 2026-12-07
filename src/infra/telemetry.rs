@@ -5,9 +5,9 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use async_nats::jetstream::consumer::pull::Config as PullConsumerConfig;
-use async_nats::jetstream::consumer::Consumer;
 use async_nats::jetstream::Message;
+use async_nats::jetstream::consumer::Consumer;
+use async_nats::jetstream::consumer::pull::Config as PullConsumerConfig;
 use metrics_process::Collector;
 use tracing::Span;
 
@@ -46,7 +46,7 @@ pub const CLIENT_ERRORS_DROPPED: &str = "baserust_client_errors_dropped_total";
 
 /// 给指标写说明(`/metrics` 里的 `# HELP`)。装 recorder 后调一次。
 pub fn describe_metrics() {
-    use metrics::{describe_counter, describe_gauge, describe_histogram, Unit};
+    use metrics::{Unit, describe_counter, describe_gauge, describe_histogram};
     describe_gauge!(BUILD_INFO, "构建信息(常量 1,标签带版本)");
     describe_gauge!(DB_POOL_CONNECTIONS, "数据库连接池连接数(idle / in_use)");
     describe_gauge!(DB_POOL_MAX, "数据库连接池上限");

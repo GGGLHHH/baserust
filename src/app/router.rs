@@ -13,6 +13,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use axum::extract::{ConnectInfo, MatchedPath, Request};
+use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -27,12 +28,12 @@ use tower_http::cors::{self, CorsLayer};
 use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer};
 use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::trace::TraceLayer;
-use tracing::{field, Span};
-use utoipa::openapi::OpenApi as OpenApiSpec;
+use tracing::{Span, field};
 use utoipa::OpenApi;
+use utoipa::openapi::OpenApi as OpenApiSpec;
 use utoipa_axum::router::OpenApiRouter;
 
-use crate::app::{client_errors, monitoring, AppState};
+use crate::app::{AppState, client_errors, monitoring};
 use crate::features::{auth, auth_audit, content, profile, tenants, users, widget};
 use crate::health;
 use crate::infra::client_context::{self, TrustedHops};
@@ -225,6 +226,14 @@ pub fn build_router(state: AppState, config: &Config, mount: Mount) -> Router {
             HeaderName::from_static("referrer-policy"),
             HeaderValue::from_static("no-referrer"),
         ))
+        // SSE 响应带 `X-Accel-Buffering: no`:前面的 nginx 看到它,只对**这一个响应**关缓冲、逐帧透传。
+        // 把「事件流不许缓冲」写成显式约定,不依赖反代在缓冲模式下碰巧及时转发小帧(实测 nginx 1.31 会,
+        // 但这不是它承诺的行为)。按 Content-Type 认,新加的 SSE 端点不用各自记得加;普通 JSON 响应不带,
+        // 走反代默认的缓冲模式 —— 所以 nginx.conf 里不用整段 `proxy_buffering off`。
+        .layer(SetResponseHeaderLayer::if_not_present(
+            HeaderName::from_static("x-accel-buffering"),
+            sse_proxy_buffering,
+        ))
         .layer(cors_layer(config));
 
     // 文档端点(/docs、/api-docs/*)只在**非 prod** 暴露,prod 收起减少攻击面。
@@ -323,6 +332,15 @@ async fn timeout_or_408(
             )
         }
     }
+}
+
+/// `X-Accel-Buffering` 的取值:`Content-Type` 是 `text/event-stream` 的响应给 `no`(反代不缓冲),
+/// 其余响应不设这个头。挂在 [`build_router`] 的响应头那一层。
+fn sse_proxy_buffering(response: &Response) -> Option<HeaderValue> {
+    let content_type = response.headers().get(CONTENT_TYPE)?.to_str().ok()?;
+    content_type
+        .starts_with("text/event-stream")
+        .then(|| HeaderValue::from_static("no"))
 }
 
 /// panic 兜底:原始 panic 信息进**日志**,响应给统一的 500 `ErrorBody`(不泄露内部措辞)。
@@ -503,9 +521,9 @@ mod tests {
 
         use tracing::field::{Field, Visit};
         use tracing::span::{Attributes, Id, Record};
-        use tracing::{subscriber, Subscriber};
-        use tracing_subscriber::layer::{Context, SubscriberExt};
+        use tracing::{Subscriber, subscriber};
         use tracing_subscriber::Layer;
+        use tracing_subscriber::layer::{Context, SubscriberExt};
         use uuid::Uuid;
 
         /// 收集 span 上记录的字段(name=value)。

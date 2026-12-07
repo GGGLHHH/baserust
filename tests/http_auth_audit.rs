@@ -13,14 +13,14 @@
 //! covers: GET /api/v1/admin/auth/auth-events/stream
 //! covers: GET /api/v1/admin/auth/users/{id}/auth-events
 
-mod http_support;
+use crate::http_support;
 
 use baserust::features::auth_audit::model::to_row;
 use baserust::features::auth_audit::{AuthEventRepo, NewAuthEvent};
 use baserust::kernel::authorization::Permission;
 use http_support::{
-    expect, expect_error, expect_json, mint, next_sse_event, user_token, Client, TestServer, ADMIN,
-    DEFAULT_TENANT, PASSWORD, SUPERADMIN,
+    ADMIN, Client, DEFAULT_TENANT, PASSWORD, SUPERADMIN, TestServer, expect, expect_error,
+    expect_json, mint, next_sse_event, user_token,
 };
 use reqwest::StatusCode;
 use serde_json::Value;
@@ -1188,9 +1188,11 @@ async fn stats_empty_window_defaults() {
     .await;
     let activity = stats["activity"].as_array().unwrap();
     assert_eq!(activity.len(), 3);
-    assert!(activity
-        .iter()
-        .all(|b| b["success"] == 0 && b["failure"] == 0));
+    assert!(
+        activity
+            .iter()
+            .all(|b| b["success"] == 0 && b["failure"] == 0)
+    );
     for key in ["reasons", "types", "top_ips"] {
         assert_eq!(
             stats[key],
@@ -1416,6 +1418,8 @@ async fn sse_pushes_auth_event_frames() {
         "{:?}",
         response.headers()
     );
+    // 审计事件流在生产拓扑里走 nginx 的 idm 那个 location(默认的缓冲模式):这个头让它逐帧透传。
+    assert_eq!(response.headers()["x-accel-buffering"], "no");
     let mut stream = response.bytes_stream();
     let mut buffer = String::new();
 

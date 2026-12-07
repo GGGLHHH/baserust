@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::watch;
 use tokio::time;
 use uuid::Uuid;
@@ -202,10 +202,10 @@ impl OutboxRelay {
         }
 
         let published = published_ids.len();
-        if !published_ids.is_empty() {
-            if let Err(error) = self.source.mark_published(&published_ids).await {
-                tracing::warn!(error = %error, "outbox mark_published 失败,下轮重试(可能重复发布)");
-            }
+        if !published_ids.is_empty()
+            && let Err(error) = self.source.mark_published(&published_ids).await
+        {
+            tracing::warn!(error = %error, "outbox mark_published 失败,下轮重试(可能重复发布)");
         }
         published
     }

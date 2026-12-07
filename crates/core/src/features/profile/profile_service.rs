@@ -5,7 +5,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use super::model::{
-    is_allowed_avatar_mime, Profile, ProfileFields, ProfileView, PutProfile, PutProfileOutcome,
+    Profile, ProfileFields, ProfileView, PutProfile, PutProfileOutcome, is_allowed_avatar_mime,
 };
 use super::ports::{AvatarProbe, ProfileRepo};
 use crate::kernel::app_error::AppError;

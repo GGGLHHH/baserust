@@ -49,23 +49,27 @@ pg-test-grant:
 #   rls_audit 以 *_OWNER_DATABASE_URL 迁移三个 schema,再用 APP_DATABASE_URL(运行时)查系统目录、试 tenant_transaction。
 # 授权前置 pg-test-grant 自动跑(幂等:ALTER ROLE CREATEDB / GRANT 重复执行均 no-op)。
 test-pg: pg-test-grant
-    DATABASE_URL="{{app_owner_db_url}}" APP_DATABASE_URL="{{app_db_url}}" APP_OWNER_DATABASE_URL="{{app_owner_db_url}}" CONTENT_OWNER_DATABASE_URL="{{content_owner_db_url}}" SEARCH_DATABASE_URL="{{search_db_url}}" SEARCH_SYSTEM_DATABASE_URL="{{search_system_db_url}}" SEARCH_OWNER_DATABASE_URL="{{search_owner_db_url}}" OPS_DATABASE_URL="{{ops_db_url}}" cargo test --features pg-conformance --test widget_repo_conformance --test policy_repo_test --test event_bus_conformance --test profile_repo_conformance --test search_repo_conformance --test auth_event_repo_conformance --test ops_store_conformance --test rls_audit --test avatar_repair_pg -- --nocapture
+    DATABASE_URL="{{app_owner_db_url}}" APP_DATABASE_URL="{{app_db_url}}" APP_OWNER_DATABASE_URL="{{app_owner_db_url}}" CONTENT_OWNER_DATABASE_URL="{{content_owner_db_url}}" SEARCH_DATABASE_URL="{{search_db_url}}" SEARCH_SYSTEM_DATABASE_URL="{{search_system_db_url}}" SEARCH_OWNER_DATABASE_URL="{{search_owner_db_url}}" OPS_DATABASE_URL="{{ops_db_url}}" cargo test --features pg-conformance --test conformance -- --nocapture
 
 # NATS conformance(事件总线契约打真 NATS;先 `just up` 起 nats)+ JetStream 发布端冒烟
 test-nats:
-    NATS_URL="nats://localhost:{{env_var_or_default('NATS_PORT','2224')}}" cargo test --features nats-conformance --test event_bus_conformance --test jetstream_smoke -- --nocapture
+    NATS_URL="nats://localhost:{{env_var_or_default('NATS_PORT','2224')}}" cargo test --features nats-conformance --test conformance -- --nocapture event_bus_conformance:: jetstream_smoke::
+
+# minio / S3 对象存储后端冒烟(S3ObjectStore 打真 minio;先 `just up` 起 minio 并建好桶)
+test-s3:
+    S3_ENDPOINT="{{env_var_or_default('S3_ENDPOINT', 'http://localhost:' + env_var_or_default('MINIO_PORT', '9862'))}}" cargo test --features s3-conformance --test conformance -- --nocapture s3_object_store_smoke::
 
 # 黑盒 HTTP 验收(tests/http_*.rs):真实端口 + reqwest,测试体不认识 web 框架。也包含在 `just test` 里;单独跑用这个。
 test-http:
-    cargo test --test 'http_*'
+    cargo test --test http
 
 # OpenAPI 快照:接口有意变更后接受新快照(装了 cargo-insta 也可用 `cargo insta review` 逐处审)
 openapi-snapshot-accept:
-    INSTA_UPDATE=always cargo test --test openapi_snapshot
+    INSTA_UPDATE=always cargo test --test api openapi_snapshot
 
-# 全量:内存层(单测/api/内存 conformance) + app schema 的 PG conformance + NATS 契约
+# 全量:内存层(单测/api/内存 conformance) + app schema 的 PG conformance + NATS 契约 + minio 冒烟
 # (idm 仓储 conformance 随 idm 抽成独立 rust-idm crate 后已迁出本仓)
-test-all: test test-pg test-nats
+test-all: test test-pg test-nats test-s3
 
 # P1 durable-events 端到端(真用户写 → 真事件落 JetStream 流)。需**全栈**:先 `just up` 起 pg + nats,
 # `.env` 配好 pg + NATS_URL(测试自读 .env)。双 feature 门,单线程串跑。**刻意不进 test-all**:
@@ -182,6 +186,10 @@ lint:
     cargo fmt --all -- --check
     cargo +nightly fmt --all -- --check --config {{google_fmt}}
     cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+# 依赖的漏洞公告 / 许可证 / 来源(配置在 deny.toml;要联网拉公告库)。依赖变了(动了 Cargo.toml / Cargo.lock)跑一下,CI 每次都跑。
+deny:
+    cargo deny check
 
 # 自动格式化
 fmt:

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use axum::extract::State;
 use axum::response::sse::{Event, KeepAlive, Sse};
-use futures_util::{stream, Stream};
+use futures_util::{Stream, stream};
 use tokio::sync::broadcast::error::RecvError;
 use uuid::Uuid;
 

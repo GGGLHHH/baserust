@@ -1,0 +1,22 @@
+//! **仓储 / 事件总线契约**分组根:同一份契约,内存实现直接跑,PG / NATS 实现按 feature 再跑一遍。
+//!
+//! 默认 `cargo test` 只编译内存那一半(零外部依赖);`just test-pg`(`--features pg-conformance`)加上打真 Postgres 的
+//! 入口和 `rls_audit` / `policy_repo_test` / `avatar_repair_pg`,`just test-nats`(`--features nats-conformance`)加上
+//! NATS 入口和 `jetstream_smoke`,`just test-s3`(`--features s3-conformance`)跑 `s3_object_store_smoke`。分组的缘由见 `tests/api.rs` 的文件头;新文件要在这里登记一行 `mod`。
+//! 单跑一个文件的测试:`cargo test --test conformance widget_repo_conformance::`。
+
+// PG 侧辅助(临时库里复刻生产的建库),只有打真库的入口用。
+#[cfg(feature = "pg-conformance")]
+mod support;
+
+mod auth_event_repo_conformance;
+mod avatar_repair_pg;
+mod event_bus_conformance;
+mod jetstream_smoke;
+mod ops_store_conformance;
+mod policy_repo_test;
+mod profile_repo_conformance;
+mod rls_audit;
+mod s3_object_store_smoke;
+mod search_repo_conformance;
+mod widget_repo_conformance;

@@ -7,10 +7,10 @@
 //! **核心**(模型 / 端口 / 用例 / 内存适配器)在 `baserust-core`(`crates/core`),这里按名重新导出(不用 glob,见 CLAUDE.md「代码风格」);本 crate 只放适配器。
 
 pub use baserust_core::features::tenants::{
-    model, ports, static_member_profiles, AddMember, CreateTenant, ListMembers, MemberProfile,
-    MemberProfiles, MemberSearchIndex, MemberSearchPage, MemberSearchRow, MemberStatus, MemberView,
-    ResolvedMember, StaticMemberProfiles, TenantAdminService, TenantStatus, TenantView,
-    UpdateTenant,
+    AddMember, CreateTenant, ListMembers, MemberProfile, MemberProfiles, MemberSearchIndex,
+    MemberSearchPage, MemberSearchRow, MemberStatus, MemberView, ResolvedMember,
+    StaticMemberProfiles, TenantAdminService, TenantStatus, TenantView, UpdateTenant, model, ports,
+    static_member_profiles,
 };
 
 pub mod adapters;

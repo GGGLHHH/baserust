@@ -416,8 +416,7 @@ where
     }
 }
 
-const ACCOUNT_COLUMNS: &str =
-    "user_id, username, email, email_verified, display_name, roles, created_at, \
+const ACCOUNT_COLUMNS: &str = "user_id, username, email, email_verified, display_name, roles, created_at, \
      deleted, idm_seq, profile_seq";
 const MEMBER_COLUMNS: &str = "tenant_id, user_id, username, email, email_verified, display_name, \
      created_at, deleted, idm_seq, profile_seq, roles, status, removed, member_seq";
@@ -469,8 +468,7 @@ const ACCOUNT_USER_DELETED_SQL: &str = "insert into account_index (user_id, dele
      where account_index.idm_seq is null or account_index.idm_seq < excluded.idm_seq";
 
 /// `profile.updated`:只动 display_name + `profile_seq`(独立水位,和 idm 列不相交)。
-const ACCOUNT_PROFILE_UPDATED_SQL: &str =
-    "insert into account_index (user_id, display_name, profile_seq) \
+const ACCOUNT_PROFILE_UPDATED_SQL: &str = "insert into account_index (user_id, display_name, profile_seq) \
      values ($1, $2, $3) \
      on conflict (user_id) do update set \
        display_name = excluded.display_name, profile_seq = excluded.profile_seq, \
@@ -523,8 +521,7 @@ const MEMBER_INSERT_HEAD: &str = "insert into admin_user_index \
       idm_seq, profile_seq, status, roles, removed, member_seq) \
      select $1, $2, a.username, a.email, coalesce(a.email_verified, false), a.display_name, \
       a.created_at, coalesce(a.deleted, false), a.idm_seq, a.profile_seq, ";
-const MEMBER_INSERT_TAIL: &str =
-    " from (select 1) one left join account_index a on a.user_id = $2 \
+const MEMBER_INSERT_TAIL: &str = " from (select 1) one left join account_index a on a.user_id = $2 \
      on conflict (tenant_id, user_id) do update set ";
 const MEMBER_GUARD: &str = " where admin_user_index.member_seq is null \
      or admin_user_index.member_seq < excluded.member_seq";

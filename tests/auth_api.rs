@@ -15,13 +15,13 @@ use baserust::kernel::authorization::Policy;
 use idm::{InMemoryMemberRepo, InMemoryTenantRepo};
 use std::sync::Arc;
 
+use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::response::Response;
-use axum::Router;
 use tower::ServiceExt; // oneshot
 
-use baserust::app::{build_router, AppState, Mount};
+use baserust::app::{AppState, Mount, build_router};
 use baserust::features::auth::{AppTokenSigner, AppTokenVerifier};
 use baserust::features::widget::{InMemoryWidgetRepo, StaticUserDirectory, WidgetService};
 use idm::{FakeHasher, InMemoryRoleRepo, InMemorySessionRepo, InMemoryUserRepo};
@@ -211,9 +211,11 @@ async fn register_duplicate_username_is_409() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::CONFLICT);
-    assert!(body_string(response)
-        .await
-        .contains("\"code\":\"conflict\""));
+    assert!(
+        body_string(response)
+            .await
+            .contains("\"code\":\"conflict\"")
+    );
 }
 
 #[tokio::test]
@@ -467,9 +469,11 @@ async fn update_me_changes_username() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    assert!(body_string(response)
-        .await
-        .contains("\"username\":\"upduser2\""));
+    assert!(
+        body_string(response)
+            .await
+            .contains("\"username\":\"upduser2\"")
+    );
 }
 
 #[tokio::test]

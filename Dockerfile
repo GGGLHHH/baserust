@@ -9,7 +9,7 @@ FROM scratch AS idm-src
 FROM scratch AS content-src
 
 # ---- builder:编译 release 二进制 ----
-FROM rust:1.94-bookworm AS builder
+FROM rust:1.100-bookworm AS builder
 WORKDIR /app
 # 可选:crates.io 镜像(BUILD_MIRROR=cn 时由 baserust-stack 的 scripts/prod/build.sh 传入;不传 = 官方源)。
 ARG CARGO_MIRROR=
@@ -49,13 +49,13 @@ COPY keys ./keys
 RUN touch src/main.rs crates/core/src/lib.rs && cargo build --release
 
 # ---- sqlx:仅用来产出 sqlx-cli 二进制(构建期 stage,不进任何运行镜像)----
-FROM rust:1.94-bookworm AS sqlx
+FROM rust:1.100-bookworm AS sqlx
 # 可选:crates.io 镜像(BUILD_MIRROR=cn 时由 baserust-stack 的 scripts/prod/build.sh 传入;不传 = 官方源)。
 ARG CARGO_MIRROR=
 RUN if [ -n "$CARGO_MIRROR" ]; then \
       printf '[source.crates-io]\nreplace-with = "mirror"\n\n[source.mirror]\nregistry = "%s"\n' "$CARGO_MIRROR" > "$CARGO_HOME/config.toml"; \
     fi
-RUN cargo install sqlx-cli --version ^0.8 --no-default-features --features rustls,postgres
+RUN cargo install sqlx-cli --version ^0.9 --no-default-features --features rustls,postgres
 
 # ---- migrate:精简迁移镜像 = slim + sqlx 二进制 + migrations(跑完即退出)----
 # 运行期只需 sqlx 二进制,不需 Rust 工具链 → 从 ~1.6G(整套 rust 镜像 + 编译缓存)降到 ~90MB。

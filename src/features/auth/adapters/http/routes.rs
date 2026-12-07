@@ -18,7 +18,7 @@ use super::dto::{
 };
 use crate::app::app_state::AppState;
 use crate::features::auth::adapters::emit::{
-    emit_auth_event, failure_data, success_data, FailureEventData, SuccessEventData,
+    FailureEventData, SuccessEventData, emit_auth_event, failure_data, success_data,
 };
 use crate::features::auth_audit::{AuthChannel, AuthEventType, FailureReason};
 use crate::infra::client_context::ClientContext;
@@ -232,25 +232,25 @@ pub async fn logout(
     jar: CookieJar,
 ) -> Result<(StatusCode, CookieJar), ApiError> {
     // 撤销服务端 session(若 cookie 带了 refresh)+ 清 cookie。幂等 —— 没找到活跃会话不发事件。
-    if let Some(cookie) = jar.get(REFRESH_COOKIE) {
-        if let Some(session) = state.auth.logout(cookie.value()).await? {
-            emit_auth_event(
-                state.idm_outbox.as_deref(),
-                AuthEventType::LoggedOut,
-                session.user_id,
-                success_data(
-                    &ctx,
-                    SuccessEventData {
-                        channel: AuthChannel::Public,
-                        user_id: session.user_id,
-                        session_id: Some(session.id),
-                        actor: None,
-                        tenant_id: session.tenant_id,
-                    },
-                ),
-            )
-            .await;
-        }
+    if let Some(cookie) = jar.get(REFRESH_COOKIE)
+        && let Some(session) = state.auth.logout(cookie.value()).await?
+    {
+        emit_auth_event(
+            state.idm_outbox.as_deref(),
+            AuthEventType::LoggedOut,
+            session.user_id,
+            success_data(
+                &ctx,
+                SuccessEventData {
+                    channel: AuthChannel::Public,
+                    user_id: session.user_id,
+                    session_id: Some(session.id),
+                    actor: None,
+                    tenant_id: session.tenant_id,
+                },
+            ),
+        )
+        .await;
     }
     Ok((StatusCode::NO_CONTENT, clear_auth_cookies(jar)))
 }

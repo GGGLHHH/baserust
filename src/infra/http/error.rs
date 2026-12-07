@@ -6,9 +6,9 @@
 //! uuid 解析、sqlx、还是 io,都绝不会把原始措辞漏给客户端 —— 加新错误来源时只要走
 //! 这套契约,就天然不泄露。加错误种类 = 在 `kernel::app_error` 加变体 + 在下面四个 match 各补一行。
 
+use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use content::ContentError;
 use idm::IdmError;
 use serde::Serialize;
@@ -290,14 +290,18 @@ mod tests {
         );
 
         // 对照:400 一直落日志(同类事,口径必须一致)。
-        assert!(AppError::BadRequest("missing field `password`".to_owned())
-            .log_detail()
-            .is_some());
+        assert!(
+            AppError::BadRequest("missing field `password`".to_owned())
+                .log_detail()
+                .is_some()
+        );
 
         // 反面:Conflict 刻意不落 —— 消息是我们自己写的业务语句,状态码+路径即可定位。
-        assert!(AppError::Conflict("already registered".to_owned())
-            .log_detail()
-            .is_none());
+        assert!(
+            AppError::Conflict("already registered".to_owned())
+                .log_detail()
+                .is_none()
+        );
     }
 
     #[test]

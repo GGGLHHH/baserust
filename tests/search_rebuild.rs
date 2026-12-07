@@ -9,8 +9,8 @@ use baserust::app::adapters::ProfileDisplayNames;
 use baserust::features::profile::{InMemoryProfileRepo, ProfileFields, ProfileRepo};
 use baserust::features::search::rebuild::PAGE_LIMIT;
 use baserust::features::search::{
-    rebuild, IdmSources, InMemorySearchIndexRepo, IndexQuery, IndexSort, RebuildCounts,
-    SearchIndexRepo, Watermarks,
+    IdmSources, InMemorySearchIndexRepo, IndexQuery, IndexSort, RebuildCounts, SearchIndexRepo,
+    Watermarks, rebuild,
 };
 use baserust::kernel::pagination::PageParams;
 use baserust::kernel::sort_order::SortOrder;
@@ -400,16 +400,20 @@ async fn rebuild_fills_one_member_row_per_membership() {
         vec!["user".to_owned()],
         "各租户的租户角色各自独立"
     );
-    assert!(index
-        .get_member(tenant_b_id, bob.id)
-        .await
-        .unwrap()
-        .is_none());
-    assert!(index
-        .get_member(tenant_a_id, gone.id)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        index
+            .get_member(tenant_b_id, bob.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        index
+            .get_member(tenant_a_id, gone.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     let page = PageParams::Offset {
         page: 1,

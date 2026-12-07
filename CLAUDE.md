@@ -17,6 +17,8 @@ Go→Rust 后端**脚手架**:提供可复用的**范式**(不是业务逻辑)�
    - `ToSchema` 字段只有有限已知取值(status/type/channel/outcome/reason code)→ **`closed-enums`**(闭集枚举而非裸 String,防前端类型漂移 / 无 catch-all 除非多写者版本偏斜 / 读模型强类型、写模型可留 String / 前端 import 生成 union,不手写平行 union)
 2. **照着 `widget` 改**:它是六边形分层的活样板(核心 `model` / `ports` / `widget_service` / `in_memory_widget_repo` + `adapters/{http,pg_widget_repo,bus}`),也是跨模块富化的样板。
 3. **每个改动过 `just check && just test && just lint`**(clippy 是 `-D warnings`,零警告)。`just test` 含黑盒 HTTP 验收(`tests/http_*.rs`)、OpenAPI 快照、架构规则。
+   - **加测试文件**:`tests/` 下的文件不再各自成一个测试二进制(`autotests = false`),要在分组根 `tests/api.rs` / `http.rs` /
+     `conformance.rs` 里登记一行 `mod`(分法见 `tests/api.rs` 文件头);漏了不会被编译,`test_groups` 守卫会报红。
    - **加 / 改接口**:在对应 `tests/http_<模块>.rs` 写黑盒测试并在文件头 `//! covers: METHOD /path` 登记(`http_coverage` 守卫:规范里每个接口都得有);接口形状有意变了 → `just openapi-snapshot-accept` 更新快照,diff 随代码一起提交评审。
 4. **提交需许可**:未经明确同意不要 commit。
 
@@ -54,7 +56,7 @@ RESTful。写操作用 **PUT 全量替换、禁 PATCH**(更新 DTO 别为"部分
 | 路径 | 是什么 | 稳定度 |
 |---|---|---|
 | `src/app/` | composition root:装配 / 路由 / 启动 / 跨模块适配器 | 稳定 |
-| `crates/core/` | **核心 crate `baserust-core`**:`kernel/`(app_error / pagination / sort_order / audit / authorization / tenant_id)+ `features/<m>/`(model / ports / `<m>_service` / 事件 / 内存适配器) | 稳定(kernel)/ 易变(features) |
+| `crates/core/` | **核心 crate `baserust-core`**:`kernel/`(app_error / pagination / sort_order / audit / authorization(目录模块:permission / role_name / policy / access)/ tenant_id)+ `features/<m>/`(model / ports / `<m>_service` / 事件 / 内存适配器) | 稳定(kernel)/ 易变(features) |
 | `src/infra/` | 适配器侧横切:config / **http**(错误→HTTP、提取器、分页查询、审计提取器、闭集 schema)/ authorization(TokenScope 提取器 + 登录中间件)/ openapi / operation_permissions / pg / outbox / jet_stream_publisher / s3_object_store | 稳定 |
 | `src/features/<name>/` | 业务模块的适配器:`mod.rs`(重新导出核心)+ `adapters/`(http / `pg_<m>_repo` / bus / projector …;auth、content 只有 HTTP 边界,核心在 idm / content 领域库) | **易变,细节看代码** |
 | `src/bin/` | `idm`(分进程入口)、`seed` | 稳定 |
@@ -64,10 +66,18 @@ RESTful。写操作用 **PUT 全量替换、禁 PATCH**(更新 DTO 别为"部分
 
 ## 命令
 
-全集见 `justfile`。常用:`just dev`(单进程起) · `just test`(全量,`--workspace`) · `just test-http`(只跑黑盒) · `just test-pg`(PG conformance) · `just lint` · `just fmt` · `just openapi-snapshot-accept` · `just seed`。
+全集见 `justfile`。常用:`just dev`(单进程起) · `just test`(全量,`--workspace`) · `just test-http`(只跑黑盒) · `just test-pg`(PG conformance) · `just test-s3`(minio 冒烟,动了 aws-sdk 的 feature 之后跑) · `just lint` · `just fmt` · `just deny`(依赖的漏洞 / 许可证检查,动了依赖之后跑) · `just openapi-snapshot-accept` · `just seed`。
 
 `just lint` / `just fmt` 除了稳定版工具链还要 nightly 的 rustfmt(只用它的格式化,不用 nightly 编译):
 `rustup toolchain install nightly --profile minimal --component rustfmt`。
+
+**Rust 版本有两个,别混**(两个 crate 都是 edition 2024):
+- 开发 / CI / 镜像用的版本 = `rust-toolchain.toml` 的 `channel`(现为 1.100);`Dockerfile` 里两处 `FROM rust:<版本>-bookworm` 跟它一致,
+  升版本时三处一起改。镜像里的 sqlx-cli(`cargo install sqlx-cli --version ^0.9`)跟 `Cargo.toml` 里 sqlx 的版本线(0.9)一致。
+- 最低支持版本(MSRV)= 两个 `Cargo.toml` 的 `rust-version`(现为 1.94,由 sqlx 0.9 声明的 `rust-version` 决定,再低 cargo 直接拒绝解析)。
+  CI 的 `msrv` job 读工作区根 `Cargo.toml` 的这一行,跑 `cargo +<rust-version> check --workspace --all-features --locked`;
+  升依赖抬高了下限,就同步改两个 `rust-version`。本机验证:`cargo +1.94 check --workspace --all-features --locked`。
+- CI(`.github/workflows/ci.yml`)另有 `deny` job 每次跑 cargo-deny(本机 `just deny`)。
 
 ## 代码风格
 
@@ -77,6 +87,7 @@ RESTful。写操作用 **PUT 全量替换、禁 PATCH**(更新 DTO 别为"部分
 
 - 格式:`rustfmt.toml`(`max_width = 100`)+ nightly rustfmt 的三项 `imports_granularity=Module,hex_literal_case=Lower,format_macro_matchers=true`(取值在 justfile 的 `google_fmt`,CI 里同一串);
 - lint:`Cargo.toml` 的 `[workspace.lints]`(`unsafe_code = "forbid"`、`absolute_paths`、`must_use_candidate`、`missing_panics_doc`、`redundant_clone` 等)+ `clippy.toml` 的阈值(路径最多两段、测试里允许 unwrap / expect);
+  edition 2024 里 `std::env::set_var` / `remove_var` 是 unsafe,所以测试也不许改进程环境变量 —— 要换配置就直接给 `Config` 字段赋值(如 `tests/search_projection_p3.rs`);
 - 各 crate 根的 `#![warn(clippy::unwrap_used)]`:产品代码不许 `unwrap`,测试里的 panic 就是断言。
 
 **要人守的**(评审时看):
@@ -88,7 +99,10 @@ RESTful。写操作用 **PUT 全量替换、禁 PATCH**(更新 DTO 别为"部分
 - 依赖库(idm / content)里 `#[non_exhaustive]` 的类型:结构体用库给的构造函数建(`AuthUser::new(..).in_tenant(..)`、`UploadContentInput::new(..)` 后再改可选字段),不写结构体字面量;`match` 它们的枚举时已知变体逐个列出,通配分支只兜库以后新加的变体,并在注释里写明依据(「Don't omit patterns on `non_exhaustive` enums when matching」);
 - 构造函数按「Naming initialization functions」命名:不会失败的叫 `new()`,有多个时叫 `new_with_xxx()`(如 `AuditContext::new_with_user`、`Page::new_with_offset`、`ProfileView::new_with_profile`);返回 `Result` 的叫 `try_new` / `try_new_with_xxx`;值到值的转换叫 `from_xxx()` 并配同语义的 `From` 实现(如 `infra::http::pagination::Page::from_core` + `From<CorePage<U>>`)。可失败的值转换实现 `TryFrom` / `FromStr`,不另写 `parse` 之类的自定义方法;
 - 公开签名收借用的数据用 `&T` / `&[T]` / `&str` / `Option<&T>`,不收 `&Arc<T>` / `&Vec<T>` / `&String` / `&Option<T>`;多字段返回值、多个同类型位置参数用具名结构体(`TimeRange`、`PermissionCheck`、`OffsetPosition`、`AccountCreated`、`OutboundEvent`、`LogOrigin`、`Watermarks`、`DurableConsumer` 等;idm 的 `MemberKey` / `NewUser` / `NewRole` / `NewTenant` / `RoleGrant` 同理);
-- 文件 / 叶子模块按主要条目命名(`WidgetService` → `widget_service.rs`),一个文件一个主要条目;
+- 文件 / 叶子模块按主要条目命名(`WidgetService` → `widget_service.rs`),一个文件一个主要条目;非叶子模块(`mod.rs`)只放声明和按名重新导出
+  (如 `kernel/authorization/mod.rs`、`infra/monitor/mod.rs`),对外路径不变。单元测试比产品代码还长时,把 `#[cfg(test)] mod tests` 挪到同目录的
+  `<模块名>_tests.rs`,在原文件里用 `#[cfg(test)] #[path = "<模块名>_tests.rs"] mod tests;` 挂进来(不建 `<模块>/` 目录,原文件仍是叶子模块;
+  如 `seed_tests.rs`、`tenant_admin_service_tests.rs`、`user_admin_service_tests.rs`);
 - 锁中毒绝不读里面的数据:本项目的统一策略写在 `infra::monitor::lock_or_reset` 上。
 
 **符合指南条款的例外情形**(每条都落在指南的明文例外 / 适用范围里,依据附原文;别「顺手修掉」):

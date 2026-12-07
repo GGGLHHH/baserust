@@ -2,8 +2,8 @@
 //! 不派生 `utoipa::ToSchema`(核心不依赖 OpenAPI);它们的 schema 由 HTTP 适配层用这里手写实现。
 
 use serde::Serialize;
-use utoipa::openapi::schema::{ObjectBuilder, Schema, Type};
 use utoipa::openapi::RefOr;
+use utoipa::openapi::schema::{ObjectBuilder, Schema, Type};
 
 /// 闭集枚举的 OpenAPI schema:`type: string` + 每个变体的 wire 串(取自 serde,与序列化同源不漂移)。
 ///

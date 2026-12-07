@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use async_nats::jetstream::stream::Config as StreamConfig;
-use async_nats::{jetstream, HeaderMap};
+use async_nats::{HeaderMap, jetstream};
 use async_trait::async_trait;
 
 use crate::infra::outbox::{EventPublisher, OutboundEvent};

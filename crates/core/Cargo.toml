@@ -1,8 +1,9 @@
 [package]
 name = "baserust-core"
 version = "0.1.0"
-edition = "2021"
-rust-version = "1.88"
+edition = "2024"
+# MSRV:和工作区根 Cargo.toml 的 rust-version 保持一致(由 CI 的 msrv job 守,缘由见那边的注释)。
+rust-version = "1.94"
 description = "baserust 的核心:共享内核 + 领域模型 / 端口 / 用例 + 内存适配器。不依赖任何 web / 数据库 / 消息框架。"
 publish = false
 

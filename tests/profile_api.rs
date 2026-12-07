@@ -19,15 +19,15 @@ use idm::{InMemoryMemberRepo, InMemoryTenantRepo};
 use serde_json::Value;
 use std::sync::Arc;
 
+use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::response::Response;
-use axum::Router;
 use tower::ServiceExt; // oneshot
 use uuid::Uuid;
 
 use baserust::app::adapters::ContentAvatarProbe;
-use baserust::app::{build_router, AppState, Mount};
+use baserust::app::{AppState, Mount, build_router};
 use baserust::features::auth::{AppTokenSigner, AppTokenVerifier};
 use baserust::features::profile::{InMemoryProfileRepo, ProfileService};
 use baserust::features::widget::{InMemoryWidgetRepo, StaticUserDirectory, WidgetService};

@@ -75,7 +75,11 @@ fn every_operation_has_a_black_box_test() {
     assert!(
         missing.is_empty(),
         "这些接口没有黑盒测试(在某个 tests/http_*.rs 写测试,并在文件头加 `//! covers: METHOD /path`):\n{}",
-        missing.iter().map(|s| format!("  {s}")).collect::<Vec<_>>().join("\n")
+        missing
+            .iter()
+            .map(|s| format!("  {s}"))
+            .collect::<Vec<_>>()
+            .join("\n")
     );
     assert!(
         stale.is_empty(),

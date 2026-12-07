@@ -13,13 +13,13 @@
 //! covers: POST /api/v1/admin/auth/login
 //! covers: GET /api/v1/admin/auth/me
 
-mod http_support;
+use crate::http_support;
 
 use http_support::{
-    expect, expect_error, expect_json, TestServer, ADMIN, PASSWORD, SUPERADMIN, USER,
+    ADMIN, PASSWORD, SUPERADMIN, TestServer, USER, expect, expect_error, expect_json,
 };
 use reqwest::StatusCode;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 const ME: &str = "/api/v1/frontend/auth/me";
 
@@ -51,9 +51,11 @@ async fn register_sets_httponly_cookies_and_logs_in() {
         .find(|cookie| cookie.starts_with("access_token="))
         .expect("应下发 access_token cookie");
     assert!(access.contains("HttpOnly"), "{access}");
-    assert!(cookies
-        .iter()
-        .any(|cookie| cookie.starts_with("refresh_token=")));
+    assert!(
+        cookies
+            .iter()
+            .any(|cookie| cookie.starts_with("refresh_token="))
+    );
 
     let me = expect_json(client.get(ME).await, StatusCode::OK).await;
     assert_eq!(me["username"], "newbie");

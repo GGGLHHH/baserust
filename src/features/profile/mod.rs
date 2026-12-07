@@ -10,10 +10,10 @@
 //! 原有路径(`features::profile::model` 等)不变;本 crate 只放适配器。
 
 pub use baserust_core::features::profile::{
-    in_memory_app_outbox, in_memory_profile_repo, model, ports, static_avatar_probe,
     AppOutboxRecord, AvatarInfo, AvatarProbe, InMemoryAppOutbox, InMemoryProfileRepo, Profile,
     ProfileFields, ProfileRepo, ProfileService, ProfileView, PutProfile, PutProfileOutcome,
-    StaticAvatarProbe, UpsertedProfile,
+    StaticAvatarProbe, UpsertedProfile, in_memory_app_outbox, in_memory_profile_repo, model, ports,
+    static_avatar_probe,
 };
 
 pub mod adapters;

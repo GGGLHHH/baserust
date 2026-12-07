@@ -19,9 +19,9 @@
 //! 原有路径(`features::widget::model` 等)不变;本 crate 只放适配器。
 
 pub use baserust_core::features::widget::{
-    in_memory_widget_repo, memory_event_bus, model, ports, static_user_directory, widget_event,
     EventBus, EventSubscription, InMemoryWidgetRepo, MemoryEventBus, StaticUserDirectory,
     UserBrief, UserDirectory, WidgetEvent, WidgetRepo, WidgetService, WidgetSortField, WidgetView,
+    in_memory_widget_repo, memory_event_bus, model, ports, static_user_directory, widget_event,
 };
 
 pub mod adapters;

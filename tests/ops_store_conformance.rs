@@ -9,8 +9,8 @@
 
 use baserust::infra::monitor::histogram::Histogram;
 use baserust::infra::monitor::store::{
-    hour_start, DbOperationTotals, LogEntry, LogPage, LogQuery, MemoryOpsStore, MinuteRecord,
-    OpsStore, PeriodTotals, RouteTotals, SeriesRow, Service, Severity, Tier,
+    DbOperationTotals, LogEntry, LogPage, LogQuery, MemoryOpsStore, MinuteRecord, OpsStore,
+    PeriodTotals, RouteTotals, SeriesRow, Service, Severity, Tier, hour_start,
 };
 use baserust::kernel::time_range::TimeRange;
 use time::{Duration, OffsetDateTime};

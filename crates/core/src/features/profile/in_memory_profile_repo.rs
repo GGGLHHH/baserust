@@ -1,8 +1,8 @@
 //! profile 仓储端口的**内存适配器**(脚手架默认,镜像 PG upsert 的"替换保留 created_*"语义,
 //! conformance 对拍钉住)。
 
-use std::collections::hash_map::Entry;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;

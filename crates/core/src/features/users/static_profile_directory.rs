@@ -50,10 +50,12 @@ mod tests {
         assert_eq!(got.get(&id).unwrap().display_name.as_deref(), Some("Alice"));
         // 不在预置集里的 id 不进 map;empty() 全降级
         assert!(directory.batch(&[Uuid::now_v7()]).await.unwrap().is_empty());
-        assert!(StaticProfileDirectory::new()
-            .batch(&[id])
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(
+            StaticProfileDirectory::new()
+                .batch(&[id])
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }

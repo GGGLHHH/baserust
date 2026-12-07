@@ -5,11 +5,11 @@
 use std::convert::Infallible;
 use std::sync::Arc;
 
+use axum::Extension;
 use axum::extract::{FromRequestParts, Request, State};
 use axum::http::request::Parts;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::Extension;
 use idm::AuthUser;
 use serde::Serialize;
 use utoipa_axum::router::OpenApiRouter;
@@ -224,7 +224,7 @@ mod tests {
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use axum::routing::get;
-    use axum::{middleware, Router};
+    use axum::{Router, middleware};
     use tower::ServiceExt;
 
     async fn gate_status(app: Router, uri: &str) -> StatusCode {
