@@ -8,6 +8,11 @@ updates:
     groups:
       minor-and-patch:
         update-types: [minor, patch]
+    # idm / content 是自家的两个领域库,按 tag 钉、手工发版后再升(见 AGENTS.md 的发版流程)。
+    # dependabot 对 git tag 的排序会选错(曾把 idm 从 v0.7.1 「升」到 v0.5.1),所以不让它碰。
+    ignore:
+      - dependency-name: idm
+      - dependency-name: content
   - package-ecosystem: github-actions
     directory: /
     schedule:

@@ -103,7 +103,7 @@ uuid = { version = "1", features = ["v4", "v7", "serde"] }
 # 时间:timestamptz <-> OffsetDateTime(审计字段);serde-well-known 提供 RFC3339
 time = { version = "0.3", features = ["serde-well-known"] }
 # cursor 游标编解码(opaque base64url token)
-base64 = "0.22"
+base64 = "0.23"
 # SSE:把 EventSubscription::recv 适配成 axum Sse 要的 Stream(unfold)。已是传递依赖,提直接零额外编译。
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # 字节缓冲:content 的 ObjectStore 端口收/发 owned Bytes(minio 上传/下载、multipart 解析)。
@@ -124,7 +124,7 @@ aws-sdk-s3 = { version = "1", default-features = false, features = ["default-htt
 jsonwebtoken = "9"
 
 # seed 数据源:toml(避开已废弃的 serde_yaml;dtolnay 维护、与 serde 同源)
-toml = "0.8"
+toml = "1.2"
 # 限流:按 IP(SmartIp,nginx 前优先 X-Forwarded-For)令牌桶,超限 429 + ErrorBody。opt-in(RATE_LIMIT_ENABLED)。
 # 注意 crates.io 包名是下划线 tower_governor(非连字符)。
 tower_governor = "0.8.0"
@@ -137,7 +137,7 @@ metrics-process = "2"
 # app 进程拉 idm 进程的监控报告(分进程拓扑,IDM_INTERNAL_URL;内网明文 HTTP,不需要 TLS)
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
 # 事件总线的多实例默认后端(EventBus 选择链:NATS_URL → NATS;无则 PG LISTEN/NOTIFY;再无内存)。
-async-nats = "0.49"
+async-nats = "0.53"
 
 # feature 开关:pg-conformance 开了才编译"打真库的仓储一致性测试"(需 DATABASE_URL + 跑着的 pg)。
 # 默认 cargo test 不开它 → 零 DB、永远可跑;PG 一致性用 `just test-pg` 显式触发(CI 的 pg-conformance job 也跑它)。
