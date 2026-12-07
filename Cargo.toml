@@ -61,13 +61,13 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "net
 # Web 框架 + 中间件(multipart:content 一次性上传走 multipart/form-data)
 axum = { version = "0.8", features = ["multipart"] }
 # CookieJar:typed cookie 提取/设置(httponly 认证用)
-axum-extra = { version = "0.10", features = ["cookie", "query"] }
+axum-extra = { version = "0.12", features = ["cookie", "query"] }
 tower-http = { version = "0.7", features = ["trace", "catch-panic", "request-id", "cors", "set-header"] }
 
 # OpenAPI(替 huma);yaml feature 自带 to_yaml(),绕开 2026 混乱的 serde_yaml 生态
-utoipa = { version = "5", features = ["axum_extras", "yaml", "uuid", "time"] }
-utoipa-axum = "0.2"
-utoipa-scalar = { version = "0.3", features = ["axum"] }
+utoipa = { version = "6", features = ["axum_extras", "yaml", "uuid", "time"] }
+utoipa-axum = "0.3"
+utoipa-scalar = { version = "0.4", features = ["axum"] }
 
 # 配置:只用环境变量(不碰 yaml 文件 → 不引入已废弃的 serde_yaml)
 figment = { version = "0.10", features = ["env"] }

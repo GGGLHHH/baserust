@@ -178,4 +178,4 @@ just lint / fmt / fix / clean
 
 ## 栈
 
-axum 0.8 · sea-query 1.0 + sqlx 0.9 · utoipa 5(+ Scalar) · async-nats(事件总线) · figment · tracing · garde · thiserror/anyhow · tokio · time · base64。版本见 `Cargo.toml`。
+axum 0.8 · sea-query 1.0 + sqlx 0.9 · utoipa 6(+ Scalar) · async-nats(事件总线) · figment · tracing · garde · thiserror/anyhow · tokio · time · base64。版本见 `Cargo.toml`。

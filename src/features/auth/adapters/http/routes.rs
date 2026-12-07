@@ -256,7 +256,7 @@ pub async fn logout(
 }
 
 #[utoipa::path(
-    post, path = "/auth/logout-all", tag = "auth",    responses((status = 204, description = "已撤销所有会话"), (status = 401, body = ErrorBody))
+    post, path = "/auth/logout-all", tag = "auth",    responses((status = 204, description = "已撤销所有会话"), (status = 401, description = "未认证", body = ErrorBody))
 )]
 pub async fn logout_all(
     State(state): State<AppState>,
@@ -285,7 +285,7 @@ pub async fn logout_all(
 }
 
 #[utoipa::path(
-    get, path = "/auth/me", tag = "me",    responses((status = 200, body = UserResponse), (status = 401, body = ErrorBody))
+    get, path = "/auth/me", tag = "me",    responses((status = 200, description = "当前登录用户", body = UserResponse), (status = 401, description = "未认证", body = ErrorBody))
 )]
 pub async fn get_me(
     State(state): State<AppState>,
@@ -298,9 +298,9 @@ pub async fn get_me(
 #[utoipa::path(
     put, path = "/auth/me", tag = "me",    request_body = UpdateMeRequest,
     responses(
-        (status = 200, body = UserResponse),
+        (status = 200, description = "已更新", body = UserResponse),
         (status = 409, description = "新用户名/邮箱已占用", body = ErrorBody),
-        (status = 401, body = ErrorBody),
+        (status = 401, description = "未认证", body = ErrorBody),
         (status = 422, description = "校验失败", body = ErrorBody),
     )
 )]
@@ -417,7 +417,7 @@ pub async fn change_password(
     get, path = "/auth/tenants", tag = "me",
     responses(
         (status = 200, description = "当前账号有效的成员关系(租户 active + 成员 active),最近用过的在前;`current` 标出当前 token 所在租户", body = Vec<MyTenantView>),
-        (status = 401, body = ErrorBody),
+        (status = 401, description = "未认证", body = ErrorBody),
     )
 )]
 pub async fn list_my_tenants(
@@ -616,8 +616,8 @@ pub async fn admin_login(
 #[utoipa::path(
     get, path = "/auth/me", tag = "admin",
     responses(
-        (status = 200, body = UserResponse),
-        (status = 401, body = ErrorBody),
+        (status = 200, description = "当前登录用户", body = UserResponse),
+        (status = 401, description = "未认证", body = ErrorBody),
         (status = 403, description = "组闸:无 admin:login(后台准入)", body = ErrorBody),
     )
 )]

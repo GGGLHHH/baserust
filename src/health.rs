@@ -21,14 +21,14 @@ pub fn router() -> OpenApiRouter<AppState> {
 }
 
 /// 存活探针:进程活着即 ok,**不查依赖**(给 livenessProbe;失败会被重启)。
-#[utoipa::path(get, path = "/livez", tag = "health", responses((status = 200, body = str)))]
+#[utoipa::path(get, path = "/livez", tag = "health", responses((status = 200, description = "进程存活,固定返回 ok", body = str)))]
 async fn livez() -> &'static str {
     "ok"
 }
 
 /// 与 livez 相同(进程活着即 ok,不查依赖)。生产 nginx 对外只暴露这个探活入口
 /// (`location = /health`),外层负载均衡和部署脚本都探它。
-#[utoipa::path(get, path = "/health", tag = "health", responses((status = 200, body = str)))]
+#[utoipa::path(get, path = "/health", tag = "health", responses((status = 200, description = "进程存活,固定返回 ok", body = str)))]
 async fn health() -> &'static str {
     "ok"
 }

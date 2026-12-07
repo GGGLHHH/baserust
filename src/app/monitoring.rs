@@ -277,7 +277,7 @@ pub async fn run_sampler(
     tag = "monitoring",
     params(HistoryQuery),
     responses(
-        (status = 200, body = HistoryReport),
+        (status = 200, description = "历史趋势(各进程的曲线、范围合计,以及接口 / 数据库操作的明细)", body = HistoryReport),
         (status = 401, description = "未认证", body = ErrorBody),
         (status = 403, description = "无 ops:read 权限(superadmin 独占)", body = ErrorBody)
     )
@@ -311,7 +311,7 @@ pub async fn get_monitoring_history(
     tag = "monitoring",
     params(LogsQuery),
     responses(
-        (status = 200, body = Page<LogRecordView>),
+        (status = 200, description = "日志分页列表", body = Page<LogRecordView>),
         (status = 401, description = "未认证", body = ErrorBody),
         (status = 403, description = "无 ops:read 权限(superadmin 独占)", body = ErrorBody),
         (status = 422, description = "参数不合法(size 超出 1~200 / from 晚于 to)", body = ErrorBody)

@@ -122,10 +122,10 @@ expression: spec
           "failure_reason": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/FailureReason"
               },
               {
-                "$ref": "#/components/schemas/FailureReason"
+                "type": "null"
               }
             ]
           },
@@ -1343,11 +1343,11 @@ expression: spec
           "tenant": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/CurrentTenantView",
                 "description": "当前租户;平台上下文(没加入任何组织 / 平台管理员)→ `null`。"
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -1703,10 +1703,10 @@ expression: spec
                 "failure_reason": {
                   "oneOf": [
                     {
-                      "type": "null"
+                      "$ref": "#/components/schemas/FailureReason"
                     },
                     {
-                      "$ref": "#/components/schemas/FailureReason"
+                      "type": "null"
                     }
                   ]
                 },
@@ -2064,11 +2064,11 @@ expression: spec
                 "created_by_user": {
                   "oneOf": [
                     {
-                      "type": "null"
-                    },
-                    {
                       "$ref": "#/components/schemas/UserBrief",
                       "description": "富化:created_by 解析到的用户。脏值('system'/非 UUID)、已软删用户 → `None`。"
+                    },
+                    {
+                      "type": "null"
                     }
                   ]
                 },
@@ -3185,11 +3185,11 @@ expression: spec
           "created_by_user": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/UserBrief",
                 "description": "富化:created_by 解析到的用户。脏值('system'/非 UUID)、已软删用户 → `None`。"
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -3373,7 +3373,7 @@ expression: spec
                 }
               }
             },
-            "description": ""
+            "description": "认证事件分页列表"
           },
           "401": {
             "content": {
@@ -3383,7 +3383,7 @@ expression: spec
                 }
               }
             },
-            "description": ""
+            "description": "未认证"
           },
           "403": {
             "content": {
@@ -3461,7 +3461,7 @@ expression: spec
                 }
               }
             },
-            "description": ""
+            "description": "认证审计统计(时间序列、各维度分组计数、KPI)"
           },
           "401": {
             "content": {
@@ -3471,7 +3471,7 @@ expression: spec
                 }
               }
             },
-            "description": ""
+            "description": "未认证"
           },
           "403": {
             "content": {
@@ -3529,7 +3529,7 @@ expression: spec
                 }
               }
             },
-            "description": ""
+            "description": "未认证"
           },
           "403": {
             "content": {
@@ -3637,7 +3637,7 @@ expression: spec
                 }
               }
             },
-            "description": ""
+            "description": "当前登录用户"
           },
           "401": {
             "content": {
@@ -3647,7 +3647,7 @@ expression: spec
                 }
               }
             },
-            "description": ""
+            "description": "未认证"
           },
           "403": {
             "content": {
@@ -4977,7 +4977,7 @@ expression: spec
                 }
               }
             },
-            "description": ""
+            "description": "该用户的认证事件分页列表"
           },
           "401": {
             "content": {
@@ -4987,7 +4987,7 @@ expression: spec
                 }
               }
             },
-            "description": ""
+            "description": "未认证"
           },
           "403": {
             "content": {
@@ -5536,7 +5536,7 @@ expression: spec
                 }
               }
             },
-            "description": ""
+            "description": "历史趋势(各进程的曲线、范围合计,以及接口 / 数据库操作的明细)"
           },
           "401": {
             "content": {
@@ -5670,7 +5670,7 @@ expression: spec
                 }
               }
             },
-            "description": ""
+            "description": "日志分页列表"
           },
           "401": {
             "content": {
@@ -6521,7 +6521,7 @@ expression: spec
                 }
               }
             },
-            "description": ""
+            "description": "未认证"
           }
         },
         "security": [
@@ -6602,7 +6602,7 @@ expression: spec
                 }
               }
             },
-            "description": ""
+            "description": "当前登录用户"
           },
           "401": {
             "content": {
@@ -6612,7 +6612,7 @@ expression: spec
                 }
               }
             },
-            "description": ""
+            "description": "未认证"
           }
         },
         "security": [
@@ -6645,7 +6645,7 @@ expression: spec
                 }
               }
             },
-            "description": ""
+            "description": "已更新"
           },
           "401": {
             "content": {
@@ -6655,7 +6655,7 @@ expression: spec
                 }
               }
             },
-            "description": ""
+            "description": "未认证"
           },
           "409": {
             "content": {
@@ -6826,7 +6826,7 @@ expression: spec
                 }
               }
             },
-            "description": ""
+            "description": "未认证"
           }
         },
         "security": [
@@ -9116,7 +9116,7 @@ expression: spec
                 }
               }
             },
-            "description": ""
+            "description": "进程存活,固定返回 ok"
           }
         },
         "summary": "与 livez 相同(进程活着即 ok,不查依赖)。生产 nginx 对外只暴露这个探活入口\n(`location = /health`),外层负载均衡和部署脚本都探它。",
@@ -9137,7 +9137,7 @@ expression: spec
                 }
               }
             },
-            "description": ""
+            "description": "进程存活,固定返回 ok"
           }
         },
         "summary": "存活探针:进程活着即 ok,**不查依赖**(给 livenessProbe;失败会被重启)。",
