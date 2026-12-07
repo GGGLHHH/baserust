@@ -121,7 +121,7 @@ aws-sdk-s3 = { version = "1", default-features = false, features = ["default-htt
 # JWT access token(Ed25519 非对称):app 自己的 claim 形状 + 签验(features/auth/adapters/token.rs 的
 # AppTokenSigner 私钥签发 / AppTokenVerifier 公钥验签,实现 idm 的 TokenSigner/TokenVerifier 端口)。
 # 签发只在 idm 进程,app 只持公钥。claim 由 app 显式拥有,要换 KMS/轮换 kid 改这两个类型。
-jsonwebtoken = "9"
+jsonwebtoken = { version = "12", features = ["aws_lc_rs"] }
 
 # seed 数据源:toml(避开已废弃的 serde_yaml;dtolnay 维护、与 serde 同源)
 toml = "1.2"
