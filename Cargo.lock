@@ -606,7 +606,7 @@ dependencies = [
  "axum",
  "axum-extra",
  "axum-prometheus",
- "base64 0.22.1",
+ "base64 0.23.1",
  "baserust-core",
  "bytes",
  "content",
