@@ -1902,8 +1902,8 @@ checksum = "b9e0384b61958566e926dc50660321d12159025e767c18e043daf26b70104c39"
 
 [[package]]
 name = "idm"
-version = "0.7.1"
-source = "git+https://github.com/GGGLHHH/rust-idm?tag=v0.7.1#5bc2273d964375aa424d969f9e4e8f5a36bc5e62"
+version = "0.5.1"
+source = "git+https://github.com/GGGLHHH/rust-idm?tag=v0.5.1#f23a4233c43d2f0ecc2ec73f22c500963c0a0a23"
 dependencies = [
  "anyhow",
  "argon2",
