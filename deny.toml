@@ -52,6 +52,12 @@ multiple-versions = "warn"
 wildcards = "deny"
 # 不发布的 crate 里,path / git 依赖没有版本要求是正常的(核心 crate 走 path,idm / content 按提交钉):不算通配。
 allow-wildcard-paths = true
+# metrics 只许有一个版本。本仓库自己打的指标、axum-prometheus 的请求指标、metrics-process 的进程指标都写进
+# 同一个全局 recorder,而全局 recorder 是每个 metrics 版本各有一个:版本一分裂,编译和测试照常通过,
+# 落在另一个版本上的那部分指标却会从 /metrics 里悄悄消失。升级时 metrics、axum-prometheus、metrics-process 要一起动。
+deny = [
+    { crate = "metrics", deny-multiple-versions = true, reason = "版本分裂会让一部分指标从 /metrics 里消失,要和 axum-prometheus、metrics-process 一起升" },
+]
 
 # —— 来源 ——
 # 只放行 crates.io 和自家的两个领域库(idm / content 按提交钉的 git 依赖);别的 registry / git 依赖一律失败

@@ -13,6 +13,13 @@ updates:
     ignore:
       - dependency-name: idm
       - dependency-name: content
+      # metrics 不能单独升。装 recorder、记请求指标的 axum-prometheus 和记进程指标的 metrics-process,最新版
+      # (0.10.1 / 2.4.3)都还要求 metrics 0.24;只升这一个,依赖图里就有两份 metrics(deny.toml 的 bans 会拦下)。
+      # 等 axum-prometheus 发出用新版 metrics 的版本,三个一起升,再删掉这一条。补丁版本不受影响,照常提。
+      - dependency-name: metrics
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
   - package-ecosystem: github-actions
     directory: /
     schedule:
