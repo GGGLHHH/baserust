@@ -15,6 +15,16 @@ x-logging: &logging
     max-size: "20m"
     max-file: "5"
 
+# 最小权限:每个服务的 env_file 都是整份 .env(全部账号密码都在里面),用不到的密码在各服务的 environment 里清空
+# (environment 覆盖 env_file)。规则:**只留本服务设了 `*_DB_HOST` 的那几个 schema 的密码**。
+# 下面这几个 app / idm 进程都用不到:数据库超级用户只有 pg 用;各 schema 的 owner 账号(能改表结构、关掉行级隔离)
+# 只有 migrate 用。留在对外服务的容器里,容器被攻破就等于整个库被攻破。
+x-no-admin-credentials: &no-admin-credentials
+  POSTGRES_PASSWORD: ""
+  APP_DB_OWNER_PASSWORD: ""
+  CONTENT_DB_OWNER_PASSWORD: ""
+  SEARCH_DB_OWNER_PASSWORD: ""
+
 services:
   nginx:
     logging: *logging
@@ -41,6 +51,7 @@ services:
       nats: { condition: service_healthy }
     env_file: [.env]
     environment:
+      <<: *no-admin-credentials
       BIND_ADDR: 0.0.0.0:8080
       APP_ENV: prod
       IDM_EMBEDDED: "false"        # 分进程:app 只挂业务(widget+content),auth 归 idm 进程
@@ -56,8 +67,12 @@ services:
       CONTENT_DB_PORT: "5432"
       # app / content 的 system 账号池(BYPASSRLS,后台任务)沿用上面的 host/port,账号密码走 env_file 的
       # APP_DB_SYSTEM_{USER,PASSWORD} / CONTENT_DB_SYSTEM_{USER,PASSWORD}。
-      IDM_DB_HOST: pg              # 跨模块预留(needs_idm=false 不实连,见架构文档)
-      IDM_DB_PORT: "5432"
+      # app(Mount::App)不连 idm、search 两个 schema:它们的连接池只在挂了 idm 模块的进程里建(app_state.rs 的
+      # needs_idm),这里也不设 IDM_DB_HOST / SEARCH_DB_HOST。密码一并清空:对外服务的 app 容器被攻破,也拿不到能
+      # 读写身份数据的账号。要读 idm 库的一次性工具(search 读模型回填)用下面的 rebuild-search 服务,不借 app 的环境。
+      IDM_DB_PASSWORD: ""
+      SEARCH_DB_PASSWORD: ""
+      SEARCH_DB_SYSTEM_PASSWORD: ""
       NATS_URL: nats://nats:4222
       # presign 相对 URL 拓扑(只开 80):app 用内网 host 签、返回相对 URL,浏览器经 nginx→minio。
       # S3_ENDPOINT 指内网 minio(app 内部 HEAD/PUT 直连它 + presign 用它的 host 签);
@@ -85,8 +100,14 @@ services:
       migrate: { condition: service_completed_successfully }
     env_file: [.env]
     environment:
+      <<: *no-admin-credentials
       BIND_ADDR: 0.0.0.0:8080
       APP_ENV: prod
+      # idm(Mount::Idm)不连 app、content 两个 schema(needs_app = false,这里也没设它们的 *_DB_HOST):密码清空。
+      APP_DB_PASSWORD: ""
+      APP_DB_SYSTEM_PASSWORD: ""
+      CONTENT_DB_PASSWORD: ""
+      CONTENT_DB_SYSTEM_PASSWORD: ""
       # idm 签发:持私钥 + 公钥(自验)。
       JWT_PRIVATE_KEY_FILE: /keys/prod-ed25519.pem
       JWT_PUBLIC_KEY_FILE: /keys/prod-ed25519.pub.pem
@@ -120,6 +141,29 @@ services:
       retries: 5
       start_period: 10s
     # 不发布主机端口:对外只经 nginx:80。
+
+  # 一次性工具:search 读模型全量回填(账号目录 + 租户成员索引)。从多租户之前的版本升级后要跑一次,投影漂移时
+  # 也用它;baserust-stack 的 deploy.sh 在需要时自动跑。手动跑(在本文件所在目录,-p / -f 同平时):
+  #   docker compose -f docker-compose.prod.yml run --rm --no-deps -T rebuild-search
+  # 它要同时连 idm / app / search 三个 schema,所以单独一个服务、单独拿这三份账号 —— 常驻的 app 容器不拿 idm、
+  # search 的。profiles:不随 up -d 启动,只在 run 点名时才起。
+  rebuild-search:
+    logging: *logging
+    image: ${COMPOSE_PROJECT_NAME:-baserust}-app:latest
+    pull_policy: never
+    profiles: [tools]
+    entrypoint: ["rebuild_search"]
+    restart: "no"
+    env_file: [.env]
+    environment:
+      <<: *no-admin-credentials
+      APP_ENV: prod
+      IDM_DB_HOST: pg
+      IDM_DB_PORT: "5432"
+      APP_DB_HOST: pg
+      APP_DB_PORT: "5432"
+      SEARCH_DB_HOST: pg
+      SEARCH_DB_PORT: "5432"
 
   # 一次性迁移:pg healthy 后按 schema 迁移,完成即退出。app/idm 等它 completed。
   # app / content / search 以 *_DB_OWNER_{USER,PASSWORD}(owner 账号)迁移,都在 env_file 里。
