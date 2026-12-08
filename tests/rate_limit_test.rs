@@ -56,6 +56,7 @@ fn rate_limited_app(per_second: u32, burst: u32) -> Router {
             )
             .hasher(FakeHasher)
             .hs256_secret("test-secret")
+            .unwrap()
             .access_ttl(::time::Duration::seconds(900))
             .refresh_ttl(::time::Duration::seconds(604_800))
             .build(),
@@ -216,6 +217,7 @@ async fn rate_limit_off_by_default_lets_all_through() {
             )
             .hasher(FakeHasher)
             .hs256_secret("test-secret")
+            .unwrap()
             .access_ttl(::time::Duration::seconds(900))
             .refresh_ttl(::time::Duration::seconds(604_800))
             .build(),
