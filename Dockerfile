@@ -73,7 +73,7 @@ COPY --from=sqlx /usr/local/cargo/bin/sqlx /usr/local/bin/sqlx
 COPY migrations ./migrations
 COPY scripts/migrate-all.sh ./migrate-all.sh
 # 入口脚本按 schema 遍历:每个 schema 用对应 role 迁移(空 schema 跳过)。role 名/密码由环境注入。
-# 回滚/查看用本地 `just migrate-app-revert` 等;容器内要单跑可覆盖 entrypoint 调 sqlx。
+# 不带参数 = run;容器参数可给 `info`(查看)/ `revert <schema>`(回滚),用法见脚本头部。本地另有 `just migrate-app-info` 等。
 ENTRYPOINT ["sh", "./migrate-all.sh"]
 
 # ---- runtime:精简镜像,只放二进制 ----

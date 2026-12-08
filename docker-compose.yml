@@ -189,7 +189,8 @@ services:
 
   # 一次性迁移容器:pg healthy 后跑 `sqlx migrate run`,完成即退出(restart: no)。
   # app 用 depends_on service_completed_successfully 等它跑完才起 → 表一定先于 app 就绪。
-  # 回滚/查看:`docker compose run --rm migrate revert` / `... info`(覆盖默认的 run)。
+  # 查看:`docker compose run --rm migrate info`;回滚:`docker compose run --rm migrate revert <schema>`(必须指名 schema)。
+  # 不带参数 = run;完整用法见 scripts/migrate-all.sh 头部。
   migrate:
     logging: *logging
     build:
