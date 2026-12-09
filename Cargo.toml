@@ -36,7 +36,7 @@ unsafe_code = "forbid"
 [workspace.lints.clippy]
 all = "warn"
 # Google Rust 风格指南(https://google.github.io/styleguide/rustguide.html)里能交给 clippy 守的条目。
-# 阈值配置在 clippy.toml;unwrap_used 只对产品代码开(各 crate 根的 #![warn]),测试里的 panic 就是断言。
+# 阈值和禁用的方法在 clippy.toml。
 # 类型、trait 导入后不带路径用;跨模块的函数用「模块名::函数名」调用(超过两段的路径 → 改成 use)。
 absolute_paths = "warn"
 # 纯函数 / 返回值不能丢的函数加 #[must_use]。
@@ -46,6 +46,28 @@ return_self_not_must_use = "warn"
 missing_panics_doc = "warn"
 # .clone() 不能代替借用。
 redundant_clone = "warn"
+implicit_clone = "warn"
+rc_buffer = "warn"
+# 产品代码不 unwrap(测试放行,见 clippy.toml);必须 panic 的用 expect("为什么不会发生")。
+unwrap_used = "warn"
+# 不用 glob 导入(测试模块的 `use super::*` 不算)。
+wildcard_imports = "warn"
+# 参数收 Option<&T>,不收 &Option<T>;两个以上的 bool 参数改成枚举。
+ref_option = "warn"
+fn_params_excessive_bools = "warn"
+# 循环用 for,不用 for_each;拼字符串用 write!,不用 push_str(&format!(..))。
+needless_for_each = "warn"
+format_push_string = "warn"
+# match 枚举时只剩一个变体就写出来,不用通配:以后加变体,编译器会指出所有该改的地方。
+match_wildcard_for_single_variants = "warn"
+# 断言带说明(#[test] 函数里不要求);压 lint 用 #[expect(.., reason = "…")],问题没了它自己会报出来。
+missing_assert_message = "warn"
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+# 调试和占位的代码不进主干。
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
 
 [dependencies]
 # 核心:领域模型 / 端口 / 用例 / 内存适配器(本 crate 只放适配器与组合根)

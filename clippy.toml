@@ -4,3 +4,12 @@ allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 # 最多两段:`mem::swap`、`Uuid::new_v4` 可以;`std::mem::swap`、`crate::infra::pg::tenant_transaction` 要先 use。
 absolute-paths-max-segments = 2
+# 一个 bool 参数可以,两个起就分不清谁是谁。
+max-fn-params-bools = 1
+
+# 锁中毒绝不读里面的数据(指南「Handling poison」):它可能只改了一半。统一做法见 infra::monitor::lock_or_reset。
+disallowed-methods = [
+    { path = "std::sync::PoisonError::into_inner", reason = "不读中毒锁里的数据:用 lock_or_reset,或者返回错误 / expect" },
+    { path = "std::sync::PoisonError::get_ref", reason = "同上" },
+    { path = "std::sync::PoisonError::get_mut", reason = "同上" },
+]

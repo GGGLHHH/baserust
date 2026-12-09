@@ -7,9 +7,6 @@
 //!
 //! 数据见 `seed.toml`(`SEED_FILE` 可覆盖)。`just seed` 即调它。配置全经 `Config`(.env + 环境变量)。
 
-// Google Rust 风格指南:必须 panic 时用 expect("原因") 说明不变量,不用 unwrap。
-#![warn(clippy::unwrap_used)]
-
 use anyhow::Context;
 use baserust::app::seed::{self, IdmSeedRepos, SeedData};
 use baserust::app::{avatar_repair, policy_repo};

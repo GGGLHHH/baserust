@@ -5,7 +5,7 @@
 
 use std::error::Error;
 use std::num::NonZeroUsize;
-use std::sync::{Condvar, Mutex, PoisonError};
+use std::sync::{Condvar, Mutex};
 use std::{fmt, thread};
 
 use idm::{IdmError, PasswordHasher};
@@ -63,18 +63,14 @@ impl<H: PasswordHasher> BoundedHasher<H> {
 
     /// 拿一个名额,[`Slot`] 丢弃时归还(算的过程中 panic 也还)。
     fn acquire(&self) -> Result<Slot<'_, H>, IdmError> {
-        // 锁内只有计数加减,不会 panic;真中毒了计数也还是对的,照用。
-        let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut queue = self.queue.lock().map_err(|_| poisoned())?;
         if queue.running >= self.max_running {
             if queue.waiting >= self.max_waiting {
                 return Err(IdmError::Internal(HasherOverloaded.into()));
             }
             queue.waiting += 1;
             while queue.running >= self.max_running {
-                queue = self
-                    .slot_freed
-                    .wait(queue)
-                    .unwrap_or_else(PoisonError::into_inner);
+                queue = self.slot_freed.wait(queue).map_err(|_| poisoned())?;
             }
             queue.waiting -= 1;
         }
@@ -83,19 +79,22 @@ impl<H: PasswordHasher> BoundedHasher<H> {
     }
 }
 
+/// 计数的锁中毒。计数丢不得(重置会让正在算的不再计入上限),所以不套用 `lock_or_reset`;也不读中毒的数据,直接报错。
+/// 锁内只有计数加减,不会 panic,实际走不到这里。
+fn poisoned() -> IdmError {
+    IdmError::Internal(anyhow::anyhow!("密码哈希的并发计数锁中毒"))
+}
+
 struct Slot<'hasher, H> {
     hasher: &'hasher BoundedHasher<H>,
 }
 
 impl<H> Drop for Slot<'_, H> {
     fn drop(&mut self) {
-        let mut queue = self
-            .hasher
-            .queue
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        queue.running -= 1;
-        drop(queue);
+        // 中毒了就不归还:之后每次取名额都会报错。这里可能正在 unwind,不能 panic。
+        if let Ok(mut queue) = self.hasher.queue.lock() {
+            queue.running -= 1;
+        }
         self.hasher.slot_freed.notify_one();
     }
 }

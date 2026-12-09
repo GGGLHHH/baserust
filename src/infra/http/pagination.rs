@@ -239,7 +239,7 @@ mod tests {
         };
         match query.resolve().unwrap() {
             PageParams::Offset { size, .. } => assert_eq!(size, MAX_SIZE),
-            _ => panic!("应是 offset 模式"),
+            PageParams::Cursor { .. } => panic!("应是 offset 模式"),
         }
     }
 }

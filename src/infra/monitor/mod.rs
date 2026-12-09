@@ -16,7 +16,7 @@ mod db_timing_layer;
 pub mod histogram;
 mod lock_or_reset;
 pub mod logs;
-#[allow(
+#[expect(
     clippy::module_inception,
     reason = "指南要求叶子模块按主要条目 `Monitor` 命名,而非叶子模块 `monitor` 只放声明与 re-export"
 )]

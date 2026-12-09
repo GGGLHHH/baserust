@@ -425,7 +425,7 @@ impl AppState {
         // 需 app+idm 同进程(才能解析 owner)+ seed 开启 + **非 prod**。
         // 跟在 idm seed 之后:此时 admin/user 已存在,owner 才解析得到。
         //
-        if should_apply_mock(config, needs_app, needs_idm) {
+        if should_apply_mock(config, mount) {
             let mock_data = mock_data::MockData::try_new(config.mock_file.as_deref())?;
             // mock 是后台写入(spec §4.4:seed / mock 用 _system 账号);仓储照样按租户写、照样走租户事务。
             let mock_widgets: Arc<dyn WidgetRepo> = match &app_system_pool {
@@ -514,8 +514,7 @@ impl AppState {
 
         let outbox_relays = build_outbox_relays(
             config,
-            needs_idm,
-            needs_app,
+            mount,
             idm_pool.as_ref(),
             // 后台任务一律走 system 池(spec §4.4)。它和运行时池同由 APP_DB_HOST 决定,有 app 池就有它。
             app_system_pool.as_ref(),
@@ -634,8 +633,7 @@ impl AppState {
 /// 无 nats(脚手架默认)→ 空 Vec,不外发事件(P4 的 list 走回退)。nats 设了但连不上 → fail-fast(同 NatsEventBus)。
 async fn build_outbox_relays(
     config: &Config,
-    needs_idm: bool,
-    needs_app: bool,
+    mount: Mount,
     idm_pool: Option<&PgPool>,
     // app 的 system 池(后台任务);app.outbox 是全局表。
     app_pool: Option<&PgPool>,
@@ -644,8 +642,8 @@ async fn build_outbox_relays(
     let Some(nats_url) = config.nats_url.as_deref() else {
         return Ok(Vec::new());
     };
-    let idm_source = if needs_idm { idm_pool } else { None };
-    let app_source = if needs_app { app_pool } else { None };
+    let idm_source = idm_pool.filter(|_| matches!(mount, Mount::Idm | Mount::Both));
+    let app_source = app_pool.filter(|_| matches!(mount, Mount::App | Mount::Both));
     if idm_source.is_none() && app_source.is_none() {
         return Ok(Vec::new()); // nats 设了但本进程无相关 schema pool → 无可 relay
     }
@@ -807,8 +805,10 @@ async fn connect_pool(url: &str, max_connections: u32, usage: PoolUsage) -> anyh
 /// **账号 seed 与 demo 数据的门必须分开**:prod 要建号,但绝不要 demo 数据。
 ///
 /// 抽成函数是为了能直接断言:`AppState::try_new` 在 prod 下先因内嵌 dev JWT 钥拒启,测不到这道门。
-fn should_apply_mock(config: &Config, needs_app: bool, needs_idm: bool) -> bool {
-    needs_app && needs_idm && config.seed_on_start() && !config.app_environment.is_production()
+fn should_apply_mock(config: &Config, mount: Mount) -> bool {
+    matches!(mount, Mount::Both)
+        && config.seed_on_start()
+        && !config.app_environment.is_production()
 }
 
 #[cfg(test)]
@@ -828,9 +828,7 @@ mod tests {
         };
         assert!(config.seed_on_start(), "prod + SEED_FILE:账号 seed 该跑");
         assert!(
-            !should_apply_mock(
-                &config, /* needs_app= */ true, /* needs_idm= */ true
-            ),
+            !should_apply_mock(&config, Mount::Both),
             "但 demo 数据绝不能进生产库"
         );
     }
@@ -838,11 +836,7 @@ mod tests {
     /// 非 prod 单体照常灌 demo 数据(别把门收成谁都不跑)。
     #[test]
     fn dev_monolith_applies_demo_data() {
-        assert!(should_apply_mock(
-            &Config::default(),
-            /* needs_app= */ true,
-            /* needs_idm= */ true
-        ));
+        assert!(should_apply_mock(&Config::default(), Mount::Both));
     }
 
     /// 零配置(内存模式)照常启动,三个 system 池都是 None。

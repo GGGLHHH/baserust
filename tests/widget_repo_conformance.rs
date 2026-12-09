@@ -268,7 +268,7 @@ async fn widget_repo_contract(repo: &dyn WidgetRepo, tenant: TenantId) {
             assert!(has_more);
             next_after.unwrap()
         }
-        _ => panic!("应是 cursor 模式"),
+        PageInfo::Offset { .. } => panic!("应是 cursor 模式"),
     };
     let cursor2 = repo
         .list(
@@ -536,7 +536,7 @@ async fn widget_repo_contract(repo: &dyn WidgetRepo, tenant: TenantId) {
                 done = true;
                 break;
             }
-            _ => panic!("应是 cursor 模式"),
+            PageInfo::Offset { .. } => panic!("应是 cursor 模式"),
         }
     }
     assert!(

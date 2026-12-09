@@ -8,9 +8,6 @@
 //!   核心在 `baserust-core`,这里按名重新导出)
 //! - `health` 探针(单文件模块)
 
-// Google Rust 风格指南:必须 panic 时用 expect("原因") 说明不变量,不用 unwrap。
-#![warn(clippy::unwrap_used)]
-
 pub mod app;
 pub mod features;
 pub mod health;

@@ -90,16 +90,14 @@ RESTful。写操作用 **PUT 全量替换、禁 PATCH**(更新 DTO 别为"部分
 **工具守的**(过了 `just lint` 就算数):
 
 - 格式:`rustfmt.toml`(`max_width = 100`)+ nightly rustfmt 的三项 `imports_granularity=Module,hex_literal_case=Lower,format_macro_matchers=true`(取值在 justfile 的 `google_fmt`,CI 里同一串);
-- lint:`Cargo.toml` 的 `[workspace.lints]`(`unsafe_code = "forbid"`、`absolute_paths`、`must_use_candidate`、`missing_panics_doc`、`redundant_clone` 等)+ `clippy.toml` 的阈值(路径最多两段、测试里允许 unwrap / expect);
+- lint:`Cargo.toml` 的 `[workspace.lints]`(每条上面写了守的是什么:不 `unwrap`、不 glob 导入、两个以上 bool 参数改枚举、`match` 不用通配代替唯一剩下的变体、压 lint 用 `#[expect(.., reason = "…")]` …)+ `clippy.toml` 的阈值和禁用的方法(路径最多两段、测试里允许 unwrap / expect、不许读中毒锁里的数据);
   edition 2024 里 `std::env::set_var` / `remove_var` 是 unsafe,所以测试也不许改进程环境变量 —— 要换配置就直接给 `Config` 字段赋值(如 `tests/search_projection_p3.rs`);
-- 各 crate 根的 `#![warn(clippy::unwrap_used)]`:产品代码不许 `unwrap`,测试里的 panic 就是断言。
 
 **要人守的**(评审时看):
 
-- 不用 glob 导入(测试模块的 `use super::*` 除外);一条 `use` 只从一个模块导入;
 - 命名不缩写(`accumulator` 不是 `acc`,`severity` 不是 `sev`);
 - `.parse()` / `.into()` / 复杂迭代链的结果在变量声明上标类型,不用 turbofish;
-- 公开 API 用 enum 不用 bool 参数(如 `monitoring::MetricsEndpoint`、`monitor::ProjectorOutcome`);会 panic 的写 `# Panics`;
+- 公开 API 用 enum 不用 bool 参数,只有一个 bool 的也一样(如 `monitoring::MetricsEndpoint`、`monitor::ProjectorOutcome`;两个以上 clippy 会拦);
 - 依赖库(idm / content)里 `#[non_exhaustive]` 的类型:结构体用库给的构造函数建(`AuthUser::new(..).in_tenant(..)`、`UploadContentInput::new(..)` 后再改可选字段),不写结构体字面量;`match` 它们的枚举时已知变体逐个列出,通配分支只兜库以后新加的变体,并在注释里写明依据(「Don't omit patterns on `non_exhaustive` enums when matching」);
 - 构造函数按「Naming initialization functions」命名:不会失败的叫 `new()`,有多个时叫 `new_with_xxx()`(如 `AuditContext::new_with_user`、`Page::new_with_offset`、`ProfileView::new_with_profile`);返回 `Result` 的叫 `try_new` / `try_new_with_xxx`;值到值的转换叫 `from_xxx()` 并配同语义的 `From` 实现(如 `infra::http::pagination::Page::from_core` + `From<CorePage<U>>`)。可失败的值转换实现 `TryFrom` / `FromStr`,不另写 `parse` 之类的自定义方法;
 - 公开签名收借用的数据用 `&T` / `&[T]` / `&str` / `Option<&T>`,不收 `&Arc<T>` / `&Vec<T>` / `&String` / `&Option<T>`;多字段返回值、多个同类型位置参数用具名结构体(`TimeRange`、`PermissionCheck`、`OffsetPosition`、`AccountCreated`、`OutboundEvent`、`LogOrigin`、`Watermarks`、`DurableConsumer` 等;idm 的 `MemberKey` / `NewUser` / `NewRole` / `NewTenant` / `RoleGrant` 同理);
@@ -107,7 +105,7 @@ RESTful。写操作用 **PUT 全量替换、禁 PATCH**(更新 DTO 别为"部分
   (如 `kernel/authorization/mod.rs`、`infra/monitor/mod.rs`),对外路径不变。单元测试比产品代码还长时,把 `#[cfg(test)] mod tests` 挪到同目录的
   `<模块名>_tests.rs`,在原文件里用 `#[cfg(test)] #[path = "<模块名>_tests.rs"] mod tests;` 挂进来(不建 `<模块>/` 目录,原文件仍是叶子模块;
   如 `seed_tests.rs`、`tenant_admin_service_tests.rs`、`user_admin_service_tests.rs`);
-- 锁中毒绝不读里面的数据:本项目的统一策略写在 `infra::monitor::lock_or_reset` 上。
+- 锁中毒绝不读里面的数据(clippy 禁了 `PoisonError` 的取值方法):状态可以丢的用 `infra::monitor::lock_or_reset`,丢不得的返回错误(如 `infra::bounded_hasher`)或 `expect`。
 
 **符合指南条款的例外情形**(每条都落在指南的明文例外 / 适用范围里,依据附原文;别「顺手修掉」):
 
@@ -131,11 +129,9 @@ RESTful。写操作用 **PUT 全量替换、禁 PATCH**(更新 DTO 别为"部分
 - **不加 `#[non_exhaustive]`** —— 条款不适用:「Apply `#[non_exhaustive]` to publicly-exposed enums / public structs with public fields」的适用条件是
   *"If an enum is part of a public API used by other teams"* / *"Structs with public fields that are part of a public API used by other teams"*;baserust 是单一应用,
   没有跨团队的下游调用方。穷尽 match 反而让新增变体在编译期暴露所有该改的地方。
-- **`CatchPanicLayer`** —— 「Don't call `panic::catch_unwind`」的例外 *"It is acceptable as a defense in depth mechanism as long as it is never relied upon for any
-  properties. A codebase that is already attempting to avoid panics may choose to wrap critical entry points with a `catch_unwind` recovery mechanism just in case a
-  panic slips through."* 成立:① 不依赖它保证任何性质 —— 没有它,panic 的请求只是断连,同样不泄露细节;事务原子性、鉴权、租户隔离都不经过它;它只把断连变成
-  不泄露细节的 500 JSON;② 已在尽量避免 panic:两个 crate 根 `#![warn(clippy::unwrap_used)]` + `clippy -D warnings`,必须 panic 的地方用 `expect("不变量")` 并按
-  `missing_panics_doc` 写 `# Panics`,锁中毒统一走 `lock_or_reset` 不 panic;③ 本项目用默认 `panic=unwind`(`Cargo.toml` 没有设 `panic = "abort"`)。依据也写在
+- **`CatchPanicLayer`** —— 「Don't call `panic::catch_unwind`」禁的是自己的代码调用它;指南 2026-12-03 那一版删掉了「纵深防御」的例外,所以它现在是**本项目有意的取舍**,
+  不再能引条款。留着的理由:① 指南的理由是代码可能跑在 `panic=abort` 的环境,本项目是只跑在自己镜像里的服务,用默认的 `panic=unwind`;② 不依赖它保证任何性质 ——
+  没有它,panic 的请求只是断连,同样不泄露细节,事务原子性、鉴权、租户隔离都不经过它;它只把断连变成统一错误体的 500。自己的代码仍然不许调 `catch_unwind`。依据也写在
   `app/router.rs` 挂它的地方。
 - **保留的缩写**(「Avoid abbreviations」的例外 *"Common abbreviations found in Wikipedia"* / *"Abbreviations that are unlikely to be confusing to people outside of your
   project"*):HTTP、API、DB、PG / `Pg`(PostgreSQL)、SSE、JWT、PEM、IdM(`idm`)、DTO、KPI、IP、TTL、S3、NATS、CPU、RSS、URL、UUID、CORS、ACK、p50 / p95 / p99、

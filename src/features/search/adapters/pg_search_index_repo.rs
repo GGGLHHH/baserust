@@ -321,7 +321,7 @@ fn sort_expr(target: Target, sort: IndexSort) -> Expr {
 /// 动态 filter + 排序 + 分页的执行(两张表共用;`connection` 由调用方给 —— 成员索引是租户事务,账号目录是池连接)。
 /// offset:按 `sort` 排(NULLS LAST)+ user_id 兜底,带 total 时同口径 COUNT;cursor:恒按 user_id keyset,
 /// 方向随 `order`(镜像 idm `PgUserRepo::list`;只有默认 created_at 排序时 handler 才放行 cursor),取 limit+1 判 has_more。
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "查询参数逐个透传(两张表共用),拆参数结构体不值当"
 )]

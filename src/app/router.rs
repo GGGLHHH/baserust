@@ -162,8 +162,8 @@ pub fn build_router(state: AppState, config: &Config, mount: Mount) -> Router {
         // timeout:超时也走 ErrorBody JSON(tower-http TimeoutLayer 只给空体,故自己包一层)
         .layer(middleware::from_fn(timeout_middleware))
         // panic:兜底为 500 + ErrorBody JSON(原始 panic 信息只进日志,绝不泄露给客户端)。
-        // 风格指南「Don't call `panic::catch_unwind`」的 defense in depth 例外:不依赖它保证任何性质
-        // (没有它 panic 的请求只是断连,同样不泄露);产品代码已禁 unwrap、expect 都写 `# Panics`。
+        // 本项目有意的取舍(见 AGENTS.md「CatchPanicLayer」):不依赖它保证任何性质(没有它 panic 的请求只是断连,
+        // 同样不泄露);自己的代码不调 `catch_unwind`,也已禁 unwrap、expect 都写 `# Panics`。
         .layer(CatchPanicLayer::custom(handle_panic))
         // 请求统计(后台监控页):包在 panic 兜底之外,panic 转成的 500 也记得到;
         // 作为路由层中间件,读得到 MatchedPath(按路由模板聚合,不按带 id 的真实路径)。

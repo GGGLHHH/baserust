@@ -8,9 +8,6 @@
 //! app / search 用 **system 账号**(BYPASSRLS,spec §4.4:后台任务一律用 `_system`):成员索引按租户 RLS,
 //! 跨租户回填只有 system 账号写得进;app.outbox 的水位锁也用它。idm 不拆账号,用 idm 账号。
 
-// Google Rust 风格指南:必须 panic 时用 expect("原因") 说明不变量,不用 unwrap。
-#![warn(clippy::unwrap_used)]
-
 use std::sync::Arc;
 
 use anyhow::Context;

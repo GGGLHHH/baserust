@@ -97,7 +97,7 @@ fn column(sort: WidgetSortField) -> Widgets {
 fn sort_expr(sort: WidgetSortField) -> Expr {
     match sort {
         WidgetSortField::Name => Expr::cust(r#""widgets"."name" COLLATE "C""#),
-        other => Expr::col(column(other)),
+        WidgetSortField::CreatedAt => Expr::col(column(sort)),
     }
 }
 
@@ -293,9 +293,9 @@ impl PgWidgetRepo {
                         Expr::val(after),
                     ));
                 }
-                key => {
+                WidgetSortField::Name => {
                     let anchor = Self::anchor(&mut *connection, tenant, after).await?;
-                    query.cond_where(keyset_after(key, order, &anchor));
+                    query.cond_where(keyset_after(sort_by, order, &anchor));
                 }
             }
         }
@@ -303,9 +303,9 @@ impl PgWidgetRepo {
             WidgetSortField::CreatedAt => {
                 query.order_by(Widgets::Id, pg::order(order));
             }
-            key => {
+            WidgetSortField::Name => {
                 query
-                    .order_by_expr(sort_expr(key), pg::order(order))
+                    .order_by_expr(sort_expr(sort_by), pg::order(order))
                     .order_by(Widgets::Id, pg::order(order));
             }
         }

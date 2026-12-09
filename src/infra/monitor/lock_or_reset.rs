@@ -18,6 +18,10 @@ use std::sync::{Mutex, MutexGuard};
 /// 丢掉状态后哪些量会跟着出错、怎么补偿,由各调用处自己写清(例如 [`Monitor`](super::Monitor) 的「锁中毒」一节)。
 /// 状态不能丢的锁不适用这条策略:例如核心 crate 内存仓储里的业务数据,中毒时 `expect` panic,
 /// 请求经 `CatchPanicLayer` 变成 500,同样不读中毒数据。
+#[expect(
+    clippy::disallowed_methods,
+    reason = "全项目唯一一处:拿中毒的 guard 只为整份换掉,不读里面的数据"
+)]
 pub(crate) fn lock_or_reset<T>(mutex: &Mutex<T>, fresh: impl FnOnce() -> T) -> MutexGuard<'_, T> {
     match mutex.lock() {
         Ok(guard) => guard,
