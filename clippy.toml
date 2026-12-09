@@ -1,4 +1,6 @@
 # clippy 阈值(配合 Cargo.toml [workspace.lints.clippy] 里为 Google Rust 风格指南开的 lint)。
+# 公开函数的签名也查(缺省会放过它们,怕破坏下游;这里没有下游)。
+avoid-breaking-exported-api = false
 # 测试里的 unwrap / expect 就是断言(指南:Tests may use panics for assertions)。
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
