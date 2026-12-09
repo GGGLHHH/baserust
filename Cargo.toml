@@ -167,6 +167,12 @@ workspace = true
 [profile.dev.package."*"]
 debug = false
 
+# argon2 在 dev / test 里也开优化:不优化时算一次哈希约 200 ms(release 是十几毫秒),而黑盒测试每起一个服务要给
+# seed 账号各算一次、每次登录再验一次 —— 测试时间的大头就是它(`cargo test --test http` 12 秒 → 3.4 秒)。只提这一个包,其余依赖仍不优化(编译快)。
+# test profile 继承 dev,这里一处就够。
+[profile.dev.package.argon2]
+opt-level = 3
+
 # release:用 Cargo 的默认 profile,有意不调。量过 thin LTO + codegen-units = 1(同一份源码,examples/loadgen.rs):
 # 吞吐没有可测的变化(/health +1.2%、列表 -1.2%,都在噪声里 —— 请求路径上是 I/O 和异步调度,不是能内联掉的 CPU 计算),
 # 二进制小约 12%,release 构建慢约四分之一。镜像本来就要编十几分钟,不值。要更小的镜像时再开。
