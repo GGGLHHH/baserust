@@ -20,6 +20,27 @@ updates:
         update-types:
           - "version-update:semver-major"
           - "version-update:semver-minor"
+  # Dockerfile 的基础镜像。
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: monthly
+    ignore:
+      # Rust 版本要和 rust-toolchain.toml 一起换(见 AGENTS.md),只升 Dockerfile 会造成本机 / CI 和镜像用的编译器不一致。
+      - dependency-name: rust
+  # 两份 compose 里的第三方镜像(postgres / nginx / nats / minio / dbhub)。版本写死在文件里,升级走一次提交。
+  # 合之前要看的:postgres 大版本的数据目录不兼容,得导出再导入,所以不让它提;minio 升级会改盘上格式,退不回去,先备份;
+  # 开发和生产两份要一起改(baserust-stack 的 scripts/check.sh 会查),所以合成一个 PR。
+  - package-ecosystem: docker-compose
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      images:
+        patterns: ["*"]
+    ignore:
+      - dependency-name: postgres
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: github-actions
     directory: /
     schedule:

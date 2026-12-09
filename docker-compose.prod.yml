@@ -6,6 +6,14 @@
 # SSL 由外层(LB / 面板 / certbot)终止,nginx 只服 HTTP:80;prod cookie 带 Secure,故外层必须 HTTPS。
 # 全部 secret / 端口 / 密钥路径来自同目录 .env(由 .env.prod 生成)。
 # 自家镜像名带项目名(COMPOSE_PROJECT_NAME):同一台服务器上多个项目的镜像互不覆盖。
+# 自家镜像的 tag 是占位变量(APP_IMAGE_TAG / MIGRATE_IMAGE_TAG,缺省 latest):build.sh 打包时把部署包里这份文件的
+# 占位换成那次构建的镜像指纹(字面量,不走 .env)—— 每个版本的 compose 指着自己那一版镜像,回滚就是换回上一版的
+# compose;也不能写进 .env:各服务的 env_file 是整份 .env,里面一变,pg 在内的所有容器都会被重建。
+# 第三方镜像钉到具体版本(升级 = 改这里的版本号,走一次提交):浮动 tag 下打进部署包的是「打包机上次拉到的那一版」,
+# 换台机器打包就可能无声跳版本,MinIO 的盘上格式升级还不可逆。
+#
+# 资源:每个常驻服务有内存上限(mem_limit,.env 里 *_MEM_LIMIT 可改)。它是保险丝,不是调优:某个服务内存失控时
+# 被杀的是它自己,而不是让内核挑中 postgres。默认值比正常占用宽得多;pg 默认不设上限。
 
 # 容器日志轮转:docker 默认的 json-file 不限大小,日志会一直涨到把磁盘写满。
 # 每个容器最多留 5 个 20 MB 的文件(约 100 MB);docker logs 照常能看。
@@ -28,22 +36,40 @@ x-no-admin-credentials: &no-admin-credentials
 services:
   nginx:
     logging: *logging
-    image: nginx:alpine
+    image: nginx:1.31.10-alpine
     restart: unless-stopped
+    mem_limit: ${NGINX_MEM_LIMIT:-256m}
+    # 默认 10 秒:SIGQUIT 之后 nginx 等在途请求走完才退,略放宽;SSE 这类长连接到点照样被掐断。
+    stop_grace_period: 15s
     depends_on:
       app: { condition: service_healthy }
       idm: { condition: service_healthy }
     volumes:
       - ./nginx.conf:/etc/nginx/nginx.conf:ro
+    # 绑定地址 NGINX_BIND:外层代理(1Panel / 反代)和本栈在同一台机器 → 127.0.0.1,公网连不到这个端口;
+    # 外层在另一台机器 → 填内网网卡地址;nginx 直接对公网 → 0.0.0.0(要 IPv6 就留空;同时把 TRUSTED_PROXY_HOPS 改成 1)。
+    # 别指望主机防火墙(ufw / firewalld,1Panel 的防火墙页管的就是它们)挡这个端口:docker 发布的端口走自己的
+    # iptables 链,绕过它们;能挡的只有云安全组和这里的绑定地址。
+    # 不设或留空 = 所有网卡(含 IPv6),只为不改变老部署的行为(它们的 .env 里没有这个键);init.sh 新生成的 .env.prod 写的是 127.0.0.1。
     ports:
-      - "${NGINX_PORT:-80}:80"
+      - "${NGINX_BIND:+${NGINX_BIND:-}:}${NGINX_PORT:-80}:80"
+    # 只答「nginx 在收请求」(/nginx-health 不经上游,见 nginx.conf);整条链路通不通由 deploy.sh 结尾经网关的请求来验。
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/nginx-health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
 
   # app + idm 共用同一镜像(runtime 含 baserust + idm 两个二进制),只 entrypoint 不同。
   app:
     logging: *logging
-    image: ${COMPOSE_PROJECT_NAME:-baserust}-app:latest
+    image: ${COMPOSE_PROJECT_NAME:-baserust}-app:${APP_IMAGE_TAG:-latest}
     pull_policy: never
     restart: unless-stopped
+    mem_limit: ${APP_MEM_LIMIT:-1g}
+    # 进程收到 SIGTERM 后先排空在途请求(10 秒),再让后台任务收尾;默认的 10 秒宽限不够,到点会被 SIGKILL。
+    stop_grace_period: 30s
     depends_on:
       pg: { condition: service_healthy }
       migrate: { condition: service_completed_successfully }
@@ -91,10 +117,12 @@ services:
 
   idm:
     logging: *logging
-    image: ${COMPOSE_PROJECT_NAME:-baserust}-app:latest
+    image: ${COMPOSE_PROJECT_NAME:-baserust}-app:${APP_IMAGE_TAG:-latest}
     pull_policy: never
     entrypoint: ["idm"]
     restart: unless-stopped
+    mem_limit: ${IDM_MEM_LIMIT:-1g}
+    stop_grace_period: 30s   # 同 app:排空在途请求 + 后台任务(outbox relay、投影器)收尾
     depends_on:
       pg: { condition: service_healthy }
       migrate: { condition: service_completed_successfully }
@@ -128,7 +156,8 @@ services:
       OPS_DB_PORT: "5432"
       # 启动 seed 超管:挂 seed.prod.toml(真账号/密码,gitignore 挡)+ 设 SEED_FILE。
       # prod 检测到 SEED_FILE 即幂等建号(无需 IDM_SEED_ON_START);不挂则不建(不用嵌入 pwd 弱默认)。
-      # 部署前先 `cp seed.prod.toml.example seed.prod.toml` 填强密码(否则 bind mount 会建成空目录)。
+      # 文件由 baserust-stack 的 scripts/prod/init.sh 生成(随机密码)、随部署包装到本目录;手工部署时照
+      # seed.prod.toml.example 自己写一份 —— 文件不在,bind mount 会把它建成空目录,idm 起不来。
       SEED_FILE: /seed/seed.prod.toml
     volumes:
       - ./keys/prod-ed25519.pem:/keys/prod-ed25519.pem:ro
@@ -149,7 +178,7 @@ services:
   # search 的。profiles:不随 up -d 启动,只在 run 点名时才起。
   rebuild-search:
     logging: *logging
-    image: ${COMPOSE_PROJECT_NAME:-baserust}-app:latest
+    image: ${COMPOSE_PROJECT_NAME:-baserust}-app:${APP_IMAGE_TAG:-latest}
     pull_policy: never
     profiles: [tools]
     entrypoint: ["rebuild_search"]
@@ -169,7 +198,7 @@ services:
   # app / content / search 以 *_DB_OWNER_{USER,PASSWORD}(owner 账号)迁移,都在 env_file 里。
   migrate:
     logging: *logging
-    image: ${COMPOSE_PROJECT_NAME:-baserust}-migrate:latest
+    image: ${COMPOSE_PROJECT_NAME:-baserust}-migrate:${MIGRATE_IMAGE_TAG:-latest}
     pull_policy: never
     depends_on:
       pg: { condition: service_healthy }
@@ -180,9 +209,57 @@ services:
 
   pg:
     logging: *logging
-    image: postgres:17-alpine
+    image: postgres:17.12-alpine
     restart: unless-stopped
-    env_file: [.env]
+    # 只列它用到的(建库脚本 scripts/initdb 要各 schema 的账号),不用整份 env_file:那样 .env 里随便改一行
+    # (限流、域名……)数据库容器都会被重建,整站跟着断一下。没写值 = 取 .env 里的同名项,.env 没有就不设。
+    # 建库脚本加了新账号,这里要一起加。
+    environment:
+      - POSTGRES_USER
+      - POSTGRES_PASSWORD
+      - POSTGRES_DB
+      - APP_DB_USER
+      - APP_DB_PASSWORD
+      - APP_DB_OWNER_USER
+      - APP_DB_OWNER_PASSWORD
+      - APP_DB_SYSTEM_USER
+      - APP_DB_SYSTEM_PASSWORD
+      - IDM_DB_USER
+      - IDM_DB_PASSWORD
+      - CONTENT_DB_USER
+      - CONTENT_DB_PASSWORD
+      - CONTENT_DB_OWNER_USER
+      - CONTENT_DB_OWNER_PASSWORD
+      - CONTENT_DB_SYSTEM_USER
+      - CONTENT_DB_SYSTEM_PASSWORD
+      - SEARCH_DB_USER
+      - SEARCH_DB_PASSWORD
+      - SEARCH_DB_OWNER_USER
+      - SEARCH_DB_OWNER_PASSWORD
+      - SEARCH_DB_SYSTEM_USER
+      - SEARCH_DB_SYSTEM_PASSWORD
+      - OPS_DB_USER
+      - OPS_DB_PASSWORD
+    # 运行参数。缺省值就是 postgres 自己的缺省(只多开了慢查询日志),机器内存富余再在 .env 里调:
+    #   PG_SHARED_BUFFERS         共享缓冲区,一般给机器内存的 1/4(同时把 PG_SHM_SIZE 调到比它大)
+    #   PG_EFFECTIVE_CACHE_SIZE   给优化器的提示(操作系统缓存 + shared_buffers 大概有多少),不占内存
+    #   PG_MAX_CONNECTIONS        app / idm 两个进程按缺省连接池最多约 72 条;调大 DB_POOL_MAX 之前先算这个
+    #   PG_LOG_MIN_DURATION       超过这个时长的语句记进日志(-1 = 关)
+    #   PG_EXTRA_ARGS             其余参数,原样接在后面,如 -c work_mem=16MB -c random_page_cost=1.1
+    command: >-
+      postgres
+      -c shared_buffers=${PG_SHARED_BUFFERS:-128MB}
+      -c effective_cache_size=${PG_EFFECTIVE_CACHE_SIZE:-4GB}
+      -c max_connections=${PG_MAX_CONNECTIONS:-100}
+      -c log_min_duration_statement=${PG_LOG_MIN_DURATION:-1s}
+      ${PG_EXTRA_ARGS:-}
+    # /dev/shm:docker 缺省只有 64 MB。并行查询的工作进程经它共享内存,表大起来以后不够用,查询直接报
+    # 「could not resize shared memory segment」。
+    shm_size: ${PG_SHM_SIZE:-256m}
+    # 缺省 10 秒的宽限里做不完关库前的检查点就会被 SIGKILL,下次启动要走崩溃恢复。
+    stop_grace_period: 60s
+    # 缺省不设上限(0):数据库是最不该被杀的那个,别的服务各有上限就够了。同机还有别的业务时再给它设。
+    mem_limit: ${PG_MEM_LIMIT:-0}
     volumes:
       - ./data/postgres:/var/lib/postgresql/data
       # 首次(空 volume)建 app/idm/content/search/ops 的 role + schema(search_path 各指自己 schema),
@@ -197,8 +274,10 @@ services:
   # 官方 minio/minio、minio/mc 已停更并从 Docker Hub 下架,改用社区维护的 pgsty 构建(命令/参数兼容)。
   minio:
     logging: *logging
-    image: pgsty/minio
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z
     restart: unless-stopped
+    mem_limit: ${MINIO_MEM_LIMIT:-2g}
+    stop_grace_period: 30s
     command: server /data --console-address ":9001"
     environment:
       MINIO_ROOT_USER: ${MINIO_USER}
@@ -211,7 +290,7 @@ services:
   minio-init:
     logging: *logging
     # pgsty/minio 镜像自带 mc,直接复用,少一个镜像(pgsty/mc 不在国内镜像站白名单里)。
-    image: pgsty/minio
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z
     depends_on: [minio]
     env_file: [.env]
     entrypoint: >
@@ -223,12 +302,16 @@ services:
 
   nats:
     logging: *logging
-    image: nats:alpine
+    image: nats:2.15.3-alpine
     restart: unless-stopped
+    mem_limit: ${NATS_MEM_LIMIT:-1g}
+    stop_grace_period: 30s   # JetStream 落盘收尾
     # -js:app 的 JetStream 发布端(infra/jet_stream_publisher.rs)启动即 ensure 流 USER_SEARCH_EVENTS,
     # 不开 -js 则 app 起不来(jetstream unavailable)。dev compose 一直带着,prod 这边曾漏。
-    # -sd:JetStream 落盘目录。PG outbox 才是真相源,但 relay 发布拿到 ack 就 mark_published ——
-    # store 跟着容器没了 = 那批已发布、下游还没消费的事件永久丢(保留窗口 7 天)。故同 pg/minio 落 ./data。
+    # -sd:JetStream 落盘目录,同 pg / minio 落 ./data。relay 发布拿到 ack 就把发件箱的行标成已发布、不会自己重发,
+    # 流跟着容器没了,那批已发布、下游还没消费的事件就到不了下游。
+    # 备份和迁移不带它:发件箱的行发布后还留 7 天,和流的保留时长一样,改回未发布就能原样重发
+    # (baserust-stack 的 scripts/prod/lib.sh 里的 reset_jetstream,恢复 / 导入时自动做)。
     command: ["-js", "-sd", "/data", "-m", "8222"]
     volumes:
       - ./data/nats:/data

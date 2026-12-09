@@ -11,6 +11,9 @@
 #   NGINX_PORT(80) · APP_PORT(6453) · IDM_PORT(6454) · DBHUB_PORT(3777) · PG_PORT(5821)   主机端口
 #   MINIO_PORT(9862, S3 API) · MINIO_CONSOLE_PORT(9863, 控制台)         minio 主机端口
 #   NATS_PORT(2224)                                   nats 主机端口(widget 事件总线;容器内仍 4222)
+#   DEV_BIND(127.0.0.1)                               上面这些端口(nginx 除外)绑在主机的哪个地址。缺省只绑回环:
+#                                                     pg / minio / nats / dbhub 都是默认口令或没有鉴权,dbhub 还是拿数据库超级用户
+#                                                     连的,绑 0.0.0.0 等于对同一个局域网敞开。要让别的机器连就设 0.0.0.0。
 #   RUST_LOG                                          app 日志级别
 #
 # 用法:
@@ -30,7 +33,7 @@ x-logging: &logging
 services:
   nginx:
     logging: *logging
-    image: nginx:alpine
+    image: nginx:1.31.10-alpine
     depends_on:
       app:
         condition: service_healthy
@@ -38,8 +41,16 @@ services:
         condition: service_healthy
     volumes:
       - ./nginx.conf:/etc/nginx/nginx.conf:ro
+    # nginx 是给人看效果 / 演示的入口,照旧绑所有地址;其余端口见文件头的 DEV_BIND。
     ports:
       - "${NGINX_PORT:-80}:80"
+    # 只答「nginx 在收请求」(/nginx-health 不经上游,见 nginx.conf)。
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/nginx-health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
 
   app:
     logging: *logging
@@ -93,9 +104,9 @@ services:
       NATS_URL: nats://nats:4222
       # 对象存储:设了 S3_ENDPOINT → content 字节走 minio/S3(去掉则走内存 backend)。
       # **单域名方案**(presign 签名含 Host,签出的 URL 浏览器要能打):app 与浏览器用同一个
-      # `minio.localhost:主机端口` —— 浏览器按 RFC 6761 把 *.localhost 解析到 127.0.0.1;
-      # 容器靠下面 extra_hosts 的 host-gateway 解析回宿主机,再经主机端口映射进 minio。
-      # 代价(接受):容器内 app 的字节路径绕 host 网关一圈(dev 无所谓;prod 用真对象存储公网域名,读写同端点)。
+      # `minio.localhost:MINIO_PORT` —— 浏览器按 RFC 6761 把 *.localhost 解析到 127.0.0.1,经主机端口映射进 minio;
+      # 容器里这个名字是 minio 服务的网络别名,而 minio 在容器内监听的也是 MINIO_PORT,所以同一个地址直连 minio 容器。
+      # 不绕宿主机:只绑回环的主机端口从容器里连不进来。
       # 主机上 curl 测它需 --resolve 或 /etc/hosts(浏览器免);host 跑 dev(just dev)直接用 localhost:9862。
       S3_ENDPOINT: http://minio.localhost:${MINIO_PORT:-9862}
       S3_BUCKET: ${S3_BUCKET:-content}
@@ -118,9 +129,6 @@ services:
       IDM_DB_DATABASE: ${POSTGRES_DB:-baserust}
       IDM_DB_USER: ${IDM_DB_USER:-idm}
       IDM_DB_PASSWORD: ${IDM_DB_PASSWORD:-pwd}
-    # 单域名 presign 的另一半:容器内把 minio.localhost 指回宿主机网关(配合上面 S3_ENDPOINT 注释)。
-    extra_hosts:
-      - "minio.localhost:host-gateway"
     # readiness:/readyz ping DB 通才算就绪 → nginx 等它 healthy 才放流量(curl 由 runtime 镜像装)
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:8080/readyz"]
@@ -129,7 +137,7 @@ services:
       retries: 5
       start_period: 10s
     ports:
-      - "${APP_PORT:-6453}:8080"
+      - "${DEV_BIND:-127.0.0.1}:${APP_PORT:-6453}:8080"
 
   # idm 进程:同一镜像,override entrypoint 跑 idm bin,只挂 auth(public/frontend/admin 三组 `/auth/` 前缀)+ 平台租户管理(`/admin/platform/`)。连 idm schema。
   # idm 进程:**同一镜像**(同 image+build → 复用 app 已构建的那份),只 override entrypoint 跑 idm bin。
@@ -185,7 +193,7 @@ services:
       retries: 5
       start_period: 10s
     ports:
-      - "${IDM_PORT:-6454}:8080"
+      - "${DEV_BIND:-127.0.0.1}:${IDM_PORT:-6454}:8080"
 
   # 一次性迁移容器:pg healthy 后跑 `sqlx migrate run`,完成即退出(restart: no)。
   # app 用 depends_on service_completed_successfully 等它跑完才起 → 表一定先于 app 就绪。
@@ -224,7 +232,7 @@ services:
 
   pg:
     logging: *logging
-    image: postgres:17-alpine
+    image: postgres:17.12-alpine
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-baserust}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-baserust}
@@ -254,7 +262,7 @@ services:
       SEARCH_DB_SYSTEM_USER: ${SEARCH_DB_SYSTEM_USER:-search_system}
       SEARCH_DB_SYSTEM_PASSWORD: ${SEARCH_DB_SYSTEM_PASSWORD:-pwd}
     ports:
-      - "${PG_PORT:-5821}:5432"
+      - "${DEV_BIND:-127.0.0.1}:${PG_PORT:-5821}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
       # 首次初始化时建 app/idm/content/search/ops 的 role + schema(role 的 search_path 指向自己 schema),
@@ -269,7 +277,8 @@ services:
 
   dbhub:
     logging: *logging
-    image: bytebase/dbhub
+    # 按摘要钉:= 2.1.0(镜像里 package.json 的版本)。开发期工具,不进生产部署包。
+    image: bytebase/dbhub@sha256:395243858937f68fcecb790a66cde06b0603976beb953414b47a43505163c812
     depends_on:
       pg:
         condition: service_healthy
@@ -283,7 +292,7 @@ services:
       - postgres://${POSTGRES_USER:-baserust}:${POSTGRES_PASSWORD:-baserust}@pg:5432/${POSTGRES_DB:-baserust}?sslmode=disable
     # 安全建议:dbhub 支持只读模式,确认 flag 后在上面 command 加一行(如 `--readonly`)防 MCP 误写。
     ports:
-      - "${DBHUB_PORT:-3777}:8080"
+      - "${DEV_BIND:-127.0.0.1}:${DBHUB_PORT:-3777}:8080"
 
   # NATS:widget 事件总线的多实例扇出后端(EventBus 选择链最高优先,app 设 NATS_URL 即用),
   # 也是 JetStreamPublisher(durable events P1)的投递目标。
@@ -292,10 +301,10 @@ services:
   # -m 8222 开监控端口,healthz 供 healthcheck(app fail-fast 连接,依赖它先 healthy)。
   nats:
     logging: *logging
-    image: nats:alpine
+    image: nats:2.15.3-alpine
     command: ["-js", "-m", "8222"]
     ports:
-      - "${NATS_PORT:-2224}:4222"
+      - "${DEV_BIND:-127.0.0.1}:${NATS_PORT:-2224}:4222"
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "-", "http://localhost:8222/healthz"]
       interval: 5s
@@ -307,8 +316,12 @@ services:
   # 官方 minio/minio、minio/mc 已停更并从 Docker Hub 下架,改用社区维护的 pgsty 构建(命令/参数兼容)。
   minio:
     logging: *logging
-    image: pgsty/minio
-    command: server /data --console-address ":9001"
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z
+    # S3 API 的容器内端口 = 主机端口(不是默认的 9000):app 用 minio.localhost:MINIO_PORT 直连本容器,见 app 的 S3_ENDPOINT 注释。
+    command: server /data --address ":${MINIO_PORT:-9862}" --console-address ":9001"
+    networks:
+      default:
+        aliases: [minio.localhost]
     environment:
       MINIO_ROOT_USER: ${MINIO_USER:-minio}
       MINIO_ROOT_PASSWORD: ${MINIO_PASSWORD:-minio12345}
@@ -316,11 +329,9 @@ services:
       # 这里显式化:prod 把 MINIO_CORS_ORIGIN 收紧到前端域。**curl 测不出 CORS**(不做预检),浏览器才炸。
       MINIO_API_CORS_ALLOW_ORIGIN: ${MINIO_CORS_ORIGIN:-*}
     # 主机发布端口走环境变量(同其他服务);默认 9862(S3 API)/ 9863(控制台)。
-    # 容器内仍是 minio 默认 9000/9001;minio-init 走内网 http://minio:9000;
-    # app 走单域名 minio.localhost:主机端口(见 app.environment 的 S3_ENDPOINT 注释)——主机端口改了要联动。
     ports:
-      - "${MINIO_PORT:-9862}:9000"            # S3 API
-      - "${MINIO_CONSOLE_PORT:-9863}:9001"    # web 控制台
+      - "${DEV_BIND:-127.0.0.1}:${MINIO_PORT:-9862}:${MINIO_PORT:-9862}"     # S3 API
+      - "${DEV_BIND:-127.0.0.1}:${MINIO_CONSOLE_PORT:-9863}:9001"         # web 控制台
     volumes:
       - miniodata:/data
 
@@ -329,7 +340,7 @@ services:
   minio-init:
     logging: *logging
     # pgsty/minio 镜像自带 mc,直接复用,少一个镜像(pgsty/mc 不在国内镜像站白名单里)。
-    image: pgsty/minio
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z
     depends_on:
       - minio
     # 和 minio 服务同一份凭据;不传进来的话容器里只有默认值,改了 .env 的 MINIO_USER 就一直连不上
@@ -337,9 +348,10 @@ services:
       MINIO_USER: ${MINIO_USER:-minio}
       MINIO_PASSWORD: ${MINIO_PASSWORD:-minio12345}
       S3_BUCKET: ${S3_BUCKET:-content}
+      MINIO_PORT: ${MINIO_PORT:-9862}
     entrypoint: >
       /bin/sh -c "
-      until mc alias set local http://minio:9000 $${MINIO_USER:-minio} $${MINIO_PASSWORD:-minio12345}; do echo 'waiting for minio'; sleep 1; done;
+      until mc alias set local http://minio:$$MINIO_PORT $${MINIO_USER:-minio} $${MINIO_PASSWORD:-minio12345}; do echo 'waiting for minio'; sleep 1; done;
       mc mb --ignore-existing local/$${S3_BUCKET:-content};
       "
     restart: "no"

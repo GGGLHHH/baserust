@@ -1,5 +1,6 @@
-# (不写 syntax 指令:那会强制去 Docker Hub 拉 dockerfile frontend,离线/受限网络下 build 直接挂;
-#  本文件没用 cache-mount/heredoc 等扩展特性,buildkit 内置 frontend 足够。)
+# (不写 syntax 指令:那会强制去 Docker Hub 拉 dockerfile frontend,离线/受限网络下 build 直接挂。
+#  本文件用到的 `RUN --mount=type=cache` 是 BuildKit 内置 frontend 就支持的,不需要它;
+#  要 BuildKit(Docker 23 起是默认的构建器,baserust-stack 的 build.sh 也显式打开)。)
 
 # ---- git 依赖的本地源码(可选)----
 # 默认是空 stage:cargo 按 Cargo.toml 去 GitHub 拉 idm / content。
@@ -27,26 +28,33 @@ RUN if [ -f /deps/idm/Cargo.toml ]; then \
       printf '\n[patch."https://github.com/GGGLHHH/rust-content"]\ncontent = { path = "/deps/content" }\n' >> "$CARGO_HOME/config.toml"; \
     fi
 
-# 先用 manifest + 占位源码缓存依赖层:Cargo.toml/lock 不变时,改源码不重编依赖。
-# 工作区两个 crate(主 crate + crates/core 核心)的 manifest 都要先到位,占位 main / lib 各一个。
+# 源码(sqlx 用运行时 query_as,build 不需要 DATABASE_URL / 在线 DB)。工作区两个 crate:主 crate + crates/core。
+# seed.toml / mock.toml:进程内 seed/mock 用 include_str! 编译期嵌入,故 build 上下文需有它们(否则编译失败)。
+# keys/:config.rs 用 include_str! 编译期嵌入 dev 密钥对(零配置启动的默认 JWT 钥),故 build 上下文需有它们。
+# 只嵌入 dev 对(prod 钥永不入库、运行期经 JWT_*_KEY_FILE 挂卷);.dockerignore 只放行 keys/ 下的 dev 对。
 COPY Cargo.toml Cargo.lock ./
 COPY crates/core/Cargo.toml ./crates/core/Cargo.toml
-RUN mkdir -p src crates/core/src \
- && echo 'fn main() {}' > src/main.rs \
- && touch crates/core/src/lib.rs \
- && cargo build --release \
- && rm -rf src crates/core/src
-
-# 再拷真实源码编译(sqlx 用运行时 query_as,build 不需要 DATABASE_URL / 在线 DB)。
-# seed.toml / mock.toml:进程内 seed/mock 用 include_str! 编译期嵌入,故 build 上下文需有它们(否则编译失败)。
 COPY crates/core/src ./crates/core/src
 COPY src ./src
-COPY seed.toml ./seed.toml
-COPY mock.toml ./mock.toml
-# keys/:config.rs 用 include_str! 编译期嵌入 dev 密钥对(零配置启动的默认 JWT 钥),故 build 上下文需有它们。
-# 只嵌入 dev 对(prod 钥永不入库、运行期经 JWT_*_KEY_FILE 挂卷);.dockerignore 别把 keys/ 整个排掉。
+COPY seed.toml mock.toml ./
 COPY keys ./keys
-RUN touch src/main.rs crates/core/src/lib.rs && cargo build --release
+
+# 编译。下载的 crate 和 target/ 放在 BuildKit 的缓存挂载里,不进镜像层:Cargo.toml / Cargo.lock 一变
+# (升一个依赖、改一行 lint 配置都算)只重编变了的那几个 crate,而不是把全部依赖按 release 从头编一遍。
+#   - id 带项目前缀:缓存按 id 在这台机器的所有构建之间共用,不写 id 就是按路径(/app/target)共用,会和别的项目混在一起;
+#   - sharing=locked:同一时间只让一个构建用,两个 cargo 同时写一个 target/ 会互相踩;
+#   - 先 touch 全部本地源码:cargo 靠「源码比上次的产物新不新」判断要不要重编,而 target/ 是跨构建留下来的 ——
+#     换分支、从派生项目构建时,源码文件的修改时间可能比缓存里的产物还早,不 touch 就会拿上一棵源码树的产物来用。
+#     touch 之后工作区的 crate(和 /deps 下的本地依赖)每次都重编,第三方依赖按版本复用,不受影响;
+#   - 产物拷到 /out:缓存挂载里的东西不在镜像层里,后面的 stage COPY 不到。
+# 清缓存:docker builder prune --filter type=exec.cachemount
+RUN --mount=type=cache,id=baserust-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=baserust-cargo-git,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=baserust-target,target=/app/target,sharing=locked \
+    find src crates /deps -name '*.rs' -exec touch {} + \
+ && cargo build --release \
+ && mkdir -p /out \
+ && cp target/release/baserust target/release/idm target/release/rebuild_search /out/
 
 # ---- sqlx:仅用来产出 sqlx-cli 二进制(构建期 stage,不进任何运行镜像)----
 FROM rust:1.100-bookworm AS sqlx
@@ -55,7 +63,11 @@ ARG CARGO_MIRROR=
 RUN if [ -n "$CARGO_MIRROR" ]; then \
       printf '[source.crates-io]\nreplace-with = "mirror"\n\n[source.mirror]\nregistry = "%s"\n' "$CARGO_MIRROR" > "$CARGO_HOME/config.toml"; \
     fi
-RUN cargo install sqlx-cli --version ^0.9 --no-default-features --features rustls,postgres
+# 版本写死、--locked 用它发布时自带的 Cargo.lock:同一份 Dockerfile 在哪台机器、哪天构建,出来的都是同一个 sqlx-cli
+# (写成 ^0.9 的话,这一层缓存一失效就可能换成更新的小版本)。和 Cargo.lock 里 sqlx 的版本保持一致,升 sqlx 时一起改。
+RUN --mount=type=cache,id=baserust-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=baserust-sqlx-target,target=/sqlx-target,sharing=locked \
+    CARGO_TARGET_DIR=/sqlx-target cargo install sqlx-cli --version =0.9.1 --locked --no-default-features --features rustls,postgres
 
 # ---- migrate:精简迁移镜像 = slim + sqlx 二进制 + migrations(跑完即退出)----
 # 运行期只需 sqlx 二进制,不需 Rust 工具链 → 从 ~1.6G(整套 rust 镜像 + 编译缓存)降到 ~90MB。
@@ -86,12 +98,12 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/* \
  && useradd -r -u 10001 app
 # 两个进程二进制:baserust(app,默认 ENTRYPOINT)+ idm(分进程,compose 里 override entrypoint)。
-COPY --from=builder /app/target/release/baserust /usr/local/bin/baserust
-COPY --from=builder /app/target/release/idm /usr/local/bin/idm
+COPY --from=builder /out/baserust /usr/local/bin/baserust
+COPY --from=builder /out/idm /usr/local/bin/idm
 # 运维工具:search 读模型全量回填(多租户升级后成员索引是空的,要跑一次;投影漂移时也用它)。
 # 用法:同一镜像覆盖 entrypoint,要 idm / app / search 三个库的地址和账号 —— 生产由 docker-compose.prod.yml 的
 # rebuild-search 服务给(常驻的 app 进程不连 idm / search,它的容器里没有这两份账号)。
-COPY --from=builder /app/target/release/rebuild_search /usr/local/bin/rebuild_search
+COPY --from=builder /out/rebuild_search /usr/local/bin/rebuild_search
 USER app
 
 # 容器内不写文件日志:不设 LOG_FILE → 只输出 stdout,由 docker/k8s 收集。

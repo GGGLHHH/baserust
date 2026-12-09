@@ -6,3 +6,11 @@
 .github
 .vscode
 *.md
+
+# 密钥和真账号文件:构建只要入库的 dev 密钥对(include_str! 嵌入)。本目录下生成过的生产私钥
+# (just gen-keys 默认就写在 keys/ 里)、seed.<环境>.toml、.env.* 都不进构建上下文,也就进不了任何镜像层和构建缓存。
+keys/*
+!keys/dev-ed25519.pem
+!keys/dev-ed25519.pub.pem
+seed.*.toml
+.env.*

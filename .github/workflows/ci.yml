@@ -44,7 +44,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:17-alpine
+        image: postgres:17.12-alpine   # 和 docker-compose.yml 同一个版本
         env:
           POSTGRES_USER: baserust
           POSTGRES_PASSWORD: baserust
@@ -92,6 +92,40 @@ jobs:
           PGPASSWORD: baserust
       - name: Test against Postgres
         run: just test-pg
+      # 拆账号脚本的回归测试:它在每次部署时对生产库跑。用单独的临时库和账号,不影响上面的。
+      - name: Test role scripts
+        run: bash scripts/tests/tenancy-roles.test.sh
+        env:
+          PGHOST: localhost
+          PGUSER: baserust
+          PGPASSWORD: baserust
+
+  # 打真 NATS(JetStream)/ MinIO / Postgres 的其余几组:事件总线契约、对象存储冒烟、事件从写库到落流、投影到读模型。
+  # 依赖用本仓库的 docker-compose.yml 起(建库脚本、-js、建桶都在里面),端口是它的默认值,和 justfile 的默认值一致。
+  integration:
+    name: NATS · MinIO · durable events
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@just
+      - name: Start Postgres, NATS and MinIO
+        run: |
+          docker compose up -d --wait pg nats minio
+          docker compose run --rm minio-init
+      - name: Event bus and JetStream
+        run: just test-nats
+      - name: Object storage
+        run: just test-s3
+      - name: Durable events end to end
+        run: just test-durable
+      - name: Search projection end to end
+        run: just test-search
+      - name: Container logs
+        if: failure()
+        run: docker compose logs --tail=100
 
   # Cargo.toml 声明的最低 Rust 版本(rust-version)真的能编过:两个 crate、全部 feature(不含测试)。
   # 版本只写在 Cargo.toml 一处(crates/core 的 rust-version 跟它保持一致),这里读出来用。
