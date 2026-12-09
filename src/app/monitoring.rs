@@ -543,7 +543,7 @@ async fn sleep_or_shutdown(duration: Duration, shutdown: &mut watch::Receiver<bo
     }
 }
 
-/// 每分钟落盘:整分后 2 秒,把上一分钟的增量写进存储。
+/// 每分钟落盘:整分后 2 秒,把上一分钟的增量写进存储;关停时把还没落盘的也写掉。
 pub async fn run_minute_flusher(
     setup: MonitoringSetup,
     probes: Probes,
@@ -554,18 +554,26 @@ pub async fn run_minute_flusher(
         let now = OffsetDateTime::now_utc();
         let next = store::minute_start(now) + TimeDuration::minutes(1) + TimeDuration::seconds(2);
         let wait = (next - now).unsigned_abs();
-        if !sleep_or_shutdown(wait, &mut shutdown).await {
-            break;
-        }
-        let bucket = store::minute_start(OffsetDateTime::now_utc()) - TimeDuration::minutes(1);
+        let stopping = !sleep_or_shutdown(wait, &mut shutdown).await;
+        let now = OffsetDateTime::now_utc();
+        let bucket = if stopping {
+            // 关停:把当前这一分钟已有的部分也落盘(重启后同一分钟的数据会累加进同一行)。还没到「整分后 2 秒」就关停的,
+            // 手上是上一分钟的数据。
+            store::minute_start(now - TimeDuration::seconds(2))
+        } else {
+            store::minute_start(now) - TimeDuration::minutes(1)
+        };
         let record = monitor::global().take_minute(instance, bucket, &probes.pool_stats());
         if let Err(error) = setup.store.record_minute(&record).await {
             tracing::warn!(target: logs::STORE_TARGET, error = %error, "监控:写分钟数据失败(这一分钟丢失)");
         }
+        if stopping {
+            break;
+        }
     }
 }
 
-/// 日志写入:从采集队列批量取(最多 500 条 / 1 秒一批)写进存储;队列满丢弃的条数也记一条。
+/// 日志写入:从采集队列批量取(最多 500 条 / 1 秒一批)写进存储;队列满丢弃的条数也记一条。关停时把队列里剩下的写完。
 pub async fn run_log_writer(setup: MonitoringSetup, mut shutdown: watch::Receiver<bool>) {
     let Some(mut receiver) = logs::take_receiver() else {
         return;
@@ -576,6 +584,11 @@ pub async fn run_log_writer(setup: MonitoringSetup, mut shutdown: watch::Receive
             n = receiver.recv_many(&mut batch, 500) => n == 0,
             changed = shutdown.changed() => changed.is_err() || *shutdown.borrow(),
         };
+        if stop {
+            while let Ok(entry) = receiver.try_recv() {
+                batch.push(entry);
+            }
+        }
         // 再等一小会儿凑批(突发时一次写多条)。
         if !stop && batch.len() < 500 {
             let _ = tokio_time::timeout(Duration::from_secs(1), async {
@@ -610,8 +623,11 @@ pub async fn run_log_writer(setup: MonitoringSetup, mut shutdown: watch::Receive
             });
         }
         if !batch.is_empty() {
-            if let Err(error) = setup.store.insert_logs(&batch).await {
-                tracing::warn!(target: logs::STORE_TARGET, error = %error, count = batch.len(), "监控:写日志失败(这批丢失)");
+            // 关停时一次可能取出整个队列,照样按 500 条一批写。
+            for chunk in batch.chunks(500) {
+                if let Err(error) = setup.store.insert_logs(chunk).await {
+                    tracing::warn!(target: logs::STORE_TARGET, error = %error, count = chunk.len(), "监控:写日志失败(这批丢失)");
+                }
             }
             batch.clear();
         }

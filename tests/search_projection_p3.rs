@@ -234,10 +234,10 @@ async fn relay_and_projectors_work_with_rls_on() -> anyhow::Result<()> {
     // 5. 一个 watch 通道统管关停:spawn relays(发布事件)+ 测试 projector(消费投影)。
     let (shutdown_sender, shutdown_receiver) = watch::channel(false);
     for relay in background.relays {
-        tokio::spawn(relay.run(shutdown_receiver.clone()));
+        tokio::spawn(Arc::new(relay).run(shutdown_receiver.clone()));
     }
-    tokio::spawn(projector.run(shutdown_receiver.clone()));
-    tokio::spawn(auth_projector.run(shutdown_receiver.clone()));
+    tokio::spawn(Arc::new(projector).run(shutdown_receiver.clone()));
+    tokio::spawn(Arc::new(auth_projector).run(shutdown_receiver.clone()));
 
     // 6. 经真 service 驱动写:register(→ user.created,roles [])+ profile put(→ profile.updated)。
     //    唯一名贯穿两源,收敛判据 = 同一行同时有本轮的 username(idm 源)与 display_name(profile 源)。

@@ -19,6 +19,7 @@ use baserust::app::app_state::{self, Schema};
 use baserust::features::profile::PgProfileRepo;
 use baserust::features::search::{self, IdmSources, PgSearchIndexRepo, Watermarks};
 use baserust::infra::config::Config;
+use baserust::infra::pg::PoolUsage;
 use idm::{PgMemberRepo, PgTenantRepo, PgUserRepo};
 use sqlx::PgPool;
 use tracing_subscriber::EnvFilter;
@@ -31,7 +32,8 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(EnvFilter::new(config.log_filter()))
         .init();
 
-    let idm_pool = app_state::connect_for_schema(&config, Schema::Idm)
+    // idm 不拆账号,连的是运行时账号;按后台用途建池,全量回填的语句不受请求路径的时限约束。
+    let idm_pool = app_state::connect_for_schema_as(&config, Schema::Idm, PoolUsage::Background)
         .await?
         .context("需设 IDM_DB_HOST(重建读 idm.users 全量)")?;
     let app_pool = app_state::connect_system_for_schema(&config, Schema::App)

@@ -57,6 +57,11 @@ pub enum AppError {
     #[error("account not found")]
     AccountNotFound,
 
+    /// 请求体 / 上传的文件超过上限 → 413,机器码 `payload_too_large`。和 `BadRequest` 分开:请求本身格式没错,
+    /// 调用方要做的是换个小一点的文件,前端据此给出「文件太大」而不是「请求有误」。
+    #[error("payload too large")]
+    PayloadTooLarge,
+
     /// 兜底:任何 anyhow 错误(DB、IO、依赖)→ 500。原始 source chain 只进日志。
     #[error(transparent)]
     Internal(#[from] anyhow::Error),

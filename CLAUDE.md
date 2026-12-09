@@ -45,6 +45,10 @@ Go→Rust 后端**脚手架**:提供可复用的**范式**(不是业务逻辑)�
 - **统一不泄露错误契约**:所有出错(含 panic / timeout)→ `ErrorBody` JSON `{code,error}`,原始细节只进日志。
 - **config 零环境变量静默启动**:全字段有默认,不设任何 env 也能跑(内存模式)。
 - **认证**:httponly cookie + Bearer 兜底;app 进程只 decode JWT(roles 在 claim 里),不查 idm 库。
+- **后台任务**:都在 `app/runtime.rs` 的 `spawn_background_tasks` 里经 `app::supervisor::Supervisor` 起,不直接 `tokio::spawn`:任务写成「循环到 shutdown 置位为止」(`run(self: Arc<Self>, shutdown)`),panic 或提前返回由看管者记 error、退避重启,不带走整个进程。关停分两步:先停收请求、排空最多 10 秒,再停后台任务、等收尾最多 5 秒(加起来要小于 compose 的 `stop_grace_period`)。
+- **连接池按用途建**(`infra::pg::PoolUsage`):请求路径等连接 5 秒就放弃(→ 503 `unavailable`)、语句时限 35 秒;后台任务 / 运维工具不设语句时限。新的长任务用 system 池或 `connect_for_schema_as(.., PoolUsage::Background)`,别跑在请求路径的池上。
+- **只增不减的表要有保留期**:已发布的 outbox 7 天、失效会话 30 天(`infra::table_retention`,最新一行 outbox 永远留着当 `rebuild_search` 的水位)、登录日志 90 天、ops 各表见下。新加这类表时一起加清理。
+- **密码哈希**经 `infra::bounded_hasher` 限并发(核数),而且只在 `spawn_blocking` 里调。
 - **监控**:后台「系统监控」页(`/api/v1/admin/monitoring` 实时 + `/history` + `/logs`,需 `ops:read`,superadmin 独占)。实时数据在进程内存(`src/infra/monitor/`,15s 一个快照、留 1 小时);每分钟落盘到 **`ops` schema**(`OPS_DB_HOST`;分钟级 15 天 / 小时级 13 个月 / 明细 30 天),WARN 及以上日志 + 5xx + 慢请求经采集层进 `ops.log_record`(15 天、入库前脱敏);前端错误经 `POST /api/v1/public/client-errors`(`app/client_errors.rs`,免登录、进程内限流)直接写同一张表,service = `web`。不配 ops 库 = 内存里最近 24 小时。分进程时 app 经 `IDM_INTERNAL_URL` 汇总 idm 实时数据(`app/monitoring.rs`)。埋点函数在 `src/infra/telemetry.rs`(同时写给外部抓取用的 `/metrics`);`/readyz` 逐项检查依赖(`app/probes.rs`)。不引入外部监控套件。
 
 ## API 约定
@@ -73,7 +77,7 @@ RESTful。写操作用 **PUT 全量替换、禁 PATCH**(更新 DTO 别为"部分
 
 **Rust 版本有两个,别混**(两个 crate 都是 edition 2024):
 - 开发 / CI / 镜像用的版本 = `rust-toolchain.toml` 的 `channel`(现为 1.100);`Dockerfile` 里两处 `FROM rust:<版本>-bookworm` 跟它一致,
-  升版本时三处一起改。镜像里的 sqlx-cli(`cargo install sqlx-cli --version ^0.9`)跟 `Cargo.toml` 里 sqlx 的版本线(0.9)一致。
+  升版本时三处一起改。镜像里的 sqlx-cli 写死版本(`Dockerfile` 里 `--version =0.9.1 --locked`),和 `Cargo.lock` 里的 sqlx 同一版,升 sqlx 时一起改。
 - 最低支持版本(MSRV)= 两个 `Cargo.toml` 的 `rust-version`(现为 1.94,由 sqlx 0.9 声明的 `rust-version` 决定,再低 cargo 直接拒绝解析)。
   CI 的 `msrv` job 读工作区根 `Cargo.toml` 的这一行,跑 `cargo +<rust-version> check --workspace --all-features --locked`;
   升依赖抬高了下限,就同步改两个 `rust-version`。本机验证:`cargo +1.94 check --workspace --all-features --locked`。

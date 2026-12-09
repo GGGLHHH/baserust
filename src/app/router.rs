@@ -10,7 +10,8 @@
 use std::any::Any;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::extract::{ConnectInfo, MatchedPath, Request};
 use axum::http::header::CONTENT_TYPE;
@@ -206,7 +207,19 @@ pub fn build_router(state: AppState, config: &Config, mount: Mount) -> Router {
             })
             .finish()
             .expect("限流配置应合法");
-        router.layer(GovernorLayer::new(governor_config).error_handler(rate_limit_response))
+        let limiter = governor_config.limiter().clone();
+        let last_cleanup = Arc::new(Mutex::new(Instant::now()));
+        router
+            .layer(GovernorLayer::new(governor_config).error_handler(rate_limit_response))
+            // 每个 IP 在限流表里占一项,库自己不清:不管的话,公网上来过的 IP 会一直攒在内存里。由请求顺带清(至多
+            // 每分钟一次),表只在有请求时才长,不用另起后台任务。
+            .layer(middleware::from_fn(move |request: Request, next: Next| {
+                if is_cleanup_due(&last_cleanup) {
+                    limiter.retain_recent();
+                    limiter.shrink_to_fit();
+                }
+                next.run(request)
+            }))
     } else {
         router
     };
@@ -291,6 +304,22 @@ pub fn api_spec() -> OpenApiSpec {
         .split_for_parts();
     openapi::inject_operation_security(&mut api); // 与 build_router 同源:doc 端点与契约测试都经此注入
     api
+}
+
+/// 限流表多久清一次。
+const RATE_LIMIT_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
+
+/// 距上次清理满一个间隔就返回 `true` 并重新计时;并发的请求里只有一个拿到 `true`。
+fn is_cleanup_due(last_cleanup: &Mutex<Instant>) -> bool {
+    // 别的请求正拿着锁 = 它在处理这件事,不等。
+    let Ok(mut last) = last_cleanup.try_lock() else {
+        return false;
+    };
+    if last.elapsed() < RATE_LIMIT_CLEANUP_INTERVAL {
+        return false;
+    }
+    *last = Instant::now();
+    true
 }
 
 /// CORS 层:prod 用配置白名单(空则等于不放行任何跨源);dev/staging 走 permissive(任意源,便于联调)。
@@ -482,6 +511,17 @@ mod tests {
     use axum::body::{self, Body};
     use axum::routing::get;
     use tower::ServiceExt;
+
+    /// 限流表的清理:满一个间隔才清,清过重新计时。
+    #[test]
+    fn rate_limit_cleanup_runs_at_most_once_per_interval() {
+        let long_ago = Instant::now()
+            .checked_sub(RATE_LIMIT_CLEANUP_INTERVAL * 2)
+            .expect("系统运行时间够长");
+        let last_cleanup = Mutex::new(long_ago);
+        assert!(is_cleanup_due(&last_cleanup));
+        assert!(!is_cleanup_due(&last_cleanup), "刚清过");
+    }
 
     /// panic 必须被兜成统一的 ErrorBody JSON,且原始 panic 信息不泄露给客户端。
     #[tokio::test]

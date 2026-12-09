@@ -91,7 +91,7 @@ pub struct AuthEventProjector {
 
 impl AuthEventProjector {
     /// 连 NATS + 绑定/创建 durable pull consumer(ack 显式);只收 `events.idm.auth.>` 主题,
-    /// 与 search projector(无 filter,收全量)井水不犯河水。
+    /// 与 search projector(只收 user / profile / tenant 那几类)各管各的。
     pub async fn try_new(
         consumer: DurableConsumer<'_>,
         repo: Arc<dyn AuthEventRepo>,
@@ -134,13 +134,13 @@ impl AuthEventProjector {
     /// `event_seq` 幂等),无 per-user 水位覆盖问题,故这里**刻意不做**保序退避重试 / ack_wait
     /// 续期(search 侧那套是为防"跳过本条→更大 seq 推高水位→本条重投被丢弃"的字段丢失)。
     /// 慢 apply 触发的 ack_wait 重投由 `event_seq` 幂等吞掉(重复无害),无需续期。
-    pub async fn run(self, mut shutdown: watch::Receiver<bool>) {
+    pub async fn run(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) {
         use tracing::Instrument;
 
         let mut messages = match self.consumer.messages().await {
             Ok(messages) => messages,
             Err(error) => {
-                tracing::error!(error = %error, "projector 无法建立消息流,退出");
+                tracing::warn!(error = %error, "projector 无法建立消息流,由看管者稍后重启");
                 return;
             }
         };
@@ -156,6 +156,7 @@ impl AuthEventProjector {
                     telemetry::record_consumer_pending(&self.consumer, &self.name).await;
                 }
                 maybe = messages.next() => {
+                    // 流自己结束 = 连接没了:返回,由看管者(app::supervisor)重启、重新建流。
                     let Some(received) = maybe else { break };
                     let message = match received {
                         Ok(message) => message,

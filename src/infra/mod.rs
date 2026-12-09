@@ -3,6 +3,7 @@
 //! 业务模块单向依赖此层;此层不依赖任何业务。
 
 pub mod authorization;
+pub mod bounded_hasher;
 pub mod client_context;
 pub mod config;
 pub mod http;
@@ -14,4 +15,5 @@ pub mod outbox;
 pub mod percent;
 pub mod pg;
 pub mod s3_object_store;
+pub mod table_retention;
 pub mod telemetry;

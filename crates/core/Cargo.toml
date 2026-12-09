@@ -20,7 +20,8 @@ time = { version = "0.3", features = ["serde-well-known"] }
 thiserror = "2"
 anyhow = "1"
 async-trait = "0.1"
-tokio = { version = "1", features = ["sync", "time", "macros"] }
+# rt:只为 `task::spawn_blocking`(密码哈希放到阻塞线程池)。
+tokio = { version = "1", features = ["sync", "time", "macros", "rt"] }
 tracing = "0.1"
 
 [dev-dependencies]

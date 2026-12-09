@@ -114,6 +114,14 @@ pub struct OutboundEvent<'event> {
     pub payload: &'event [u8],
 }
 
+/// [`OutboxRelay`] 发完一批的结果。
+struct PublishedBatch {
+    /// 成功发布的条数。
+    published: usize,
+    /// 这些都标记成已发布了(失败的话下一轮会取到同一批)。
+    marked: bool,
+}
+
 /// 通用发件箱中继:轮询 [`OutboxSource`] → 按 id 升序逐条发布到 [`EventPublisher`] →
 /// 只标记发布成功的前缀。发布失败即停止本批(避免标记未发的、避免乱序),
 /// 未标记的记录留到下一轮重试 —— at-least-once,JetStream `Nats-Msg-Id` 去重兜底。
@@ -151,32 +159,36 @@ impl OutboxRelay {
     }
 
     /// 一轮:poll → 逐条 publish(id 升序,首次失败即停)→ 标记已发布前缀。
+    /// 返回后面是不是多半还有积压:取满了一批、而且全发出去并标记好了。
     /// 拆成独立方法是为了脱离真实 sleep/shutdown 循环单测(见 tests)。
-    async fn poll_once(&self) {
+    async fn poll_once(&self) -> bool {
         use tracing::Instrument;
         let items = match self.source.poll_unpublished(self.batch_size).await {
             Ok(items) => items,
             Err(error) => {
                 tracing::warn!(error = %error, "outbox poll_unpublished 失败,下轮重试");
-                return;
+                return false;
             }
         };
         let source = self.name;
         telemetry::outbox_polled(source, items.len());
+        let polled = items.len();
         if items.is_empty() {
-            return; // 空轮询不建 span:每秒一轮,记下来全是噪音
+            return false; // 空轮询不建 span:每秒一轮,记下来全是噪音
         }
         let span = tracing::info_span!("outbox.publish", source, batch = items.len());
-        async move {
-            let published = self.publish_batch(items).await;
-            telemetry::outbox_published(source, published);
+        let drained = async move {
+            let batch = self.publish_batch(items).await;
+            telemetry::outbox_published(source, batch.published);
+            batch.marked && batch.published == polled
         }
         .instrument(span)
         .await;
+        drained && i64::try_from(polled).is_ok_and(|polled| polled >= self.batch_size)
     }
 
-    /// 逐条发布(id 升序,首次失败即停)→ 标记已发布前缀。返回成功发布的条数。
-    async fn publish_batch(&self, items: Vec<OutboxItem>) -> usize {
+    /// 逐条发布(id 升序,首次失败即停)→ 标记已发布前缀。返回发布了多少、标记成没成。
+    async fn publish_batch(&self, items: Vec<OutboxItem>) -> PublishedBatch {
         let mut published_ids = Vec::with_capacity(items.len());
         for item in items {
             match self
@@ -201,25 +213,34 @@ impl OutboxRelay {
             }
         }
 
-        let published = published_ids.len();
+        let mut marked = true;
         if !published_ids.is_empty()
             && let Err(error) = self.source.mark_published(&published_ids).await
         {
             tracing::warn!(error = %error, "outbox mark_published 失败,下轮重试(可能重复发布)");
+            marked = false;
         }
-        published
+        PublishedBatch {
+            published: published_ids.len(),
+            marked,
+        }
     }
 
     /// 后台循环:poll_once → 睡 `poll_interval` 或等 shutdown。`shutdown` 置 `true`
     /// 或发送端被丢弃(`changed()` 返回 `Err`)都视为退出信号。
-    pub async fn run(self, mut shutdown: watch::Receiver<bool>) {
+    ///
+    /// 有积压就不睡、接着取下一批:批量导入或停机之后要追的可能是上万条,每秒一批要追好几分钟,期间后台的用户列表和
+    /// 登录日志都是旧的。出错的那一轮照睡,不会空转。
+    pub async fn run(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) {
         telemetry::outbox_started(self.name);
         loop {
             if *shutdown.borrow() {
                 break;
             }
 
-            self.poll_once().await;
+            if self.poll_once().await {
+                continue;
+            }
 
             tokio::select! {
                 () = time::sleep(self.poll_interval) => {}
@@ -399,6 +420,35 @@ mod tests {
             self.published.lock().unwrap().push(event_id.to_owned());
             Ok(())
         }
+    }
+
+    /// 有积压时一批接一批地发,不等轮询间隔;发不出去时照样等,不空转。
+    #[tokio::test(start_paused = true)]
+    async fn run_drains_a_backlog_without_sleeping_but_waits_after_a_failure() {
+        let source = Arc::new(FakeSource::new((1..=25).map(item).collect()));
+        let publisher = Arc::new(FakePublisher::new());
+        publisher.fail_on("evt-22");
+        let poll_interval = Duration::from_secs(60);
+        let relay = OutboxRelay::new(source.clone(), publisher.clone(), poll_interval, 10);
+        let (_sender, receiver) = watch::channel(false);
+        tokio::spawn(Arc::new(relay).run(receiver));
+
+        time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(
+            publisher.published.lock().unwrap().len(),
+            21,
+            "积压应在第一个轮询间隔内一口气发到出错的那条"
+        );
+
+        publisher.stop_failing("evt-22");
+        time::sleep(Duration::from_secs(30)).await;
+        assert_eq!(
+            publisher.published.lock().unwrap().len(),
+            21,
+            "出错之后要等间隔"
+        );
+        time::sleep(poll_interval).await;
+        assert_eq!(publisher.published.lock().unwrap().len(), 25);
     }
 
     #[tokio::test]

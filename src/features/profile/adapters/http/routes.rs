@@ -170,7 +170,7 @@ pub async fn put_my_profile(
     Ok((status, Json(view.into())))
 }
 
-/// 传**自己**的头像(multipart 表单,`file` 部分为栅格图)。仅登录,零 perm,不要当前租户。
+/// 传**自己**的头像(multipart 表单,`file` 部分为栅格图,**最大 10 MiB**)。仅登录,零 perm,不要当前租户。
 /// 存成个人内容(`ContentScope::Personal`,owner = 本人,不属于任何租户)并立即绑定(保留 display_name / phone),
 /// 返回更新后的资料。换下来的旧头像(本人的个人内容)会被 best-effort 软删(见 `upload_and_bind_avatar`)。
 #[utoipa::path(
@@ -182,6 +182,7 @@ pub async fn put_my_profile(
         (status = 200, description = "头像已上传并绑定", body = ProfileResponse),
         (status = 400, description = "multipart 解析失败", body = ErrorBody),
         (status = 401, description = "未认证", body = ErrorBody),
+        (status = 413, description = "文件超过 10 MiB(payload_too_large)", body = ErrorBody),
         (status = 422, description = "缺 file 部分 / 非栅格图", body = ErrorBody)
     )
 )]
@@ -327,7 +328,7 @@ pub async fn set_user_profile(
     Ok(Json(view.into()))
 }
 
-/// 后台传某用户头像(multipart 表单,`file` 部分为图片)。上传即绑定(auto-bind):
+/// 后台传某用户头像(multipart 表单,`file` 部分为图片,**最大 10 MiB**)。上传即绑定(auto-bind):
 /// content owner = 目标用户,保留现有 display_name/phone,返回更新后的资料。归 `users:admin`。
 #[utoipa::path(
     post,
@@ -340,6 +341,7 @@ pub async fn set_user_profile(
         (status = 400, description = "multipart 解析失败", body = ErrorBody),
         (status = 401, description = "未认证", body = ErrorBody),
         (status = 403, description = "无 users:admin 权限 / 目标持平台角色而无 platform:roles", body = ErrorBody),
+        (status = 413, description = "文件超过 10 MiB(payload_too_large)", body = ErrorBody),
         (status = 422, description = "缺 file 部分 / 非 image", body = ErrorBody)
     )
 )]

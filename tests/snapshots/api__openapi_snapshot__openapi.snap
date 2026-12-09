@@ -747,6 +747,7 @@ expression: spec
           "not_found",
           "validation",
           "bad_request",
+          "payload_too_large",
           "unauthorized",
           "invalid_credentials",
           "conflict",
@@ -754,6 +755,7 @@ expression: spec
           "tenant_required",
           "account_not_found",
           "internal",
+          "unavailable",
           "timeout",
           "rate_limited"
         ],
@@ -5110,6 +5112,16 @@ expression: spec
             },
             "description": "无 users:admin 权限 / 目标持平台角色而无 platform:roles"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "文件超过 10 MiB(payload_too_large)"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -5128,7 +5140,7 @@ expression: spec
             ]
           }
         ],
-        "summary": "后台传某用户头像(multipart 表单,`file` 部分为图片)。上传即绑定(auto-bind):\ncontent owner = 目标用户,保留现有 display_name/phone,返回更新后的资料。归 `users:admin`。",
+        "summary": "后台传某用户头像(multipart 表单,`file` 部分为图片,**最大 10 MiB**)。上传即绑定(auto-bind):\ncontent owner = 目标用户,保留现有 display_name/phone,返回更新后的资料。归 `users:admin`。",
         "tags": [
           "users"
         ]
@@ -7040,6 +7052,16 @@ expression: spec
             },
             "description": "无 contents:write 权限 / 没有当前租户(tenant_required)"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "文件超过 10 MiB(payload_too_large)"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -7058,7 +7080,7 @@ expression: spec
             ]
           }
         ],
-        "summary": "一次性上传(multipart/form-data):建 content + object 行、推字节、同步元数据、翻状态。需 `contents:write`。\n表单字段:`file`(必填,带 filename + content-type)、`name`、`tags`(逗号分隔)、`document_type`。\n内容落当前租户(令牌里的租户)。",
+        "summary": "一次性上传(multipart/form-data):建 content + object 行、推字节、同步元数据、翻状态。需 `contents:write`。\n表单字段:`file`(必填,带 filename + content-type,**最大 10 MiB**)、`name`、`tags`(逗号分隔)、`document_type`。\n内容落当前租户(令牌里的租户)。更大的文件走两步上传(`contents/upload-url`,字节直传对象存储)。",
         "tags": [
           "contents"
         ]
@@ -8005,6 +8027,16 @@ expression: spec
             },
             "description": "未认证"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "文件超过 10 MiB(payload_too_large)"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -8021,7 +8053,7 @@ expression: spec
             "oauth2": []
           }
         ],
-        "summary": "传**自己**的头像(multipart 表单,`file` 部分为栅格图)。仅登录,零 perm,不要当前租户。\n存成个人内容(`ContentScope::Personal`,owner = 本人,不属于任何租户)并立即绑定(保留 display_name / phone),\n返回更新后的资料。换下来的旧头像(本人的个人内容)会被 best-effort 软删(见 `upload_and_bind_avatar`)。",
+        "summary": "传**自己**的头像(multipart 表单,`file` 部分为栅格图,**最大 10 MiB**)。仅登录,零 perm,不要当前租户。\n存成个人内容(`ContentScope::Personal`,owner = 本人,不属于任何租户)并立即绑定(保留 display_name / phone),\n返回更新后的资料。换下来的旧头像(本人的个人内容)会被 best-effort 软删(见 `upload_and_bind_avatar`)。",
         "tags": [
           "profiles"
         ]

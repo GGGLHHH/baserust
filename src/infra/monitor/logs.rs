@@ -7,6 +7,7 @@
 //! - 写入前脱敏:字段名像密码 / token / cookie 的值一律替换,正文与字段值截断。
 
 use std::fmt;
+use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::Duration;
@@ -65,13 +66,41 @@ static SINK: LazyLock<Sink> = LazyLock::new(|| {
     }
 });
 
-/// 取走队列的接收端(写入任务启动时调一次;第二次调返回 `None`)。
+/// 队列的接收端。丢弃时放回去:写入任务异常退出后重启,还能接着消费同一个队列。
+pub struct LogReceiver {
+    receiver: Option<mpsc::Receiver<LogEntry>>,
+}
+
+impl Deref for LogReceiver {
+    type Target = mpsc::Receiver<LogEntry>;
+
+    fn deref(&self) -> &Self::Target {
+        self.receiver.as_ref().expect("只在 drop 里取走")
+    }
+}
+
+impl DerefMut for LogReceiver {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.receiver.as_mut().expect("只在 drop 里取走")
+    }
+}
+
+impl Drop for LogReceiver {
+    fn drop(&mut self) {
+        *lock_or_reset(&SINK.rx, || None) = self.receiver.take();
+    }
+}
+
+/// 取走队列的接收端;已经有人拿着就返回 `None`,等它丢弃才能再取。
 ///
 /// 存接收端的锁按 [`lock_or_reset()`] 的锁中毒策略处理:中毒时重置成 `None`(当作已被取走),
 /// 不读里面的数据。锁内只有一次 `Option::take`,持锁时不会 panic,实际不会走到那一步。
-#[must_use = "接收端只能取一次,丢掉它日志队列就再也没有消费者"]
-pub fn take_receiver() -> Option<mpsc::Receiver<LogEntry>> {
-    lock_or_reset(&SINK.rx, || None).take()
+#[must_use = "拿着它日志队列才有消费者"]
+pub fn take_receiver() -> Option<LogReceiver> {
+    let receiver = lock_or_reset(&SINK.rx, || None).take()?;
+    Some(LogReceiver {
+        receiver: Some(receiver),
+    })
 }
 
 /// 取出并清零"因队列满而丢弃"的条数(写入任务定期报告)。

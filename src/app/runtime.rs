@@ -5,6 +5,7 @@
 use std::future::{Future, IntoFuture};
 use std::io;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -14,6 +15,10 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::{signal, time};
 
+use crate::app::app_state::BackgroundTasks;
+use crate::app::monitoring::MonitoringSetup;
+use crate::app::probes::Probes;
+use crate::app::supervisor::Supervisor;
 use crate::app::{AppState, Mount, build_router, monitoring};
 use crate::infra::config::Config;
 use crate::infra::monitor::logs;
@@ -33,6 +38,7 @@ pub async fn run(select_mount: impl FnOnce(&Config) -> Mount) -> anyhow::Result<
     // 先定进程身份再装配:装配期间(连库、seed…)打出的警告也要标对是 app 还是 idm。
     logs::set_instance(InstanceRole::from(mount).as_str());
 
+    log_effective_config(&config);
     let assembled = AppState::try_new(&config, mount).await?;
     let state = assembled.state;
     let background = assembled.background_tasks;
@@ -76,46 +82,22 @@ pub async fn run(select_mount: impl FnOnce(&Config) -> Mount) -> anyhow::Result<
     tracing::info!("API 文档 (Scalar)  http://{host}:{port}/docs");
     tracing::info!("OpenAPI JSON      http://{host}:{port}/api-docs/openapi.json");
 
-    // 后台任务:outbox relay(各 schema 轮询发 JetStream)+ search projector(消费投影读模型);
-    // 都随服务优雅退出而停。
-    let (shutdown_sender, shutdown_receiver) = watch::channel(false);
-    for relay in background.relays {
-        tokio::spawn(relay.run(shutdown_receiver.clone()));
-    }
-    if let Some(projector) = background.projector {
-        tokio::spawn(projector.run(shutdown_receiver.clone()));
-    }
-    if let Some(auth_projector) = background.auth_projector {
-        tokio::spawn(auth_projector.run(shutdown_receiver.clone()));
-    }
-    if let Some(auth_retention) = background.auth_retention {
-        tokio::spawn(auth_retention.run(shutdown_receiver.clone()));
-    }
-    // 监控采样(后台监控页的历史曲线;开了 /metrics 时顺带刷新进程资源 / 连接池指标)。
+    // 两个关停信号,先后置位:先停收新请求、等在途的做完,再停后台任务 —— 最后那些请求产生的日志、指标和事件
+    // 还有人处理。
+    let (http_shutdown_sender, http_shutdown) = watch::channel(false);
+    let (background_shutdown_sender, background_shutdown) = watch::channel(false);
     let metrics_endpoint = if config.metrics_enabled {
         monitoring::MetricsEndpoint::Enabled
     } else {
         monitoring::MetricsEndpoint::Disabled
     };
-    tokio::spawn(monitoring::run_sampler(
-        probes.clone(),
-        metrics_endpoint,
-        shutdown_receiver.clone(),
-    ));
-    // 监控历史与日志:每分钟落盘、日志批量写入、保留期清理(存储是 ops 库,没配就是内存)。
-    tokio::spawn(monitoring::run_minute_flusher(
-        monitoring_setup.clone(),
+    let supervisor = spawn_background_tasks(
+        background,
         probes,
-        shutdown_receiver.clone(),
-    ));
-    tokio::spawn(monitoring::run_log_writer(
-        monitoring_setup.clone(),
-        shutdown_receiver.clone(),
-    ));
-    tokio::spawn(monitoring::run_retention(
         monitoring_setup,
-        shutdown_receiver.clone(),
-    ));
+        metrics_endpoint,
+        background_shutdown,
+    );
 
     // into_make_service_with_connect_info:给 SmartIpKeyExtractor 的 peer-IP fallback 提供 ConnectInfo
     // (生产 nginx 设 X-Forwarded-For 时走 header;直连/无代理时回落到对端 IP)。
@@ -125,14 +107,96 @@ pub async fn run(select_mount: impl FnOnce(&Config) -> Mount) -> anyhow::Result<
     )
     .with_graceful_shutdown(async move {
         shutdown_signal().await;
-        let _ = shutdown_sender.send(true);
+        let _ = http_shutdown_sender.send(true);
     })
     .into_future();
-    serve_until_drained(server, shutdown_receiver, DRAIN_TIMEOUT).await
+    let served = serve_until_drained(server, http_shutdown, DRAIN_TIMEOUT).await;
+    let _ = background_shutdown_sender.send(true);
+    supervisor.join(BACKGROUND_TIMEOUT).await;
+    served
 }
 
-/// 收到关闭信号后,最多再等这么久就放弃剩余连接。取值 < 容器 grace period(docker/k8s 默认 30s),
-/// 才轮得到我们自己善终 —— 超了就是 SIGKILL,等于没做优雅退出。
+/// 启动时打一行实际生效的配置(不含地址和口令):缺了某个变量、悄悄落到内存实现这类事,一眼看得出来。
+fn log_effective_config(config: &Config) {
+    let store = |host: &Option<String>| if host.is_some() { "pg" } else { "memory" };
+    tracing::info!(
+        environment = ?config.app_environment,
+        app = store(&config.app_db_host),
+        idm = store(&config.idm_db_host),
+        content = store(&config.content_db_host),
+        search = if config.search_db_host.is_some() { "pg" } else { "off" },
+        ops = store(&config.ops_db_host),
+        objects = if config.s3_endpoint.is_some() { "s3" } else { "memory" },
+        nats = config.nats_url.is_some(),
+        rate_limit = config.rate_limit_enabled,
+        metrics = config.metrics_enabled,
+        "生效配置"
+    );
+}
+
+/// 起全部后台任务,都交给 [`Supervisor`] 看管(出错重启、关停时等收尾)。
+fn spawn_background_tasks(
+    tasks: BackgroundTasks,
+    probes: Probes,
+    monitoring_setup: MonitoringSetup,
+    metrics_endpoint: monitoring::MetricsEndpoint,
+    shutdown: watch::Receiver<bool>,
+) -> Supervisor {
+    let mut supervisor = Supervisor::new(shutdown);
+    // outbox relay:各 schema 的发件箱发到 JetStream。
+    for relay in tasks.relays {
+        let relay = Arc::new(relay);
+        supervisor.spawn("outbox_relay", move |shutdown| relay.clone().run(shutdown));
+    }
+    // 投影器:消费 JetStream,写 search 读模型 / 登录日志。
+    if let Some(projector) = tasks.projector.map(Arc::new) {
+        supervisor.spawn("search_projector", move |shutdown| {
+            projector.clone().run(shutdown)
+        });
+    }
+    if let Some(projector) = tasks.auth_projector.map(Arc::new) {
+        supervisor.spawn("auth_event_projector", move |shutdown| {
+            projector.clone().run(shutdown)
+        });
+    }
+    // 保留期清理:登录日志,以及发件箱、会话这些只增不减的表。
+    if let Some(job) = tasks.auth_retention.map(Arc::new) {
+        supervisor.spawn("auth_event_retention", move |shutdown| {
+            job.clone().run(shutdown)
+        });
+    }
+    for retention in tasks.table_retentions {
+        let retention = Arc::new(retention);
+        supervisor.spawn("table_retention", move |shutdown| {
+            retention.clone().run(shutdown)
+        });
+    }
+    // 监控采样(后台监控页的历史曲线;开了 /metrics 时顺带刷新进程资源 / 连接池指标)。
+    let sampler_probes = probes.clone();
+    supervisor.spawn("monitoring_sampler", move |shutdown| {
+        monitoring::run_sampler(sampler_probes.clone(), metrics_endpoint, shutdown)
+    });
+    // 监控历史与日志:每分钟落盘、日志批量写入、保留期清理(存储是 ops 库,没配就是内存)。
+    let setup = monitoring_setup.clone();
+    supervisor.spawn("monitoring_minute_flusher", move |shutdown| {
+        monitoring::run_minute_flusher(setup.clone(), probes.clone(), shutdown)
+    });
+    let setup = monitoring_setup.clone();
+    supervisor.spawn("monitoring_log_writer", move |shutdown| {
+        monitoring::run_log_writer(setup.clone(), shutdown)
+    });
+    supervisor.spawn("monitoring_retention", move |shutdown| {
+        monitoring::run_retention(monitoring_setup.clone(), shutdown)
+    });
+    supervisor
+}
+
+/// 在途请求收完之后,最多再等后台任务这么久(最后一批日志和指标落盘、手上的消息处理完)。
+/// 和 [`DRAIN_TIMEOUT`] 加起来要小于容器的停止宽限。
+const BACKGROUND_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 收到关闭信号后,最多再等这么久就放弃剩余连接。这段加上 [`BACKGROUND_TIMEOUT`] 要 < 容器的停止宽限(k8s 默认 30s;
+/// docker 默认只有 10s,compose 里要显式设 `stop_grace_period`),才轮得到我们自己善终 —— 超了就是 SIGKILL,等于没做优雅退出。
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 等 server 跑完,但给 drain **封顶**。

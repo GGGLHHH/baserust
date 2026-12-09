@@ -13,6 +13,7 @@ pub mod probes;
 pub mod router;
 pub mod runtime;
 pub mod seed;
+pub mod supervisor;
 
 pub use app_state::{AppAuthService, AppContentService, AppState, AssembledApp};
 pub use router::{Mount, build_router};

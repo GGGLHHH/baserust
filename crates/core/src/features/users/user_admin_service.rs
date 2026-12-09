@@ -4,11 +4,13 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use anyhow::Context;
 use garde::Validate;
 use idm::{
     ListPage, NewUser, PasswordHasher, RoleRepo, RoleScope, SessionRepo, SortDirection, User,
     UserListFilter, UserRepo,
 };
+use tokio::task;
 use uuid::Uuid;
 
 use super::model::{
@@ -242,7 +244,7 @@ impl UserAdminService {
             .collect();
         // 传入的是角色 id:校验都存在(未知 → 422),并取其名字组装视图。
         let role_names = self.role_names_by_ids(&role_ids).await?;
-        let hash = self.hasher.hash(&request.password)?;
+        let hash = self.hash_password(request.password.clone()).await?;
         let user = self
             .users
             .create_with_roles(
@@ -353,12 +355,21 @@ impl UserAdminService {
         // update_password 不自校验存在(不查 rows_affected / deleted_at),不守则内存↔PG 分叉:PG 会对
         // 幽灵/软删用户返 204 并改写其 password_hash,违背文档的 404 契约。
         self.users.find_by_id(id).await?;
-        let hash = self.hasher.hash(&request.new_password)?;
+        let hash = self.hash_password(request.new_password).await?;
         self.users.update_password(id, &hash).await?;
         // 撤会话 fail-closed(区别于 delete 的 best-effort):refresh 路径不验密码,撤失败=旧 refresh
         // 会话仍可续签 → 改密到 refresh TTL 才真生效。对齐 idm 自助 change_password(那边也 `?`)。
         self.sessions.revoke_all(id, None).await?;
         Ok(())
+    }
+
+    /// 密码哈希是 CPU 密集的(十几毫秒,还可能排队),放到阻塞线程池:直接算会占住一条 async 工作线程,别的请求跟着等。
+    async fn hash_password(&self, password: String) -> Result<String, AppError> {
+        let hasher = Arc::clone(&self.hasher);
+        let hash = task::spawn_blocking(move || hasher.hash(&password))
+            .await
+            .context("密码哈希任务异常")?;
+        Ok(hash?)
     }
 
     /// 目标用户**现有**的**原始**角色名(未过滤闭集;不存在/软删 → 404)。

@@ -617,6 +617,49 @@ fn member_of(server: &TestServer, tenant: Uuid, roles: &[&str]) -> Client {
     server.bearer(&mint(Uuid::now_v7(), "m", &[], Some(tenant), roles, vec![]))
 }
 
+/// 上传大小上限:**单个文件最大 10 MiB**(对外契约;常量在 `infra::http::extract`,这里故意写死数字 ——
+/// 改上限是改契约,应当让这条测试红一次)。刚好 10 MiB → 201 且字节原样取回;多 1 字节 → 413 + 统一错误体
+/// `payload_too_large`;请求体远超上限(读到一半就超)同样是 413,不是 400 Malformed request。被拒的上传不落 content。
+#[tokio::test]
+async fn upload_size_limit_is_10_mib() {
+    const LIMIT: usize = 10 * 1024 * 1024;
+    let server = TestServer::start().await;
+    let user = new_user(&server);
+    let upload_path = format!("{CONTENTS}/upload");
+
+    let at_limit = vec![0x5a_u8; LIMIT];
+    let id = upload_id(&user, "big.bin", "application/octet-stream", &at_limit).await;
+    let downloaded = expect_bytes(user.get(&format!("{CONTENTS}/{id}/download")).await).await;
+    assert_eq!(downloaded.len(), LIMIT, "上限内的文件应完整存下");
+
+    let over_by_one = vec![0x5a_u8; LIMIT + 1];
+    expect_error(
+        user.post_multipart(
+            &upload_path,
+            file_form("big.bin", "application/octet-stream", &over_by_one),
+        )
+        .await,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "payload_too_large",
+    )
+    .await;
+
+    // 请求体整体超过服务端肯读的硬上限(12 MiB):multipart 读到一半就被截断。
+    let far_over = vec![0x5a_u8; 12 * 1024 * 1024 + 4096];
+    expect_error(
+        user.post_multipart(
+            &upload_path,
+            file_form("huge.bin", "application/octet-stream", &far_over),
+        )
+        .await,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "payload_too_large",
+    )
+    .await;
+
+    assert_eq!(list_ids(&user).await, vec![id], "被拒的上传不应落 content");
+}
+
 /// 内容落**当前租户**(令牌里的租户):一步上传 / 建内容 / 两步上传的 `tenant_id` 都是它,对象 key 带它的前缀;
 /// 请求里自报的 `tenant_id`(表单部分 / JSON 字段)不再是契约的一部分,一律忽略。
 #[tokio::test]

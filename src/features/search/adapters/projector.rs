@@ -178,7 +178,7 @@ impl Projector {
     }
 
     /// 后台循环:拉消息 → `apply_message` → 成功 ack,失败留待重投;`shutdown` 置位即退出。
-    pub async fn run(self, mut shutdown: watch::Receiver<bool>) {
+    pub async fn run(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) {
         use futures_util::StreamExt;
         use tokio::time;
         use tracing::Instrument;
@@ -188,7 +188,7 @@ impl Projector {
         let mut messages = match self.consumer.messages().await {
             Ok(messages) => messages,
             Err(error) => {
-                tracing::error!(error = %error, "projector 无法建立消息流,退出");
+                tracing::warn!(error = %error, "projector 无法建立消息流,由看管者稍后重启");
                 return;
             }
         };
@@ -204,6 +204,7 @@ impl Projector {
                     telemetry::record_consumer_pending(&self.consumer, &self.name).await;
                 }
                 maybe = messages.next() => {
+                    // 流自己结束 = 连接没了:返回,由看管者(app::supervisor)重启、重新建流。
                     let Some(received) = maybe else { break };
                     let message = match received {
                         Ok(message) => message,

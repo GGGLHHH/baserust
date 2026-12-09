@@ -21,6 +21,7 @@ use async_nats::jetstream::consumer::{DeliverPolicy, pull};
 use serde_json::Value;
 use sqlx::PgPool;
 use std::env;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
@@ -102,7 +103,7 @@ async fn user_write_lands_as_durable_event() -> anyhow::Result<()> {
     // 5. 起 relay 后台循环(poll 每 1s;shutdown 经 watch 通道)。
     let (shutdown_sender, shutdown_receiver) = watch::channel(false);
     for relay in background.relays {
-        tokio::spawn(relay.run(shutdown_receiver.clone()));
+        tokio::spawn(Arc::new(relay).run(shutdown_receiver.clone()));
     }
 
     // 6. 经真 service 驱动写(emit 在 repo 层,无需 HTTP/鉴权)。用 v7 uuid 造每轮唯一名。

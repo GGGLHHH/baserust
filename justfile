@@ -3,13 +3,21 @@
 # 读 .env,让 PG_PORT / APP_DB_* 等与 docker-compose 用同一份配置(否则 just 默认不读 .env)。
 set dotenv-load := true
 
-# 起服务(默认内存仓储;设 DATABASE_URL 切 Postgres)
+# 起服务(默认内存仓储;设 APP_DB_HOST 等切 Postgres,见 .env.example)
 run:
     cargo run
 
-# 热更新:改任意 .rs 自动重编译并重启服务(watchexec 已装,-r 杀旧起新)
-dev:
-    watchexec -r -e rs -- cargo run
+# 热更新:改任意 .rs 自动重编译并重启服务(watchexec 已装,-r 杀旧起新)。
+# --shell=none:不经壳,直接按参数执行 cargo。watchexec 默认拿 $SHELL 当壳,在 Git Bash(SHELL=/bin/bash.exe)下
+# 会把 `cargo run` 的参数丢掉(只跑了不带参数的 cargo,打印帮助就结束);这条命令本来也用不到壳的任何功能。
+# Linux / macOS 上同样适用(按 PATH 找 cargo)。
+dev: env-check
+    watchexec --shell=none -r -e rs -- cargo run
+
+# .env 是照 .env.example 抄的,之后不会自己跟着更新:列出它缺的键(只提示,不拦;注释掉的可选项不算)。
+# 缺了键多半不报错,而是悄悄用默认值 —— 比如没有 OPS_DB_HOST,监控历史就只留在内存里。
+env-check:
+    @if [ -f .env ]; then awk -F= '/^[A-Z][A-Z0-9_]*=/ { if (FILENAME == ".env") have[$1] = 1; else if (!($1 in have) && !($1 in seen)) { seen[$1] = 1; missing = missing "\n    " $1 } } END { if (missing != "") print "提示:.env 缺这些键(对照 .env.example 补上):" missing }' .env .env.example; fi
 
 # 起本地依赖栈(除 app/idm:这俩留给 `just dev` / `just run` 在本机进程跑)。
 # nginx 也不起 —— 它反代的就是 app/idm 容器、且 depends_on 它们 healthy,本机跑模式下用不上。
@@ -49,7 +57,7 @@ pg-test-grant:
 #   rls_audit 以 *_OWNER_DATABASE_URL 迁移三个 schema,再用 APP_DATABASE_URL(运行时)查系统目录、试 tenant_transaction。
 # 授权前置 pg-test-grant 自动跑(幂等:ALTER ROLE CREATEDB / GRANT 重复执行均 no-op)。
 test-pg: pg-test-grant
-    DATABASE_URL="{{app_owner_db_url}}" APP_DATABASE_URL="{{app_db_url}}" APP_OWNER_DATABASE_URL="{{app_owner_db_url}}" CONTENT_OWNER_DATABASE_URL="{{content_owner_db_url}}" SEARCH_DATABASE_URL="{{search_db_url}}" SEARCH_SYSTEM_DATABASE_URL="{{search_system_db_url}}" SEARCH_OWNER_DATABASE_URL="{{search_owner_db_url}}" OPS_DATABASE_URL="{{ops_db_url}}" cargo test --features pg-conformance --test conformance -- --nocapture
+    DATABASE_URL="{{app_owner_db_url}}" APP_DATABASE_URL="{{app_db_url}}" APP_OWNER_DATABASE_URL="{{app_owner_db_url}}" CONTENT_OWNER_DATABASE_URL="{{content_owner_db_url}}" SEARCH_DATABASE_URL="{{search_db_url}}" SEARCH_SYSTEM_DATABASE_URL="{{search_system_db_url}}" SEARCH_OWNER_DATABASE_URL="{{search_owner_db_url}}" OPS_DATABASE_URL="{{ops_db_url}}" IDM_DATABASE_URL="{{idm_db_url}}" cargo test --features pg-conformance --test conformance -- --nocapture
 
 # NATS conformance(事件总线契约打真 NATS;先 `just up` 起 nats)+ JetStream 发布端冒烟
 test-nats:
@@ -75,11 +83,11 @@ test-all: test test-pg test-nats test-s3
 # `.env` 配好 pg + NATS_URL(测试自读 .env)。双 feature 门,单线程串跑。**刻意不进 test-all**:
 # 重 e2e、要整套依赖,留作独立 opt-in gate。
 test-durable:
-    cargo test --features pg-conformance,nats-conformance --test durable_events_p1 -- --nocapture --test-threads=1
+    {{full_stack_env}} cargo test --features pg-conformance,nats-conformance --test durable_events_p1 -- --nocapture --test-threads=1
 
 # search 投影 e2e(pg+nats;先 just up + just migrate-search)
 test-search: pg-test-grant
-    SEARCH_DATABASE_URL="{{search_db_url}}" SEARCH_OWNER_DATABASE_URL="{{search_owner_db_url}}" NATS_URL="nats://localhost:{{env_var_or_default('NATS_PORT','2224')}}" cargo test --features pg-conformance,nats-conformance --test search_projection_p3 -- --nocapture --test-threads=1
+    {{full_stack_env}} cargo test --features pg-conformance,nats-conformance --test search_projection_p3 -- --nocapture --test-threads=1
 
 # ───── 数据库迁移(sqlx-cli,类似 goose;显式执行,不在 app 启动时跑)─────
 # 每个 schema 各自独立 _sqlx_migrations,互不冲突;连接账号的 search_path = 该 schema。
@@ -91,6 +99,9 @@ test-search: pg-test-grant
 pg_host := env_var_or_default("PG_HOST", "localhost")
 pg_port := env_var_or_default("PG_PORT", "5821")
 pg_db := env_var_or_default("POSTGRES_DB", "baserust")
+# 起整个应用的端到端测试(test-durable / test-search)要的环境:五个 schema 都连 pg_host:pg_port,再加 NATS。
+# 显式给全,不靠 .env —— CI 里没有 .env;本机有 .env 时,端口也和上面几个打真库的配方用同一份(PG_PORT / NATS_PORT)。
+full_stack_env := "APP_DB_HOST=" + pg_host + " APP_DB_PORT=" + pg_port + " IDM_DB_HOST=" + pg_host + " IDM_DB_PORT=" + pg_port + " CONTENT_DB_HOST=" + pg_host + " CONTENT_DB_PORT=" + pg_port + " SEARCH_DB_HOST=" + pg_host + " SEARCH_DB_PORT=" + pg_port + " OPS_DB_HOST=" + pg_host + " OPS_DB_PORT=" + pg_port + " NATS_URL=nats://localhost:" + env_var_or_default("NATS_PORT", "2224")
 app_db_url := env_var_or_default("APP_DATABASE_URL", "postgres://" + env_var_or_default("APP_DB_USER", "app") + ":" + env_var_or_default("APP_DB_PASSWORD", "pwd") + "@" + pg_host + ":" + pg_port + "/" + pg_db + "?sslmode=disable")
 idm_db_url := env_var_or_default("IDM_DATABASE_URL", "postgres://" + env_var_or_default("IDM_DB_USER", "idm") + ":" + env_var_or_default("IDM_DB_PASSWORD", "pwd") + "@" + pg_host + ":" + pg_port + "/" + pg_db + "?sslmode=disable")
 content_db_url := env_var_or_default("CONTENT_DATABASE_URL", "postgres://" + env_var_or_default("CONTENT_DB_USER", "content") + ":" + env_var_or_default("CONTENT_DB_PASSWORD", "pwd") + "@" + pg_host + ":" + pg_port + "/" + pg_db + "?sslmode=disable")

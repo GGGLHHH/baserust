@@ -809,6 +809,64 @@ async fn my_avatar_upload_rejects_without_side_effects() {
     .await;
 }
 
+/// 头像大小上限:单个文件最大 10 MiB(和 `contents/upload` 同一个上限)。刚好 10 MiB → 200 并绑定;
+/// 多 1 字节 → 413 + `payload_too_large`,不换头像、不留孤儿 content。本人自助与后台代传同一口径。
+#[tokio::test]
+async fn avatar_size_limit_is_10_mib() {
+    const LIMIT: usize = 10 * 1024 * 1024;
+    let server = TestServer::start().await;
+    let (user, user_id) = fresh_user(&server);
+    let superadmin = server.login_admin(SUPERADMIN, PASSWORD).await;
+    let admin_path = admin_avatar_path(&user_id);
+
+    let mut at_limit = PNG.to_vec();
+    at_limit.resize(LIMIT, 0);
+    let mut over_by_one = at_limit.clone();
+    over_by_one.push(0);
+
+    // 超限:两个入口都是 413,且没有任何副作用(还没有资料、没有头像)。
+    expect_error(
+        user.post_multipart(MY_AVATAR, file_form("image/png", &over_by_one))
+            .await,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "payload_too_large",
+    )
+    .await;
+    expect_error(
+        superadmin
+            .post_multipart(&admin_path, file_form("image/png", &over_by_one))
+            .await,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "payload_too_large",
+    )
+    .await;
+    let profile = expect_json(user.get(ME).await, StatusCode::OK).await;
+    assert!(
+        profile["created_at"].is_null(),
+        "被拒的上传不应建资料: {profile}"
+    );
+
+    // 上限内:两个入口都成功并绑定。
+    let mine = expect_json(
+        user.post_multipart(MY_AVATAR, file_form("image/png", &at_limit))
+            .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert!(mine["avatar_content_id"].is_string(), "{mine}");
+    let replaced = expect_json(
+        superadmin
+            .post_multipart(&admin_path, file_form("image/png", &at_limit))
+            .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_ne!(
+        replaced["avatar_content_id"], mine["avatar_content_id"],
+        "后台代传换成了新的 content"
+    );
+}
+
 /// 头像只认个人内容:租户内容(`contents/upload`,哪怕是本人的 png)、不存在的 id、别人的头像 → 绑定 422,一律不落库。
 #[tokio::test]
 async fn avatar_bad_bindings_rejected_422() {

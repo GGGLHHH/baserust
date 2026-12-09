@@ -14,7 +14,16 @@ use idm::IdmError;
 use serde::Serialize;
 use utoipa::ToSchema;
 
+use crate::infra::{bounded_hasher, pg};
 use crate::kernel::app_error::AppError;
+
+/// 「等数据库连接池超时」(池里的连接都被占着)和「密码哈希排队已满」(登录太多):不是程序出错,是这一刻过载 → 503,
+/// 调用方稍后重试即可。
+/// 它在核心里仍是 `Internal`(核心不认识连接池),只在 HTTP 映射这里另眼相看;原始错误照旧只进日志。
+fn is_overloaded(error: &AppError) -> bool {
+    matches!(error, AppError::Internal(source)
+        if pg::is_pool_timeout(source) || bounded_hasher::is_hasher_overloaded(source))
+}
 
 /// 核心错误的 **HTTP 映射**(状态码 / 机器码 / 安全消息 / 落日志)。`AppError` 在核心 crate,孤儿规则
 /// 不许在这里给它写固有方法 —— 用扩展 trait 承载。
@@ -35,9 +44,11 @@ impl HttpErrorExt for AppError {
             AppError::NotFound | AppError::AccountNotFound => StatusCode::NOT_FOUND,
             AppError::Validation(_) => StatusCode::UNPROCESSABLE_ENTITY,
             AppError::BadRequest(_) => StatusCode::BAD_REQUEST,
+            AppError::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             AppError::Unauthorized | AppError::InvalidCredentials => StatusCode::UNAUTHORIZED,
             AppError::Conflict(_) => StatusCode::CONFLICT,
             AppError::Forbidden | AppError::TenantRequired => StatusCode::FORBIDDEN,
+            AppError::Internal(_) if is_overloaded(self) => StatusCode::SERVICE_UNAVAILABLE,
             AppError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -49,11 +60,13 @@ impl HttpErrorExt for AppError {
             AppError::AccountNotFound => ErrorCode::AccountNotFound,
             AppError::Validation(_) => ErrorCode::Validation,
             AppError::BadRequest(_) => ErrorCode::BadRequest,
+            AppError::PayloadTooLarge => ErrorCode::PayloadTooLarge,
             AppError::Unauthorized => ErrorCode::Unauthorized,
             AppError::InvalidCredentials => ErrorCode::InvalidCredentials,
             AppError::Conflict(_) => ErrorCode::Conflict,
             AppError::Forbidden => ErrorCode::Forbidden,
             AppError::TenantRequired => ErrorCode::TenantRequired,
+            AppError::Internal(_) if is_overloaded(self) => ErrorCode::Unavailable,
             AppError::Internal(_) => ErrorCode::Internal,
         }
     }
@@ -66,12 +79,16 @@ impl HttpErrorExt for AppError {
             AppError::AccountNotFound => "Account not found".to_owned(),
             AppError::Validation(message) => format!("Invalid request: {message}"),
             AppError::BadRequest(_) => "Malformed request".to_owned(),
+            AppError::PayloadTooLarge => "Payload too large".to_owned(),
             AppError::Unauthorized | AppError::InvalidCredentials => {
                 "Authentication failed".to_owned()
             }
             AppError::Conflict(message) => message.clone(),
             AppError::Forbidden => "Forbidden".to_owned(),
             AppError::TenantRequired => "A current tenant is required".to_owned(),
+            AppError::Internal(_) if is_overloaded(self) => {
+                "Service temporarily unavailable".to_owned()
+            }
             AppError::Internal(_) => "Internal server error".to_owned(),
         }
     }
@@ -100,6 +117,7 @@ impl HttpErrorExt for AppError {
             AppError::Validation(message) => Some(message.clone()),
             AppError::NotFound
             | AppError::AccountNotFound
+            | AppError::PayloadTooLarge
             | AppError::Unauthorized
             | AppError::InvalidCredentials
             | AppError::Conflict(_)
@@ -116,6 +134,8 @@ pub enum ErrorCode {
     NotFound,
     Validation,
     BadRequest,
+    /// 413:请求体 / 上传的文件超过上限(头像、`contents/upload` 单个文件最大 10 MiB)。
+    PayloadTooLarge,
     /// 401:没登录 / 会话失效(token 无效、过期、已撤销)。前端见此码走刷新 / 会话过期流程。
     Unauthorized,
     /// 401:凭据错(登录密码错、改密旧密码错、注销密码确认错)。会话本身还有效,前端把错误交给调用方,
@@ -128,6 +148,8 @@ pub enum ErrorCode {
     /// 404:按用户名找不到账号(租户管理员按用户名加成员时)。与 `not_found` 分开,前端据此提示「账号不存在」。
     AccountNotFound,
     Internal,
+    /// 503:服务暂时过载(数据库连接池满了,等不到连接)。稍后重试即可,不是请求本身的问题。
+    Unavailable,
     /// 仅 router 全局超时兜底路径产出(绕过 AppError)。
     Timeout,
     /// 仅 router 限流层产出(绕过 AppError)。
@@ -143,10 +165,11 @@ impl ErrorCode {
     /// 的穷尽 match(编译不过),但它只让你**手写**一个 wire 串,不校验它等于 serde 的 rename。
     /// 后果:日志字段 `code`(as_str)与出参 `code`(serde)对新变体可能对不上。
     /// 要根治:声明宏单源展开 enum + `ALL` + `as_str`,让漏项不可表达。
-    pub const ALL: [ErrorCode; 12] = [
+    pub const ALL: [ErrorCode; 14] = [
         ErrorCode::NotFound,
         ErrorCode::Validation,
         ErrorCode::BadRequest,
+        ErrorCode::PayloadTooLarge,
         ErrorCode::Unauthorized,
         ErrorCode::InvalidCredentials,
         ErrorCode::Conflict,
@@ -154,6 +177,7 @@ impl ErrorCode {
         ErrorCode::TenantRequired,
         ErrorCode::AccountNotFound,
         ErrorCode::Internal,
+        ErrorCode::Unavailable,
         ErrorCode::Timeout,
         ErrorCode::RateLimited,
     ];
@@ -165,6 +189,7 @@ impl ErrorCode {
             ErrorCode::NotFound => "not_found",
             ErrorCode::Validation => "validation",
             ErrorCode::BadRequest => "bad_request",
+            ErrorCode::PayloadTooLarge => "payload_too_large",
             ErrorCode::Unauthorized => "unauthorized",
             ErrorCode::InvalidCredentials => "invalid_credentials",
             ErrorCode::Conflict => "conflict",
@@ -172,6 +197,7 @@ impl ErrorCode {
             ErrorCode::TenantRequired => "tenant_required",
             ErrorCode::AccountNotFound => "account_not_found",
             ErrorCode::Internal => "internal",
+            ErrorCode::Unavailable => "unavailable",
             ErrorCode::Timeout => "timeout",
             ErrorCode::RateLimited => "rate_limited",
         }
@@ -337,6 +363,36 @@ mod tests {
         let error = AppError::TenantRequired;
         assert_eq!(error.status_code(), StatusCode::FORBIDDEN);
         assert_eq!(error.code().as_str(), "tenant_required");
+        assert!(error.log_detail().is_none());
+    }
+
+    /// 连接池满了等不到连接 → 503 `unavailable`(不是 500):不管这个错是本仓的仓储抛的,还是 idm / content 库
+    /// 包过一层再抛的。原始错误照旧只进日志、不进响应体。
+    #[test]
+    fn pool_timeout_is_503_unavailable_not_500() {
+        let from_repo = AppError::Internal(sqlx::Error::PoolTimedOut.into());
+        let from_idm = AppError::from(IdmError::Internal(sqlx::Error::PoolTimedOut.into()));
+        let from_content = AppError::from(ContentError::Internal(sqlx::Error::PoolTimedOut.into()));
+        for error in [from_repo, from_idm, from_content] {
+            assert_eq!(error.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(error.code().as_str(), "unavailable");
+            assert_eq!(error.client_message(), "Service temporarily unavailable");
+            assert!(error.log_detail().is_some(), "原始错误要能从日志回溯");
+        }
+
+        // 别的数据库错误仍是 500。
+        let other = AppError::Internal(sqlx::Error::RowNotFound.into());
+        assert_eq!(other.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(other.code().as_str(), "internal");
+    }
+
+    #[test]
+    fn payload_too_large_is_413_with_its_own_code() {
+        let error = AppError::PayloadTooLarge;
+        assert_eq!(error.status_code(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(error.code().as_str(), "payload_too_large");
+        assert_eq!(error.client_message(), "Payload too large");
+        // 状态码 + 路径足以定位,不另落细节。
         assert!(error.log_detail().is_none());
     }
 

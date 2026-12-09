@@ -26,7 +26,7 @@ impl AuthRetentionJob {
     }
 
     /// 后台循环:删过期行 → 睡 `interval` 或等 shutdown。`shutdown` 置位或发送端被丢弃都视为退出。
-    pub async fn run(self, mut shutdown: watch::Receiver<bool>) {
+    pub async fn run(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) {
         loop {
             if *shutdown.borrow() {
                 break;

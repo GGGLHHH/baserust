@@ -10,7 +10,6 @@
 
 use axum::body::Body;
 use axum::extract::State;
-use axum::extract::multipart::Field;
 use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
@@ -29,7 +28,7 @@ use crate::app::app_state::AppState;
 use crate::infra::authorization::TokenScope;
 use crate::infra::http::audit::{Audit, CurrentTenant, CurrentUser};
 use crate::infra::http::error::{ApiError, ErrorBody};
-use crate::infra::http::extract::{Json, Multipart, Path};
+use crate::infra::http::extract::{self, Json, Multipart, Path};
 use crate::infra::percent;
 use crate::kernel::app_error::AppError;
 use crate::kernel::authorization::Permission;
@@ -145,8 +144,8 @@ pub async fn create_content(
 }
 
 /// 一次性上传(multipart/form-data):建 content + object 行、推字节、同步元数据、翻状态。需 `contents:write`。
-/// 表单字段:`file`(必填,带 filename + content-type)、`name`、`tags`(逗号分隔)、`document_type`。
-/// 内容落当前租户(令牌里的租户)。
+/// 表单字段:`file`(必填,带 filename + content-type,**最大 10 MiB**)、`name`、`tags`(逗号分隔)、`document_type`。
+/// 内容落当前租户(令牌里的租户)。更大的文件走两步上传(`contents/upload-url`,字节直传对象存储)。
 #[utoipa::path(
     post,
     path = "/contents/upload",
@@ -157,6 +156,7 @@ pub async fn create_content(
         (status = 400, description = "multipart 解析失败", body = ErrorBody),
         (status = 401, description = "未认证", body = ErrorBody),
         (status = 403, description = "无 contents:write 权限 / 没有当前租户(tenant_required)", body = ErrorBody),
+        (status = 413, description = "文件超过 10 MiB(payload_too_large)", body = ErrorBody),
         (status = 422, description = "缺 file 部分", body = ErrorBody)
     )
 )]
@@ -179,28 +179,19 @@ pub async fn upload_content(
     let mut document_type: Option<String> = None;
     let mut tags: Vec<String> = Vec::new();
 
-    while let Some(field) = multipart
-        .next_field()
-        .await
-        .map_err(|e| AppError::BadRequest(e.to_string()))?
-    {
-        // field.name() 借用 field,先取成 owned 再读 body(bytes()/text() 会消费 field)。
+    while let Some(field) = extract::next_field(&mut multipart).await? {
+        // field.name() 借用 field,先取成 owned 再读 body(读取会消费 field)。
         let field_name = field.name().map(str::to_owned);
         match field_name.as_deref() {
             Some("file") => {
                 file_name = field.file_name().map(str::to_owned);
                 mime_type = field.content_type().map(str::to_owned);
-                data = Some(
-                    field
-                        .bytes()
-                        .await
-                        .map_err(|e| AppError::BadRequest(e.to_string()))?,
-                );
+                data = Some(extract::read_upload(field).await?);
             }
-            Some("name") => name = Some(read_text(field).await?),
-            Some("document_type") => document_type = Some(read_text(field).await?),
+            Some("name") => name = Some(extract::read_text(field).await?),
+            Some("document_type") => document_type = Some(extract::read_text(field).await?),
             Some("tags") => {
-                tags = read_text(field)
+                tags = extract::read_text(field)
                     .await?
                     .split(',')
                     .map(str::trim)
@@ -209,9 +200,7 @@ pub async fn upload_content(
                     .collect();
             }
             // 未知部分(含旧客户端还在送的 `tenant_id`:租户只来自令牌):读掉以推进 multipart 流。
-            _ => {
-                let _ = field.bytes().await;
-            }
+            _ => extract::skip_field(field).await?,
         }
     }
 
@@ -699,7 +688,7 @@ pub async fn set_content_metadata(
 /// 同样的领域字段走 JSON(两步上传)还是 multipart(一步上传),不该有两套契约。
 ///
 /// `file_name` 尤其不能不封顶:它会被原样编进 `Content-Disposition` 当作 S3 PUT 的**请求头**
-/// (见 infra::s3_object_store::upload),几十 KB 的文件名足以让后端拒绝 —— 而 2MB 的 body 上限
+/// (见 infra::s3_object_store::upload),几十 KB 的文件名足以让后端拒绝 —— 而上传的请求体上限
 /// 随手就塞得下。(`UploadForm` 是纯文档 schema、不参与反序列化,且不含 file_name/mime_type
 /// 这两个来自 part 头的字段,故另立此结构而非给它加 derive。)
 #[derive(Validate)]
@@ -714,14 +703,6 @@ struct UploadFields {
     mime_type: Option<String>,
     #[garde(length(max = 64))]
     tags: Vec<String>,
-}
-
-/// multipart 标量字段读成 String(失败 → 400)。
-async fn read_text(field: Field<'_>) -> Result<String, AppError> {
-    field
-        .text()
-        .await
-        .map_err(|e| AppError::BadRequest(e.to_string()))
 }
 
 /// 两步上传①:建账 + 占格 + 签直传凭证(字节不过 app)。需 `contents:write`。

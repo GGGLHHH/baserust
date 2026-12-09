@@ -672,9 +672,11 @@ fn apply_jwt_key_file_overrides(config: &mut Config) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::env;
 
     use figment::providers::Serialized;
+    use serde::de::{self, Deserializer, Visitor, value};
     use sqlx::postgres::PgConnectOptions;
 
     use super::*;
@@ -824,6 +826,56 @@ mod tests {
             config.search_system_database_url().unwrap(),
             "postgres://search_system:pwd@pg:5432/baserust?sslmode=disable"
         );
+    }
+
+    /// 只为拿到 [`Config`] 的全部字段名(serde 改名之后的):反序列化走到结构体这一步就把名单带出来,不真的解析。
+    struct FieldNames<'names>(&'names mut Vec<&'static str>);
+
+    impl<'de> Deserializer<'de> for FieldNames<'_> {
+        type Error = value::Error;
+
+        fn deserialize_any<V: Visitor<'de>>(self, _visitor: V) -> Result<V::Value, Self::Error> {
+            Err(de::Error::custom("Config 应是普通结构体"))
+        }
+
+        fn deserialize_struct<V: Visitor<'de>>(
+            self,
+            _name: &'static str,
+            fields: &'static [&'static str],
+            _visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            self.0.extend_from_slice(fields);
+            Err(de::Error::custom("名单已取到"))
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf
+            option unit unit_struct newtype_struct seq tuple tuple_struct map enum identifier
+            ignored_any
+        }
+    }
+
+    /// 每个配置项都要写进 `.env.example`(可以是注释掉的可选项):不写,照着它抄 `.env` 的人就不知道有这一项。
+    #[test]
+    fn every_config_field_is_documented_in_env_example() {
+        // 直接塞 PEM 内容:只给测试和内嵌默认值用,部署一律用 JWT_*_KEY_FILE。
+        const UNDOCUMENTED: [&str; 2] = ["jwt_private_key_pem", "jwt_public_key_pem"];
+
+        let mut fields = Vec::new();
+        let _ = Config::deserialize(FieldNames(&mut fields));
+        assert!(fields.contains(&"bind_addr"), "没取到字段名单: {fields:?}");
+
+        let example = include_str!("../../.env.example");
+        let documented: HashSet<String> = example
+            .lines()
+            .filter_map(|line| line.trim_start_matches(['#', ' ']).split_once('='))
+            .map(|(key, _)| key.to_lowercase())
+            .collect();
+        let missing: Vec<&str> = fields
+            .into_iter()
+            .filter(|field| !UNDOCUMENTED.contains(field) && !documented.contains(*field))
+            .collect();
+        assert!(missing.is_empty(), ".env.example 里没有: {missing:?}");
     }
 
     #[test]

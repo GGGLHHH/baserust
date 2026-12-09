@@ -6,7 +6,6 @@ use std::sync::Arc;
 use anyhow::Context;
 use async_nats::ConnectOptions;
 use sqlx::PgPool;
-use sqlx::postgres::PgPoolOptions;
 use time::Duration;
 
 use crate::app::adapters::{
@@ -34,6 +33,7 @@ use crate::features::widget::{
     EventBus, InMemoryWidgetRepo, MemoryEventBus, NatsEventBus, PgEventBus, PgWidgetRepo,
     UserDirectory, WidgetRepo, WidgetService,
 };
+use crate::infra::bounded_hasher::BoundedHasher;
 use crate::infra::config::{
     Config, DEVELOPMENT_JWT_PRIVATE_KEY_PEM, DEVELOPMENT_JWT_PUBLIC_KEY_PEM,
 };
@@ -41,7 +41,9 @@ use crate::infra::jet_stream_publisher::{DurableConsumer, JetStreamPublisher};
 use crate::infra::monitor::pg_ops_store::PgOpsStore;
 use crate::infra::monitor::store::{MemoryOpsStore, OpsStore};
 use crate::infra::outbox::{EventPublisher, OutboxRelay, OutboxSource};
+use crate::infra::pg::{self, PoolTuning, PoolUsage};
 use crate::infra::s3_object_store::{PresignUrlStyle, S3ObjectStore, S3Settings};
+use crate::infra::table_retention::{RetainedTable, TableRetention};
 use crate::kernel::authorization::Policy;
 use content::{
     ContentRepo, ContentService, InMemoryContentRepo, InMemoryObjectRepo, InMemoryObjectStore,
@@ -49,9 +51,9 @@ use content::{
 };
 use idm::{
     Argon2Hasher, AuthService, InMemoryMemberRepo, InMemoryRoleRepo, InMemorySessionRepo,
-    InMemoryTenantRepo, InMemoryUserRepo, MemberRepo, OutboxRepo, PgMemberRepo, PgOutboxRepo,
-    PgRoleRepo, PgSessionRepo, PgTenantRepo, PgUserRepo, RoleRepo, SessionRepo, TenantRepo,
-    TokenSigner, UserRepo,
+    InMemoryTenantRepo, InMemoryUserRepo, MemberRepo, OutboxRepo, PasswordHasher, PgMemberRepo,
+    PgOutboxRepo, PgRoleRepo, PgSessionRepo, PgTenantRepo, PgUserRepo, RoleRepo, SessionRepo,
+    TenantRepo, TokenSigner, UserRepo,
 };
 
 /// 数据库 schema(= 运行时 role = 连接归属)。每个 schema 用自己的 role 连接。
@@ -168,6 +170,8 @@ pub struct BackgroundTasks {
     pub auth_projector: Option<AuthEventProjector>,
     /// auth_event 保留期清理。
     pub auth_retention: Option<AuthRetentionJob>,
+    /// 发件箱、会话这些只增不减的表的保留期清理。
+    pub table_retentions: Vec<TableRetention>,
 }
 
 impl AppState {
@@ -309,6 +313,11 @@ impl AppState {
         } else {
             None
         };
+        if needs_idm && search_pool.is_none() {
+            tracing::warn!(
+                "未设 SEARCH_DB_HOST,没有搜索读模型:后台用户 / 成员列表不能模糊搜索,登录日志不可用"
+            );
+        }
         let IdmRepos {
             users: idm_users,
             sessions: idm_sessions,
@@ -467,11 +476,13 @@ impl AppState {
             let repo: Arc<dyn SearchIndexRepo> = Arc::new(PgSearchIndexRepo::new(pool.clone()));
             Arc::new(SearchIndexAdapter::new(repo)) as Arc<dyn UserSearchIndex>
         });
+        // 登录、注册、建号、改 / 重置密码共用一个并发上限(seed 在启动期逐个算,不经它)。
+        let hasher: Arc<dyn PasswordHasher> = Arc::new(BoundedHasher::new(Argon2Hasher));
         let user_admin = UserAdminService::new(
             idm_users.clone(),
             idm_roles.clone(),
             idm_sessions.clone(),
-            Arc::new(Argon2Hasher),
+            hasher.clone(),
             profile_directory,
             user_search,
         );
@@ -494,7 +505,7 @@ impl AppState {
 
         // 成员仓储必填:登录进最近用过的租户、refresh 校验成员关系、切换租户、注册加入默认租户。
         let auth = AppAuthService::builder(idm_users, idm_sessions, idm_roles, idm_members)
-            .hasher(Argon2Hasher)
+            .hasher(hasher)
             .signer(signer_port)
             .verifier(token_verifier.clone())
             .access_ttl(Duration::seconds(config.idm_access_ttl_seconds))
@@ -538,6 +549,19 @@ impl AppState {
             )
         });
 
+        // 保留期清理由持有该 schema 的进程做;app 的发件箱走 system 池(后台任务,spec §4.4)。
+        let mut table_retentions = Vec::new();
+        if let Some(pool) = &idm_pool {
+            table_retentions.push(TableRetention::new(RetainedTable::IdmOutbox, pool.clone()));
+            table_retentions.push(TableRetention::new(
+                RetainedTable::IdmSessions,
+                pool.clone(),
+            ));
+        }
+        if let Some(pool) = &app_system_pool {
+            table_retentions.push(TableRetention::new(RetainedTable::AppOutbox, pool.clone()));
+        }
+
         // 依赖探针:本进程实际连着的每个 schema 连接池 + 一条专用 NATS 连接(只看连接状态,不收发)。
         let probe_nats = match &config.nats_url {
             Some(url) => Some(
@@ -553,7 +577,12 @@ impl AppState {
         let ops_pool = connect_for_schema(config, Schema::Ops).await?;
         let ops_store: Arc<dyn OpsStore> = match &ops_pool {
             Some(pool) => Arc::new(PgOpsStore::new(pool.clone())),
-            None => Arc::new(MemoryOpsStore::new()),
+            None => {
+                tracing::warn!(
+                    "未设 OPS_DB_HOST,监控历史与日志只留在内存里(最近 24 小时,重启清空)"
+                );
+                Arc::new(MemoryOpsStore::new())
+            }
         };
         let probe_pools: Vec<ProbePool> = [
             ("app", &app_pool),
@@ -594,6 +623,7 @@ impl AppState {
                 projector,
                 auth_projector,
                 auth_retention,
+                table_retentions,
             },
         })
     }
@@ -698,7 +728,24 @@ async fn build_auth_event_projector(
 ///
 /// **跨模块访问其他 schema 的唯一连接入口**:本进程主连接与未来的跨模块只读连接都经它,口径一致 ——
 /// 拿到对方 schema 的连接后**只走对方模块的 repo** 读,绝不跨 schema join。
+///
+/// 池的超时策略按用途定([`PoolUsage`]):app / idm / content / search 的运行时账号是请求路径 —— 等连接几秒就放弃、
+/// 语句有时限;ops 的池主要给后台的监控落盘和保留期清理用,不设语句时限。
 pub async fn connect_for_schema(config: &Config, schema: Schema) -> anyhow::Result<Option<PgPool>> {
+    let usage = match schema {
+        Schema::App | Schema::Idm | Schema::Content | Schema::Search => PoolUsage::Request,
+        Schema::Ops => PoolUsage::Background,
+    };
+    connect_for_schema_as(config, schema, usage).await
+}
+
+/// 同 [`connect_for_schema`],但由调用方指定用途。运维工具(`rebuild_search`)读运行时账号的库时用
+/// [`PoolUsage::Background`]:全量回填的语句不该被请求路径的时限取消。
+pub async fn connect_for_schema_as(
+    config: &Config,
+    schema: Schema,
+    usage: PoolUsage,
+) -> anyhow::Result<Option<PgPool>> {
     let url = match schema {
         Schema::App => config.app_database_url(),
         Schema::Idm => config.idm_database_url(),
@@ -707,7 +754,7 @@ pub async fn connect_for_schema(config: &Config, schema: Schema) -> anyhow::Resu
         Schema::Ops => config.ops_database_url(),
     };
     match url {
-        Some(url) => Ok(Some(connect_pool(&url, config.db_pool_max).await?)),
+        Some(url) => Ok(Some(connect_pool(&url, config.db_pool_max, usage).await?)),
         None => Ok(None),
     }
 }
@@ -728,7 +775,7 @@ pub async fn connect_system_for_schema(
     };
     match url {
         Some(url) => Ok(Some(
-            connect_pool(&url, config.db_system_pool_max)
+            connect_pool(&url, config.db_system_pool_max, PoolUsage::Background)
                 .await
                 .with_context(|| {
                     format!(
@@ -741,14 +788,12 @@ pub async fn connect_system_for_schema(
     }
 }
 
-/// 连接 Postgres 并建连接池。范式:`PgPool` 自带连接池,无需 deadpool。
-/// 上限来自配置(`DB_POOL_MAX` / `DB_SYSTEM_POOL_MAX`);配成 0 的池永远拿不到连接,所以按 1 处理。
-async fn connect_pool(url: &str, max_connections: u32) -> anyhow::Result<PgPool> {
+/// 连接 Postgres 并建连接池。上限来自配置(`DB_POOL_MAX` / `DB_SYSTEM_POOL_MAX`),超时与保活策略按用途定
+/// (建法与取值见 [`pg::connect_pool`] / [`PoolTuning::for_usage`])。
+async fn connect_pool(url: &str, max_connections: u32, usage: PoolUsage) -> anyhow::Result<PgPool> {
     // 不在 app 启动时跑迁移:schema 变更由 sqlx-cli 显式执行(just migrate),是受控部署步骤,
     // 而非 app 启动副作用 —— 避免多实例并发抢迁移、回滚困难、启动期改 schema 等风险。
-    PgPoolOptions::new()
-        .max_connections(max_connections.max(1))
-        .connect(url)
+    pg::connect_pool(url, max_connections, PoolTuning::for_usage(usage))
         .await
         .context("连接 Postgres 失败")
 }
