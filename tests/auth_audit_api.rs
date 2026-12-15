@@ -27,6 +27,7 @@ use baserust::features::auth::{AppTokenSigner, AppTokenVerifier};
 use baserust::features::auth_audit::{
     AuthAuditService, AuthEventRepo, InMemoryAuthEventRepo, NewAuthEvent,
 };
+use baserust::features::phone_login::{CodeVerification, DevSmsSender, PhoneCodeService};
 use baserust::features::profile::{
     InMemoryProfileRepo, ProfileRepo, ProfileService, StaticAvatarProbe,
 };
@@ -123,6 +124,10 @@ async fn test_app() -> TestApp {
             Arc::new(StaticMemberProfiles::new()),
             None,
         ),
+        phone_codes: Arc::new(PhoneCodeService::new(
+            Arc::new(DevSmsSender),
+            CodeVerification::AnySixDigits,
+        )),
         probes: Default::default(),
         monitoring: Default::default(),
         cookie_secure: false,
@@ -510,6 +515,10 @@ async fn no_auth_events_backend_is_404_not_panic() {
             Arc::new(StaticMemberProfiles::new()),
             None,
         ),
+        phone_codes: Arc::new(PhoneCodeService::new(
+            Arc::new(DevSmsSender),
+            CodeVerification::AnySixDigits,
+        )),
         probes: Default::default(),
         monitoring: Default::default(),
         cookie_secure: false,

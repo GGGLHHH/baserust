@@ -169,6 +169,9 @@ pub enum FailureReason {
     AccountLocked,
     #[serde(rename = "rate_limited")]
     RateLimited,
+    /// 手机号登录的短信验证码不对(没发过 / 过期 / 不对 / 错满次数,不细分)。
+    #[serde(rename = "bad_code")]
+    BadCode,
 }
 
 /// idm 凭据失败原因 → 审计闭集(login/admin_login 两处发事件共用,消除逐字复制的 match)。
@@ -194,12 +197,13 @@ impl From<&CredentialFailure> for FailureReason {
 
 impl FailureReason {
     /// 全部变体(FromStr 查表 / wire round-trip 测试用)。加变体必补这里。
-    pub const ALL: [FailureReason; 5] = [
+    pub const ALL: [FailureReason; 6] = [
         FailureReason::UnknownUser,
         FailureReason::BadPassword,
         FailureReason::NoAdminPerm,
         FailureReason::AccountLocked,
         FailureReason::RateLimited,
+        FailureReason::BadCode,
     ];
 
     /// wire 串(== serde/sqlx rename;`wire_matches` 测试钉死不漂移)。
@@ -211,6 +215,7 @@ impl FailureReason {
             FailureReason::NoAdminPerm => "no_admin_perm",
             FailureReason::AccountLocked => "account_locked",
             FailureReason::RateLimited => "rate_limited",
+            FailureReason::BadCode => "bad_code",
         }
     }
 }

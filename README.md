@@ -47,6 +47,8 @@ just dev                    # .env 默认 APP_DB_HOST=localhost → 连 pg
 | POST | `/api/v1/public/auth/login` | 登录(401 同码同文案防枚举) |
 | POST | `/api/v1/public/auth/refresh` | 刷新会话(读 refresh cookie) |
 | POST | `/api/v1/public/auth/logout` | 登出,清 cookie(幂等) |
+| POST | `/api/v1/public/auth/phone/code` | 发短信验证码(`{phone}`,E.164,格式错 422)→ 204;超限 429 `rate_limited`(见下方「手机号登录」) |
+| POST | `/api/v1/public/auth/phone/login` | 手机号 + 验证码登录(`{phone, code}`):号码没有账号就自动注册;200 + `UserResponse` + `created`;验证码错 401 `invalid_credentials` |
 | GET | `/api/v1/frontend/widgets/stats` | 当前租户计数(仅登录样板) |
 | GET | `/api/v1/frontend/widgets` | 列表,**双模式分页**(offset `?page=&size=` / cursor `?cursor=&size=`) |
 | POST | `/api/v1/frontend/widgets` | 创建 |
@@ -77,12 +79,22 @@ just dev                    # .env 默认 APP_DB_HOST=localhost → 连 pg
 | GET | `/api/v1/frontend/profiles/{user_id}/avatar` | 某用户的头像(仅登录;个人内容,跨租户可见) |
 | GET/PUT/DELETE | `/api/v1/frontend/auth/me` | 当前用户:查 / 改资料 / 注销(注销需密码) |
 | POST | `/api/v1/frontend/auth/me/password` | 改密(撤销所有会话) |
+| POST | `/api/v1/frontend/auth/me/password/initial` | 给还没有密码的账号(手机号注册的)设第一份密码(长度规则同注册)→ 204;已有密码 409 |
 | POST | `/api/v1/frontend/auth/logout-all` | 撤销所有会话 |
 | POST | `/api/v1/admin/auth/login` | 后台登录:验密后进最近用过的、有 `admin:login` 的租户;都没有而有平台级权限 → 平台上下文;否则 403 不发 token(一个租户都没加入 → `tenant_required`,否则 `forbidden`) |
 | GET | `/api/v1/admin/auth/me` | 当前管理员(组闸:后台准入) |
 | GET | `/api/v1/admin/widgets` | 后台 widget 列表(当前租户;租户级 `widgets:read`,有 `read:all` 看本租户全部、否则只看自己的) |
 | GET | `/docs` | Scalar API 文档 UI |
 | GET | `/api-docs/openapi.{json,yaml}` | OpenAPI 规范 |
+
+### 手机号登录
+
+验证码 6 位数字、5 分钟有效、最多错 5 次(错满作废,要重新发);同一号码 60 秒只能发一次、24 小时最多 10 次,同一 IP(IPv6 按 /64)每小时最多 30 次,超限 429 `rate_limited`。
+验证码和限流计数都在 **idm 进程的内存**里(单实例;重启清空)。验证码对了才调 idm 的 `login_with_verified_phone`(找不到账号再 `register_with_verified_phone`,用户名自动生成、没有密码,
+之后可经 `/frontend/auth/me/password/initial` 设密码再用用户名 + 密码登录)。`UserResponse` 带 `phone`(没有为 null)。
+
+短信通道由 `SMS_PROVIDER` 选(闭集,缺省 `dev`,目前也只有它):`dev` **不发短信**,验证码只写进 idm 进程的 info 日志(号码打码),而且**任意 6 位数字验证码都能通过**,
+发码照常限流。只给开发 / 联调用:`APP_ENV=prod` 配 `dev` 时 idm 进程启动打 WARN —— 那等于拿到号码就能登录任意手机号账号。
 
 ## 加一个业务模块
 

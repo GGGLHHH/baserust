@@ -188,6 +188,11 @@ pub const OPERATION_PERMISSIONS: &[OperationAuthorization] = &[
         operation_id: "change_password",
         permission: PermissionRequirement::LoginOnly,
     },
+    // 给手机号注册的账号设第一份密码:改的是自己的账号,仅登录(同 change_password)
+    OperationAuthorization {
+        operation_id: "set_initial_password",
+        permission: PermissionRequirement::LoginOnly,
+    },
     OperationAuthorization {
         operation_id: "logout_all",
         permission: PermissionRequirement::LoginOnly,

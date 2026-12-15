@@ -9,6 +9,7 @@ mod http_support;
 
 mod http_auth;
 mod http_auth_audit;
+mod http_auth_phone;
 mod http_content;
 mod http_monitoring;
 mod http_platform;

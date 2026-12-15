@@ -25,6 +25,7 @@ use tower::ServiceExt; // oneshot
 use baserust::app::adapters::InProcessProfileDirectory;
 use baserust::app::{AppState, Mount, build_router};
 use baserust::features::auth::{AppTokenSigner, AppTokenVerifier};
+use baserust::features::phone_login::{CodeVerification, DevSmsSender, PhoneCodeService};
 use baserust::features::profile::{InMemoryProfileRepo, ProfileService, StaticAvatarProbe};
 use baserust::features::users::UserAdminService;
 use baserust::features::widget::{
@@ -142,6 +143,10 @@ async fn tenancy_app(config: Config) -> Harness {
             Arc::new(StaticMemberProfiles::new()),
             None,
         ),
+        phone_codes: Arc::new(PhoneCodeService::new(
+            Arc::new(DevSmsSender),
+            CodeVerification::AnySixDigits,
+        )),
         probes: Default::default(),
         monitoring: Default::default(),
         cookie_secure: false,

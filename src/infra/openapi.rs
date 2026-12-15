@@ -388,6 +388,8 @@ mod tests {
             "login",
             "refresh",
             "logout",
+            "send_phone_code", // 手机号登录:发短信验证码(未登录;按号码 / IP 限流)
+            "phone_login",     // 手机号登录:凭验证码登录 / 注册
             "livez",
             "health",
             "readyz",

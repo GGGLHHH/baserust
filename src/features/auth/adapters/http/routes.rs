@@ -2,7 +2,7 @@
 //! 写进 `Set-Cookie`,body 只返 `UserResponse`(token 不进响应体);鉴权由 `authenticate` 中间件读
 //! cookie(Bearer 兜底)。业务逻辑全在 idm 库的 `AuthService` —— 这里只做校验 + cookie + DTO 翻译。
 //!
-//! 端点分三组挂载(public:register/login/refresh/logout;frontend:me*/logout-all;
+//! 端点分三组挂载(public:register/login/refresh/logout + 手机号 phone/*(在 `phone_routes`);frontend:me*/logout-all;
 //! admin:admin_login/admin_get_me),nginx 按 `/api/v1/{public,frontend,admin}/auth/` 三组前缀 + `/api/v1/admin/platform/`(平台租户管理)分流到 idm。
 
 use axum::extract::State;
@@ -48,7 +48,7 @@ fn auth_cookie(
 }
 
 /// 把 access/refresh 写进 cookie(发会话)。
-fn set_auth_cookies(jar: CookieJar, outcome: &AuthOutcome, secure: bool) -> CookieJar {
+pub(super) fn set_auth_cookies(jar: CookieJar, outcome: &AuthOutcome, secure: bool) -> CookieJar {
     jar.add(auth_cookie(
         ACCESS_COOKIE,
         outcome.access_token.clone(),
