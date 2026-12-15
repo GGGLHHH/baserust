@@ -23,6 +23,7 @@ use tower::ServiceExt; // oneshot
 
 use baserust::app::{AppState, Mount, build_router};
 use baserust::features::auth::{AppTokenSigner, AppTokenVerifier};
+use baserust::features::phone_login::{CodeVerification, DevSmsSender, PhoneCodeService};
 use baserust::features::widget::{InMemoryWidgetRepo, StaticUserDirectory, WidgetService};
 use idm::{FakeHasher, InMemoryRoleRepo, InMemorySessionRepo, InMemoryUserRepo};
 
@@ -66,6 +67,10 @@ fn test_app() -> Router {
             Arc::new(StaticMemberProfiles::new()),
             None,
         ),
+        phone_codes: Arc::new(PhoneCodeService::new(
+            Arc::new(DevSmsSender),
+            CodeVerification::AnySixDigits,
+        )),
         probes: Default::default(),
         monitoring: Default::default(),
         cookie_secure: false,

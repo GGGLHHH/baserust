@@ -22,6 +22,7 @@ use crate::features::auth_audit::adapters::auth_event_projector::AuthEventProjec
 use crate::features::auth_audit::{
     AuthAuditService, AuthEventBus, AuthEventRepo, AuthRetentionJob, PgAuthEventRepo,
 };
+use crate::features::phone_login::{CodeVerification, DevSmsSender, PhoneCodeService, SmsSender};
 use crate::features::profile::{
     AvatarProbe, InMemoryProfileRepo, PgAppOutbox, PgProfileRepo, ProfileRepo, ProfileService,
 };
@@ -35,7 +36,7 @@ use crate::features::widget::{
 };
 use crate::infra::bounded_hasher::BoundedHasher;
 use crate::infra::config::{
-    Config, DEVELOPMENT_JWT_PRIVATE_KEY_PEM, DEVELOPMENT_JWT_PUBLIC_KEY_PEM,
+    Config, DEVELOPMENT_JWT_PRIVATE_KEY_PEM, DEVELOPMENT_JWT_PUBLIC_KEY_PEM, SmsProvider,
 };
 use crate::infra::jet_stream_publisher::{DurableConsumer, JetStreamPublisher};
 use crate::infra::monitor::pg_ops_store::PgOpsStore;
@@ -108,6 +109,9 @@ pub struct AppState {
     /// 认证(idm:登录 / 刷新 / 会话 / 切换租户)。仅 needs_idm 进程连真 idm 库。
     /// `AuthService` 不 `Clone`,共享一个实例(`Arc`,理由同上)。
     pub auth: Arc<AppAuthService>,
+    /// 手机号登录的短信验证码(发放限流 + 校验,进程内状态)。通道按 `SMS_PROVIDER` 装配;只有挂了 auth 路由的
+    /// needs_idm 进程真用到它(和 `auth` 同理,纯 app 进程里是闲置的一份)。`PhoneCodeService` 持锁住的状态、不 `Clone`。
+    pub phone_codes: Arc<PhoneCodeService>,
     /// 后台用户管理(idm 身份原语 + app.profiles 富化)。仅 needs_idm 进程装真实现。
     pub user_admin: UserAdminService,
     /// 租户 / 成员管理(idm 租户、成员、会话原语 + search 成员索引 + app.profiles 富化)。仅 needs_idm 进程挂路由。
@@ -516,6 +520,8 @@ impl AppState {
             .refresh_ttl(Duration::seconds(config.idm_refresh_ttl_seconds))
             .build();
 
+        let phone_codes = Arc::new(build_phone_codes(config, needs_idm));
+
         let outbox_relays = build_outbox_relays(
             config,
             mount,
@@ -606,6 +612,7 @@ impl AppState {
                 widget_events,
                 contents,
                 auth: Arc::new(auth),
+                phone_codes,
                 user_admin,
                 tenant_admin,
                 probes,
@@ -630,6 +637,23 @@ impl AppState {
             },
         })
     }
+}
+
+/// 手机号登录的验证码用例:按 `SMS_PROVIDER` 选短信通道,验证码的校验方式跟着通道走(开发通道不真发短信,
+/// 只能任意 6 位数字都放行)。prod 配了开发通道(needs_idm 进程)→ 启动时打 WARN:那等于拿到号码就能登录任意手机号账号。
+fn build_phone_codes(config: &Config, needs_idm: bool) -> PhoneCodeService {
+    let (sender, verification): (Arc<dyn SmsSender>, CodeVerification) = match config.sms_provider {
+        SmsProvider::Development => {
+            if needs_idm && config.app_environment.is_production() {
+                tracing::warn!(
+                    "【安全】SMS_PROVIDER=dev 用在了 prod:不发短信,任意 6 位数字验证码都能登录任意手机号账号 \
+                     (没有账号的号码会直接注册)。接入真短信通道之前不要对外开放手机号登录"
+                );
+            }
+            (Arc::new(DevSmsSender), CodeVerification::AnySixDigits)
+        }
+    };
+    PhoneCodeService::new(sender, verification)
 }
 
 /// 装配 outbox relay(JetStream 交付腿)。规则:设了 `NATS_URL` 且本进程持有对应 schema 的 pg pool

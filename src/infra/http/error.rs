@@ -45,6 +45,7 @@ impl HttpErrorExt for AppError {
             AppError::Validation(_) => StatusCode::UNPROCESSABLE_ENTITY,
             AppError::BadRequest(_) => StatusCode::BAD_REQUEST,
             AppError::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            AppError::RateLimited => StatusCode::TOO_MANY_REQUESTS,
             AppError::Unauthorized | AppError::InvalidCredentials => StatusCode::UNAUTHORIZED,
             AppError::Conflict(_) => StatusCode::CONFLICT,
             AppError::Forbidden | AppError::TenantRequired => StatusCode::FORBIDDEN,
@@ -61,6 +62,7 @@ impl HttpErrorExt for AppError {
             AppError::Validation(_) => ErrorCode::Validation,
             AppError::BadRequest(_) => ErrorCode::BadRequest,
             AppError::PayloadTooLarge => ErrorCode::PayloadTooLarge,
+            AppError::RateLimited => ErrorCode::RateLimited,
             AppError::Unauthorized => ErrorCode::Unauthorized,
             AppError::InvalidCredentials => ErrorCode::InvalidCredentials,
             AppError::Conflict(_) => ErrorCode::Conflict,
@@ -80,6 +82,7 @@ impl HttpErrorExt for AppError {
             AppError::Validation(message) => format!("Invalid request: {message}"),
             AppError::BadRequest(_) => "Malformed request".to_owned(),
             AppError::PayloadTooLarge => "Payload too large".to_owned(),
+            AppError::RateLimited => "Too many requests, please try again later".to_owned(),
             AppError::Unauthorized | AppError::InvalidCredentials => {
                 "Authentication failed".to_owned()
             }
@@ -118,6 +121,7 @@ impl HttpErrorExt for AppError {
             AppError::NotFound
             | AppError::AccountNotFound
             | AppError::PayloadTooLarge
+            | AppError::RateLimited
             | AppError::Unauthorized
             | AppError::InvalidCredentials
             | AppError::Conflict(_)
@@ -152,7 +156,7 @@ pub enum ErrorCode {
     Unavailable,
     /// 仅 router 全局超时兜底路径产出(绕过 AppError)。
     Timeout,
-    /// 仅 router 限流层产出(绕过 AppError)。
+    /// 429:请求太频繁。router 的按 IP 限流层(绕过 AppError)和业务限额(`AppError::RateLimited`,如短信验证码)都产出它。
     RateLimited,
 }
 
@@ -394,6 +398,28 @@ mod tests {
         assert_eq!(error.client_message(), "Payload too large");
         // 状态码 + 路径足以定位,不另落细节。
         assert!(error.log_detail().is_none());
+    }
+
+    /// 业务限额(短信验证码等)→ 429 `rate_limited`,与 router 限流层同一个码和文案。
+    #[test]
+    fn rate_limited_is_429() {
+        let error = AppError::RateLimited;
+        assert_eq!(error.status_code(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(error.code().as_str(), "rate_limited");
+        assert_eq!(
+            error.client_message(),
+            "Too many requests, please try again later"
+        );
+        assert!(error.log_detail().is_none());
+    }
+
+    /// idm 的输入错误(手机号不是 E.164)→ 422 校验错误,不落进 500。
+    #[test]
+    fn idm_invalid_input_is_422_validation() {
+        let error = AppError::from(IdmError::InvalidInput("phone must be E.164".to_owned()));
+        assert_eq!(error.status_code(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(error.code().as_str(), "validation");
+        assert!(error.client_message().contains("E.164"));
     }
 
     #[test]

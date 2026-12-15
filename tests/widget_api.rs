@@ -27,6 +27,7 @@ use uuid::Uuid;
 
 use baserust::app::{AppState, build_router};
 use baserust::features::auth::{AppTokenSigner, AppTokenVerifier};
+use baserust::features::phone_login::{CodeVerification, DevSmsSender, PhoneCodeService};
 use baserust::features::widget::{InMemoryWidgetRepo, WidgetService};
 use baserust::kernel::authorization::{Permission, Policy};
 use idm::{FakeHasher, InMemoryRoleRepo, InMemorySessionRepo, InMemoryUserRepo};
@@ -81,6 +82,10 @@ fn test_app() -> (Router, String) {
             Arc::new(StaticMemberProfiles::new()),
             None,
         ),
+        phone_codes: Arc::new(PhoneCodeService::new(
+            Arc::new(DevSmsSender),
+            CodeVerification::AnySixDigits,
+        )),
         probes: Default::default(),
         monitoring: Default::default(),
         cookie_secure: false,

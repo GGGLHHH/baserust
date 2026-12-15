@@ -62,6 +62,11 @@ pub enum AppError {
     #[error("payload too large")]
     PayloadTooLarge,
 
+    /// 超出业务限额(如短信验证码:同一号码 60 秒一次、每天 10 次,同一 IP 每小时 30 次)→ 429,机器码 `rate_limited`
+    /// (和路由层按 IP 的令牌桶限流同一个码)。稍后再试即可,不是请求本身有错。
+    #[error("rate limited")]
+    RateLimited,
+
     /// 兜底:任何 anyhow 错误(DB、IO、依赖)→ 500。原始 source chain 只进日志。
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
@@ -88,6 +93,8 @@ impl From<IdmError> for AppError {
             IdmError::Conflict(message) => AppError::Conflict(message),
             // 已认证但不是目标租户的有效成员(切换租户)→ 403。
             IdmError::Forbidden => AppError::Forbidden,
+            // 输入不合法(如手机号不是 E.164):消息是 idm 写给用户的 → 422 校验错误(同 garde)。
+            IdmError::InvalidInput(message) => AppError::Validation(message),
             IdmError::Internal(source) => AppError::Internal(source),
             // IdmError 是 #[non_exhaustive]:已知变体都列在上面,通配只兜 idm 以后新加的变体 —— 先按内部错误
             // (500,细节只进日志)处理,升级 idm 时再给它定映射(指南「Don't omit patterns on non_exhaustive

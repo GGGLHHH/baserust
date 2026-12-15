@@ -19,6 +19,7 @@ use tower::ServiceExt; // oneshot
 
 use baserust::app::{AppState, Mount, build_router};
 use baserust::features::auth::{AppTokenSigner, AppTokenVerifier};
+use baserust::features::phone_login::{CodeVerification, DevSmsSender, PhoneCodeService};
 use baserust::features::widget::{InMemoryWidgetRepo, StaticUserDirectory, WidgetService};
 use baserust::infra::config::Config;
 use baserust::kernel::authorization::Policy;
@@ -78,6 +79,10 @@ fn rate_limited_app(per_second: u32, burst: u32) -> Router {
             Arc::new(StaticMemberProfiles::new()),
             None,
         ),
+        phone_codes: Arc::new(PhoneCodeService::new(
+            Arc::new(DevSmsSender),
+            CodeVerification::AnySixDigits,
+        )),
         probes: Default::default(),
         monitoring: Default::default(),
         cookie_secure: false,
@@ -239,6 +244,10 @@ async fn rate_limit_off_by_default_lets_all_through() {
             Arc::new(StaticMemberProfiles::new()),
             None,
         ),
+        phone_codes: Arc::new(PhoneCodeService::new(
+            Arc::new(DevSmsSender),
+            CodeVerification::AnySixDigits,
+        )),
         probes: Default::default(),
         monitoring: Default::default(),
         cookie_secure: false,

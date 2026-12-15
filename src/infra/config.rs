@@ -39,6 +39,16 @@ impl Profile {
     }
 }
 
+/// 短信通道,环境变量 `SMS_PROVIDER`(闭集),缺省 `dev`。决定手机号登录的验证码怎么发、怎么验。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+pub enum SmsProvider {
+    /// `dev`:不发短信,验证码只写进 idm 进程的 info 日志,而且**任意 6 位数字验证码都能通过**(拿到号码就能登录)。
+    /// 只给开发 / 联调用;prod 配它启动时打 WARN。
+    #[default]
+    #[serde(rename = "dev")]
+    Development,
+}
+
 /// 应用配置。范式:
 /// - 字段缺省值用 serde `#[serde(default = ...)]`(替代 Go cleanenv 的 `env-default`)。
 /// - 环境变量覆盖经 figment(变量名转小写匹配字段:`BIND_ADDR` -> `bind_addr`)。
@@ -70,6 +80,10 @@ pub struct Config {
     /// 每 IP 突发上限,`RATE_LIMIT_BURST`,默认 20。
     #[serde(default = "default_rate_limit_burst")]
     pub rate_limit_burst: u32,
+
+    /// 短信通道(手机号登录的验证码),`SMS_PROVIDER`,默认 `dev`(见 [`SmsProvider`])。
+    #[serde(default)]
+    pub sms_provider: SmsProvider,
 
     /// Prometheus metrics + `/metrics` 端点。**opt-in**:`METRICS_ENABLED=true` 才启用。
     #[serde(default)]
@@ -362,6 +376,7 @@ impl Default for Config {
             rate_limit_enabled: false,
             rate_limit_per_second: default_rate_limit_per_sec(),
             rate_limit_burst: default_rate_limit_burst(),
+            sms_provider: SmsProvider::default(),
             metrics_enabled: false,
             log_format: None,
             idm_internal_url: None,
@@ -886,6 +901,26 @@ mod tests {
         assert_eq!(config.log_filter(), "info,sqlx::query=warn");
         config.rust_log = Some("warn".into());
         assert_eq!(config.log_filter(), "warn");
+    }
+
+    /// `SMS_PROVIDER` 闭集:不设 = dev(零环境变量能启动),`dev` 能解析,不认识的值启动报错(不悄悄退回 dev)。
+    #[test]
+    fn sms_provider_defaults_to_dev_and_rejects_unknown_values() {
+        assert_eq!(Config::default().sms_provider, SmsProvider::Development);
+        let empty: Config = Figment::new().extract().expect("零配置应能解析");
+        assert_eq!(empty.sms_provider, SmsProvider::Development);
+        let development: Config = Figment::new()
+            .merge(Serialized::default("sms_provider", "dev"))
+            .extract()
+            .expect("dev 应能解析");
+        assert_eq!(development.sms_provider, SmsProvider::Development);
+        assert!(
+            Figment::new()
+                .merge(Serialized::default("sms_provider", "twilio"))
+                .extract::<Config>()
+                .is_err(),
+            "不认识的短信通道要报错"
+        );
     }
 
     #[test]

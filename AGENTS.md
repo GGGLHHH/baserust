@@ -45,6 +45,8 @@ Go→Rust 后端**脚手架**:提供可复用的**范式**(不是业务逻辑)�
 - **统一不泄露错误契约**:所有出错(含 panic / timeout)→ `ErrorBody` JSON `{code,error}`,原始细节只进日志。
 - **config 零环境变量静默启动**:全字段有默认,不设任何 env 也能跑(内存模式)。
 - **认证**:httponly cookie + Bearer 兜底;app 进程只 decode JWT(roles 在 claim 里),不查 idm 库。
+  手机号 + 短信验证码登录(`/public/auth/phone/{code,login}` + `/frontend/auth/me/password/initial`)归 idm 进程:验证码发放 / 校验 / 限流在核心 `phone_login::PhoneCodeService`(进程内存),
+  短信通道是端口 `SmsSender`,按 `SMS_PROVIDER` 在组合根装配(闭集,缺省 `dev` = 不发短信、任意 6 位数字验证码都通过,prod 配它启动 WARN);idm 只认「已验证的」号码,所有权只由验证码证明。
 - **后台任务**:都在 `app/runtime.rs` 的 `spawn_background_tasks` 里经 `app::supervisor::Supervisor` 起,不直接 `tokio::spawn`:任务写成「循环到 shutdown 置位为止」(`run(self: Arc<Self>, shutdown)`),panic 或提前返回由看管者记 error、退避重启,不带走整个进程。关停分两步:先停收请求、排空最多 10 秒,再停后台任务、等收尾最多 5 秒(加起来要小于 compose 的 `stop_grace_period`)。
 - **连接池按用途建**(`infra::pg::PoolUsage`):请求路径等连接 5 秒就放弃(→ 503 `unavailable`)、语句时限 35 秒;后台任务 / 运维工具不设语句时限。新的长任务用 system 池或 `connect_for_schema_as(.., PoolUsage::Background)`,别跑在请求路径的池上。
 - **只增不减的表要有保留期**:已发布的 outbox 7 天、失效会话 30 天(`infra::table_retention`,最新一行 outbox 永远留着当 `rebuild_search` 的水位)、登录日志 90 天、ops 各表见下。新加这类表时一起加清理。

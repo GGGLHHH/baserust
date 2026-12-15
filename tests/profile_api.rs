@@ -29,6 +29,7 @@ use uuid::Uuid;
 use baserust::app::adapters::ContentAvatarProbe;
 use baserust::app::{AppState, Mount, build_router};
 use baserust::features::auth::{AppTokenSigner, AppTokenVerifier};
+use baserust::features::phone_login::{CodeVerification, DevSmsSender, PhoneCodeService};
 use baserust::features::profile::{InMemoryProfileRepo, ProfileService};
 use baserust::features::widget::{InMemoryWidgetRepo, StaticUserDirectory, WidgetService};
 use baserust::kernel::authorization::{Permission, Policy};
@@ -119,6 +120,10 @@ fn test_app() -> TestApp {
             Arc::new(StaticMemberProfiles::new()),
             None,
         ),
+        phone_codes: Arc::new(PhoneCodeService::new(
+            Arc::new(DevSmsSender),
+            CodeVerification::AnySixDigits,
+        )),
         probes: Default::default(),
         monitoring: Default::default(),
         cookie_secure: false,

@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use crate::features::phone_login::{is_e164_phone, is_verification_code};
 use crate::infra::authorization::RoleNameSchema;
 use crate::kernel::authorization::RoleName;
 
@@ -68,9 +69,69 @@ pub struct UserResponse {
     pub username: String,
     pub email: Option<String>,
     pub email_verified: bool,
+    /// 绑定的手机号(E.164,如 `+8613800000000`);没有绑定为 null。手机号登录注册的账号一定有。
+    pub phone: Option<String>,
     /// 角色名(闭集,生成前端 union)。
     #[schema(value_type = Vec<RoleNameSchema>)]
     pub roles: Vec<RoleName>,
+}
+
+/// 发短信验证码(`POST /auth/phone/code`,公开)。
+#[derive(Debug, Deserialize, ToSchema, Validate)]
+pub struct SendPhoneCodeRequest {
+    /// 手机号,E.164:`+` 加 8~15 位数字(国家码 + 号码,如 `+8613800000000`),不带空格。
+    #[garde(custom(e164_phone))]
+    #[schema(example = "+8613800000000")]
+    pub phone: String,
+}
+
+/// 手机号 + 验证码登录(`POST /auth/phone/login`,公开)。号码没有账号时自动注册。
+#[derive(Debug, Deserialize, ToSchema, Validate)]
+pub struct PhoneLoginRequest {
+    /// 手机号,E.164(同 `SendPhoneCodeRequest.phone`)。
+    #[garde(custom(e164_phone))]
+    #[schema(example = "+8613800000000")]
+    pub phone: String,
+    /// 短信验证码,6 位数字。
+    #[garde(custom(verification_code))]
+    #[schema(example = "123456")]
+    pub code: String,
+}
+
+/// 手机号登录的响应:当前用户 + 这次是不是新注册的。
+#[derive(Debug, Serialize, ToSchema)]
+pub struct PhoneLoginResponse {
+    #[serde(flatten)]
+    pub user: UserResponse,
+    /// 这个号码之前没有账号、这次新注册的(用户名自动生成、没有密码,可经 `POST /auth/me/password/initial` 设密码)。
+    pub created: bool,
+}
+
+/// 给还没有密码的账号(手机号注册的)设第一份密码(`POST /auth/me/password/initial`)。长度规则同注册。
+#[derive(Debug, Deserialize, ToSchema, Validate)]
+pub struct SetInitialPasswordRequest {
+    #[garde(length(min = 3))]
+    pub password: String,
+}
+
+/// garde 规则:手机号是 E.164(和 idm 同一口径,见 `phone_login::is_e164_phone`)。
+fn e164_phone(value: &str, _: &()) -> garde::Result {
+    if is_e164_phone(value) {
+        Ok(())
+    } else {
+        Err(garde::Error::new(
+            "must be E.164, + followed by 8 to 15 digits (e.g. +8613800000000)",
+        ))
+    }
+}
+
+/// garde 规则:验证码是 6 位数字。
+fn verification_code(value: &str, _: &()) -> garde::Result {
+    if is_verification_code(value) {
+        Ok(())
+    } else {
+        Err(garde::Error::new("must be 6 digits"))
+    }
 }
 
 /// 切换当前租户(`POST /auth/switch-tenant`)。只能切到自己是**有效成员**的租户(成员 active + 租户 active)。
@@ -154,6 +215,7 @@ impl From<UserView> for UserResponse {
             username: view.username,
             email: view.email,
             email_verified: view.email_verified,
+            phone: view.phone,
             roles: RoleName::parse_lossy(view.roles),
         }
     }

@@ -768,7 +768,8 @@ expression: spec
           "bad_password",
           "no_admin_perm",
           "account_locked",
-          "rate_limited"
+          "rate_limited",
+          "bad_code"
         ],
         "type": "string"
       },
@@ -2162,6 +2163,46 @@ expression: spec
         ],
         "type": "string"
       },
+      "PhoneLoginRequest": {
+        "description": "手机号 + 验证码登录(`POST /auth/phone/login`,公开)。号码没有账号时自动注册。",
+        "properties": {
+          "code": {
+            "description": "短信验证码,6 位数字。",
+            "example": "123456",
+            "type": "string"
+          },
+          "phone": {
+            "description": "手机号,E.164(同 `SendPhoneCodeRequest.phone`)。",
+            "example": "+8613800000000",
+            "type": "string"
+          }
+        },
+        "required": [
+          "phone",
+          "code"
+        ],
+        "type": "object"
+      },
+      "PhoneLoginResponse": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/UserResponse"
+          },
+          {
+            "properties": {
+              "created": {
+                "description": "这个号码之前没有账号、这次新注册的(用户名自动生成、没有密码,可经 `POST /auth/me/password/initial` 设密码)。",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "created"
+            ],
+            "type": "object"
+          }
+        ],
+        "description": "手机号登录的响应:当前用户 + 这次是不是新注册的。"
+      },
       "PoolStatus": {
         "description": "数据库连接池。",
         "properties": {
@@ -2622,6 +2663,20 @@ expression: spec
         ],
         "type": "object"
       },
+      "SendPhoneCodeRequest": {
+        "description": "发短信验证码(`POST /auth/phone/code`,公开)。",
+        "properties": {
+          "phone": {
+            "description": "手机号,E.164:`+` 加 8~15 位数字(国家码 + 号码,如 `+8613800000000`),不带空格。",
+            "example": "+8613800000000",
+            "type": "string"
+          }
+        },
+        "required": [
+          "phone"
+        ],
+        "type": "object"
+      },
       "Service": {
         "description": "日志归属的服务:app(业务)/ idm(认证)/ web(前端,浏览器上报的错误)。app / idm 分进程部署时\n就是进程身份;单进程开发时按 [`classify_service`] 推断,口径与 nginx 的分流规则一致。\nweb 只来自前端上报接口(`app::client_errors`),不经推断。",
         "enum": [
@@ -2671,6 +2726,18 @@ expression: spec
         },
         "required": [
           "tags"
+        ],
+        "type": "object"
+      },
+      "SetInitialPasswordRequest": {
+        "description": "给还没有密码的账号(手机号注册的)设第一份密码(`POST /auth/me/password/initial`)。长度规则同注册。",
+        "properties": {
+          "password": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "password"
         ],
         "type": "object"
       },
@@ -3022,6 +3089,13 @@ expression: spec
           "id": {
             "format": "uuid",
             "type": "string"
+          },
+          "phone": {
+            "description": "绑定的手机号(E.164,如 `+8613800000000`);没有绑定为 null。手机号登录注册的账号一定有。",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "roles": {
             "description": "角色名(闭集,生成前端 union)。",
@@ -6808,6 +6882,64 @@ expression: spec
         ]
       }
     },
+    "/api/v1/frontend/auth/me/password/initial": {
+      "post": {
+        "operationId": "set_initial_password",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetInitialPasswordRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "已设置(之后也能用用户名 + 密码登录);现有会话不受影响"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "未认证 / 账号已不在"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "账号已经有密码(改密走 `POST /auth/me/password`)"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "校验失败"
+          }
+        },
+        "security": [
+          {
+            "oauth2": []
+          }
+        ],
+        "tags": [
+          "me"
+        ]
+      }
+    },
     "/api/v1/frontend/auth/switch-tenant": {
       "post": {
         "operationId": "switch_tenant",
@@ -9065,6 +9197,99 @@ expression: spec
         "responses": {
           "204": {
             "description": "已登出,清除 cookie(幂等)"
+          }
+        },
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/v1/public/auth/phone/code": {
+      "post": {
+        "operationId": "send_phone_code",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SendPhoneCodeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "验证码已发出(5 分钟有效,新发的顶掉旧的)。`SMS_PROVIDER=dev` 时不发短信,验证码只写进服务日志,任意 6 位数字都能登录"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "手机号不是 E.164"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "发送太频繁(`rate_limited`):同一号码 60 秒一次、24 小时最多 10 次;同一 IP 每小时最多 30 次"
+          }
+        },
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/v1/public/auth/phone/login": {
+      "post": {
+        "operationId": "phone_login",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PhoneLoginRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PhoneLoginResponse"
+                }
+              }
+            },
+            "description": "登录成功,token 写入 httponly cookie。号码没有账号时自动注册(`created = true`,用户名自动生成、没有密码),同样 200"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "验证码不对 / 过期 / 没发过 / 错满 5 次(`invalid_credentials`,不细分)"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "校验失败(手机号不是 E.164、验证码不是 6 位数字)"
           }
         },
         "tags": [

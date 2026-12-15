@@ -5,6 +5,7 @@
 pub mod auth;
 pub mod auth_audit;
 pub mod content;
+pub mod phone_login;
 pub mod profile;
 pub mod search;
 pub mod tenants;

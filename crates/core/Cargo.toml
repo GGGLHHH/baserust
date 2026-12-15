@@ -23,6 +23,8 @@ async-trait = "0.1"
 # rt:只为 `task::spawn_blocking`(密码哈希放到阻塞线程池)。
 tokio = { version = "1", features = ["sync", "time", "macros", "rt"] }
 tracing = "0.1"
+# 短信验证码:只用操作系统的随机数源(和 idm 同一版本、同一组 feature,不新增依赖)。
+rand = { version = "0.10", default-features = false, features = ["sys_rng"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "test-util"] }
