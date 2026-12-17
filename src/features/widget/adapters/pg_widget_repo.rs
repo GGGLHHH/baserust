@@ -20,7 +20,7 @@ use crate::features::widget::model::{Widget, WidgetSortField};
 use crate::features::widget::ports::WidgetRepo;
 use crate::infra::pg;
 use crate::kernel::app_error::AppError;
-use crate::kernel::pagination::{OffsetPosition, Page, PageParams};
+use crate::kernel::pagination::{CursorAnchor, OffsetPosition, Page, PageParams};
 use crate::kernel::sort_order::SortOrder;
 use crate::kernel::tenant_id::TenantId;
 
@@ -320,7 +320,7 @@ impl PgWidgetRepo {
         let has_more = rows.len() as u64 > limit;
         let next_after = if has_more {
             rows.truncate(limit as usize);
-            rows.last().map(|w| w.id)
+            rows.last().map(|w| CursorAnchor::new(w.id))
         } else {
             None
         };
@@ -354,8 +354,9 @@ impl WidgetRepo for PgWidgetRepo {
                 Self::list_offset(&mut transaction, tenant, window, owner, sort_by, order).await?
             }
             PageParams::Cursor { after, limit } => {
+                // widget 的 keyset 锚点是 id(复合键的排序值回表取,见 `anchor()`)。
                 let window = CursorWindow {
-                    after: *after,
+                    after: after.map(|anchor| anchor.id),
                     limit: *limit,
                 };
                 Self::list_cursor(&mut transaction, tenant, window, owner, sort_by, order).await?

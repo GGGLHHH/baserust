@@ -117,9 +117,10 @@ fn assert_self_keeps_admin(
 /// 分页列出用户(过滤 + 排序 + 富化)。默认 offset;带 `cursor` 切 keyset。
 /// **平台账号列表**:不论当前租户,列全部账号(不属于任何租户的也在),角色列 / `roles_any` / `roles_none` 都是平台角色。
 /// 接了 search 投影读全局账号目录,没接读 idm。租户成员列表是另外的接口。
-/// cursor + 非默认 sort_by → 422(keyset 恒按 id 序,非默认排序只能配 offset)。
+/// cursor 只配默认排序(keyset 按 id)或 `sort_by=updated_at`(两个方向,keyset 是「更新时间 + id」,与 offset 同序);
+/// 其余排序 + cursor → 422。
 /// `q`(用户名 + 显示名模糊)与 `sort_by=display_name` 仅在接了 search 投影后端时可用;
-/// 未接后端时二者 → 422(回退路只能 idm 直查,不具备搜索能力)。
+/// 未接后端时二者 → 422(回退路只能 idm 直查,不具备搜索能力);`sort_by=updated_at` 未接后端时只能 offset(cursor → 422)。
 #[utoipa::path(
     get,
     path = "/users",
@@ -129,7 +130,7 @@ fn assert_self_keeps_admin(
         (status = 200, description = "用户分页列表(display_name/avatar 富化,缺则 null)", body = Page<AdminUserView>),
         (status = 401, description = "未认证", body = ErrorBody),
         (status = 403, description = "无 users:admin 权限(平台管理员、超管与系统所有者才有)", body = ErrorBody),
-        (status = 422, description = "cursor 分页 + 非默认 sort_by;或 q/sort_by=display_name 但无 search 投影后端", body = ErrorBody)
+        (status = 422, description = "cursor 分页 + 不支持 cursor 的排序;或 q/sort_by=display_name/cursor + sort_by=updated_at 但无 search 投影后端", body = ErrorBody)
     )
 )]
 pub async fn list_users(
@@ -144,7 +145,7 @@ pub async fn list_users(
         .require_scoped(&user.0, &scope.0, Permission::UsersAdmin)?;
     let page_params = page.resolve()?;
     let filter = model::ListUsers::from(filter);
-    if matches!(page_params, PageParams::Cursor { .. }) && !filter.is_default_sort() {
+    if matches!(page_params, PageParams::Cursor { .. }) && !filter.supports_cursor() {
         return Err(AppError::Validation("sort_by requires offset/page pagination".into()).into());
     }
     let page = state.user_admin.list(&filter, page_params).await?;

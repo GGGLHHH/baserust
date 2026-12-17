@@ -17,12 +17,18 @@
 
 use crate::http_support;
 
+use baserust::features::search::{AccountCreated, SearchIndexRepo};
+use baserust::kernel::tenant_id::TenantId;
 use http_support::{
     ADMIN, Client, DEFAULT_TENANT, PASSWORD, SUPERADMIN, TestServer, USER, expect, expect_error,
     expect_json, member_token,
 };
 use reqwest::StatusCode;
 use serde_json::{Value, json};
+use std::time::Duration as StdDuration;
+use time::format_description::well_known::Rfc3339;
+use time::{Duration as TimeDuration, OffsetDateTime};
+use tokio::time::sleep;
 use uuid::Uuid;
 
 const TENANTS: &str = "/api/v1/admin/platform/tenants";
@@ -750,4 +756,178 @@ async fn removed_member_sessions_revoked() {
         expect_json(again.get(PERMS_ME).await, StatusCode::OK).await["tenant"]["id"],
         DEFAULT_TENANT.to_string()
     );
+}
+
+// ───────────────────────────── 成员列表:加入时间 ─────────────────────────────
+
+/// RFC 3339 时间串 → 时刻。
+fn instant(value: &Value) -> OffsetDateTime {
+    OffsetDateTime::parse(
+        value
+            .as_str()
+            .unwrap_or_else(|| panic!("不是时间串: {value}")),
+        &Rfc3339,
+    )
+    .unwrap()
+}
+
+/// 成员列表里的用户名(保持返回顺序)。
+fn ordered_names(list: &Value) -> Vec<String> {
+    list["items"]
+        .as_array()
+        .unwrap_or_else(|| panic!("items 应是数组: {list}"))
+        .iter()
+        .map(|m| m["username"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// 没接 search(内存模式 = idm 直查):成员带加入时间(恒有值),后加进来的人加入时间晚于 seed 成员;
+/// 非默认排序(`sort_by` / `order`)没接投影 → 422(idm 直查的成员列表没有排序参数),cursor + 非默认排序 → 422,
+/// 未知排序值 → 400。租户管理员接口和平台接口(任意租户的成员)同一套 query。
+#[tokio::test]
+async fn member_list_has_added_at_and_rejects_sort_without_projection() {
+    let server = TestServer::start().await;
+    let superadmin = server.login_admin(SUPERADMIN, PASSWORD).await;
+    create_account(&superadmin, "erin", None).await;
+    let admin = server.login_admin(ADMIN, PASSWORD).await;
+    sleep(StdDuration::from_millis(5)).await;
+    let added = expect_json(
+        admin
+            .post_json(MEMBERS, &json!({ "username": "erin", "roles": ["user"] }))
+            .await,
+        StatusCode::CREATED,
+    )
+    .await;
+    let members = expect_json(admin.get(MEMBERS).await, StatusCode::OK).await;
+    assert_eq!(
+        instant(&member_row(&members, "erin")["added_at"]),
+        instant(&added["added_at"])
+    );
+    assert!(
+        instant(&member_row(&members, "erin")["added_at"])
+            > instant(&member_row(&members, "admin")["added_at"]),
+        "后加进来的加入时间更晚: {members}"
+    );
+
+    let platform_members = format!("{TENANTS}/{DEFAULT_TENANT}/members");
+    for (client, path) in [(&admin, MEMBERS), (&superadmin, platform_members.as_str())] {
+        for query in [
+            "sort_by=added_at",
+            "sort_by=created_at&order=asc",
+            "cursor=&sort_by=created_at&order=asc",
+        ] {
+            expect_error(
+                client.get(&format!("{path}?{query}")).await,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "validation",
+            )
+            .await;
+        }
+        for query in ["sort_by=joined", "order=sideways"] {
+            expect_error(
+                client.get(&format!("{path}?{query}")).await,
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+            )
+            .await;
+        }
+        // 显式写出默认排序照常
+        let page = expect_json(
+            client
+                .get(&format!("{path}?sort_by=created_at&order=desc"))
+                .await,
+            StatusCode::OK,
+        )
+        .await;
+        assert!(member_names(&page).contains(&"erin".to_owned()), "{page}");
+    }
+}
+
+/// 接了 search 投影(成员索引):按加入时间 offset 两个方向(有值部分互为反序,还没回填的老行两个方向都排最后、
+/// `added_at` 为 null),cursor 逐页走完 = offset 同序;cursor + 按账号创建时间正序 → 422。
+#[tokio::test]
+async fn member_list_sort_by_added_at_over_projection() {
+    let (server, index) = TestServer::start_with_search_index().await;
+    let admin = server.login_admin(ADMIN, PASSWORD).await;
+    let tenant = TenantId::try_new(DEFAULT_TENANT).unwrap();
+    let base = OffsetDateTime::from_unix_timestamp(1_767_225_600).unwrap();
+    // (用户名, 加入时间):m-b / m-c 同一时刻(id 兜底),m-e 只来过改角色事件(加入时间为空)。
+    let members = [
+        ("m-a", Some(base + TimeDuration::days(2))),
+        ("m-b", Some(base + TimeDuration::hours(1))),
+        ("m-c", Some(base + TimeDuration::hours(1))),
+        ("m-d", Some(base)),
+        ("m-e", None),
+    ];
+    for (username, added_at) in members {
+        let id = Uuid::now_v7();
+        index
+            .apply_user_created(
+                AccountCreated {
+                    user_id: id,
+                    username,
+                    email: None,
+                    email_verified: false,
+                    roles: &[],
+                    created_at: base - TimeDuration::days(30),
+                },
+                1,
+            )
+            .await
+            .unwrap();
+        match added_at {
+            Some(added_at) => index
+                .apply_member_added(tenant, id, "active", &["user".to_owned()], added_at, 2)
+                .await
+                .unwrap(),
+            None => index
+                .apply_member_roles_set(tenant, id, &["user".to_owned()], 2)
+                .await
+                .unwrap(),
+        }
+    }
+    let list = |query: String| {
+        let admin = &admin;
+        async move {
+            expect_json(
+                admin.get(&format!("{MEMBERS}?{query}")).await,
+                StatusCode::OK,
+            )
+            .await
+        }
+    };
+    let descending = ordered_names(&list("sort_by=added_at&order=desc".to_owned()).await);
+    assert_eq!(descending, vec!["m-a", "m-c", "m-b", "m-d", "m-e"]);
+    let page = list("sort_by=added_at&order=asc".to_owned()).await;
+    let ascending = ordered_names(&page);
+    assert_eq!(ascending, vec!["m-d", "m-b", "m-c", "m-a", "m-e"]);
+    assert_eq!(instant(&page["items"][0]["added_at"]), base, "{page}");
+    assert_eq!(page["items"][4]["added_at"], Value::Null, "{page}");
+
+    for (order, offset) in [("desc", &descending), ("asc", &ascending)] {
+        let mut walked = Vec::new();
+        let mut cursor = String::new();
+        for _ in 0..10 {
+            let page = list(format!(
+                "cursor={cursor}&size=2&sort_by=added_at&order={order}"
+            ))
+            .await;
+            assert_eq!(page["page_info"]["mode"], "cursor", "{page}");
+            walked.extend(ordered_names(&page));
+            match page["page_info"]["next_cursor"].as_str() {
+                Some(next) => cursor = next.to_owned(),
+                None => break,
+            }
+        }
+        assert_eq!(&walked, offset, "cursor 逐页走完 = offset 同序({order})");
+    }
+
+    expect_error(
+        admin
+            .get(&format!("{MEMBERS}?cursor=&sort_by=created_at&order=asc"))
+            .await,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "validation",
+    )
+    .await;
 }

@@ -7,11 +7,14 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Deserializer, Serialize};
+use time::OffsetDateTime;
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
 use crate::kernel::app_error::AppError;
-use crate::kernel::pagination::{Page as CorePage, PageInfo as CorePageInfo, PageParams};
+use crate::kernel::pagination::{
+    CursorAnchor, Page as CorePage, PageInfo as CorePageInfo, PageParams, SortValue,
+};
 
 const DEFAULT_SIZE: u64 = 20;
 const MAX_SIZE: u64 = 100;
@@ -141,19 +144,47 @@ where
     }
 }
 
-/// cursor = 上一页最后一行的 v7 id,编成 opaque base64url(16 字节)。
-/// v7 单列即严格全序,keyset 只需 `id < cursor`。opaque:客户端不能解析 → 日后换键不破契约。
+/// cursor 里时间排序值的标记字节:这一列为空。
+const TIMESTAMP_NULL: u8 = 0x01;
+/// cursor 里时间排序值的标记字节:后面跟 16 字节大端 i128(Unix 纳秒)。
+const TIMESTAMP_VALUE: u8 = 0x02;
+
+/// cursor = 上一页最后一行的锚点,编成 opaque base64url。只按 id 定位时就是 v7 id 的 16 字节
+/// (v7 单列即严格全序,keyset 只需 `id < cursor`);按时间列排序时 id 后面再跟排序值
+/// (1 字节标记 + 有值时 16 字节 Unix 纳秒),keyset 是 `(列, id)` 越过锚点。
+/// opaque:客户端不能解析 → 日后换键不破契约。
 #[must_use]
-pub fn encode_cursor(id: Uuid) -> String {
-    URL_SAFE_NO_PAD.encode(id.as_bytes())
+pub fn encode_cursor(anchor: CursorAnchor) -> String {
+    let mut raw = anchor.id.as_bytes().to_vec();
+    match anchor.sort_value {
+        None => {}
+        Some(SortValue::Timestamp(None)) => raw.push(TIMESTAMP_NULL),
+        Some(SortValue::Timestamp(Some(value))) => {
+            raw.push(TIMESTAMP_VALUE);
+            raw.extend_from_slice(&value.unix_timestamp_nanos().to_be_bytes());
+        }
+    }
+    URL_SAFE_NO_PAD.encode(raw)
 }
 
 /// 解码 cursor;失败一律 → `BadRequest`(原始细节进日志、不泄露),绝不 panic/500。
-pub fn decode_cursor(cursor: &str) -> Result<Uuid, AppError> {
-    let raw = URL_SAFE_NO_PAD
-        .decode(cursor)
-        .map_err(|_| AppError::BadRequest("Invalid cursor".into()))?;
-    Uuid::from_slice(&raw).map_err(|_| AppError::BadRequest("Invalid cursor".into()))
+pub fn decode_cursor(cursor: &str) -> Result<CursorAnchor, AppError> {
+    let invalid = || AppError::BadRequest("Invalid cursor".into());
+    let raw = URL_SAFE_NO_PAD.decode(cursor).map_err(|_| invalid())?;
+    let (id_bytes, rest) = raw.split_at_checked(16).ok_or_else(invalid)?;
+    let id = Uuid::from_slice(id_bytes).map_err(|_| invalid())?;
+    let sort_value = match rest {
+        [] => None,
+        [TIMESTAMP_NULL] => Some(SortValue::Timestamp(None)),
+        [TIMESTAMP_VALUE, nanos @ ..] => {
+            let nanos: [u8; 16] = nanos.try_into().map_err(|_| invalid())?;
+            let value = OffsetDateTime::from_unix_timestamp_nanos(i128::from_be_bytes(nanos))
+                .map_err(|_| invalid())?;
+            Some(SortValue::Timestamp(Some(value)))
+        }
+        _ => return Err(invalid()),
+    };
+    Ok(CursorAnchor { id, sort_value })
 }
 
 #[cfg(test)]
@@ -178,7 +209,7 @@ mod tests {
             serde_json::json!({"mode": "offset", "page": 2, "size": 2, "total": 5, "total_pages": 3})
         );
 
-        let after = Uuid::now_v7();
+        let after = CursorAnchor::new(Uuid::now_v7());
         let cursor = CorePage::new_with_cursor(vec![7_u8], 1, Some(after));
         let via_from: Page<u16> = Page::from(cursor);
         assert_eq!(via_from.items, vec![7]);
@@ -191,7 +222,24 @@ mod tests {
     #[test]
     fn cursor_roundtrips() {
         let id = Uuid::now_v7();
-        assert_eq!(decode_cursor(&encode_cursor(id)).unwrap(), id);
+        let anchors = [
+            CursorAnchor::new(id),
+            CursorAnchor::new_with_sort_value(id, SortValue::Timestamp(None)),
+            CursorAnchor::new_with_sort_value(
+                id,
+                SortValue::Timestamp(Some(
+                    time::macros::datetime!(2026-12-17 08:30:15.123456789 UTC),
+                )),
+            ),
+        ];
+        for anchor in anchors {
+            assert_eq!(decode_cursor(&encode_cursor(anchor)).unwrap(), anchor);
+        }
+        // 只按 id 定位的 cursor 仍是 16 字节(老 cursor 照样能解)。
+        assert_eq!(
+            encode_cursor(CursorAnchor::new(id)),
+            URL_SAFE_NO_PAD.encode(id.as_bytes())
+        );
     }
 
     #[test]
@@ -200,6 +248,24 @@ mod tests {
             decode_cursor("!!!not-base64!!!"),
             Err(AppError::BadRequest(_))
         ));
+        let id = Uuid::now_v7();
+        let with_tail = |tail: &[u8]| {
+            let mut raw = id.as_bytes().to_vec();
+            raw.extend_from_slice(tail);
+            URL_SAFE_NO_PAD.encode(raw)
+        };
+        // 太短、未知标记、时间值长度不对、标记后多余字节
+        for cursor in [
+            URL_SAFE_NO_PAD.encode([1_u8; 8]),
+            with_tail(&[0x09]),
+            with_tail(&[TIMESTAMP_VALUE, 1, 2, 3]),
+            with_tail(&[TIMESTAMP_NULL, 0]),
+        ] {
+            assert!(
+                matches!(decode_cursor(&cursor), Err(AppError::BadRequest(_))),
+                "{cursor}"
+            );
+        }
     }
 
     #[test]

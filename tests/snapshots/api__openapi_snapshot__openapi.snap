@@ -65,6 +65,14 @@ expression: spec
             },
             "type": "array"
           },
+          "updated_at": {
+            "description": "账号最后一次被改的时刻(用户名 / 邮箱等账号字段;改密码、改角色不算)。列表走 search 投影时,\n升级前投影的老行在跑 `rebuild_search` 回填前为 null。",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "username": {
             "type": "string"
           }
@@ -1243,6 +1251,14 @@ expression: spec
         ],
         "type": "object"
       },
+      "MemberSortField": {
+        "description": "成员列表的排序字段(白名单,防注入)。未知值 → 400。",
+        "enum": [
+          "created_at",
+          "added_at"
+        ],
+        "type": "string"
+      },
       "MemberStatus": {
         "description": "成员状态闭集",
         "enum": [
@@ -1254,6 +1270,14 @@ expression: spec
       "MemberView": {
         "description": "租户成员:账号 + 该租户里的租户角色 / 成员状态 + 富化的资料(缺 → null)。",
         "properties": {
+          "added_at": {
+            "description": "加入该租户的时刻(停用 / 恢复、改角色不动它;移出后再加回算新的加入)。列表走 search 投影时,\n升级前投影的老行在跑 `rebuild_search` 回填前为 null。",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "avatar_url": {
             "description": "富化:相对头像端点路径(缺 → null)。",
             "type": [
@@ -1652,6 +1676,14 @@ expression: spec
                   },
                   "type": "array"
                 },
+                "updated_at": {
+                  "description": "账号最后一次被改的时刻(用户名 / 邮箱等账号字段;改密码、改角色不算)。列表走 search 投影时,\n升级前投影的老行在跑 `rebuild_search` 回填前为 null。",
+                  "format": "date-time",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "username": {
                   "type": "string"
                 }
@@ -1904,6 +1936,14 @@ expression: spec
             "items": {
               "description": "租户成员:账号 + 该租户里的租户角色 / 成员状态 + 富化的资料(缺 → null)。",
               "properties": {
+                "added_at": {
+                  "description": "加入该租户的时刻(停用 / 恢复、改角色不动它;移出后再加回算新的加入)。列表走 search 投影时,\n升级前投影的老行在跑 `rebuild_search` 回填前为 null。",
+                  "format": "date-time",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "avatar_url": {
                   "description": "富化:相对头像端点路径(缺 → null)。",
                   "type": [
@@ -3122,7 +3162,8 @@ expression: spec
           "created_at",
           "username",
           "email",
-          "display_name"
+          "display_name",
+          "updated_at"
         ],
         "type": "string"
       },
@@ -3870,6 +3911,23 @@ expression: spec
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "排序字段。非默认排序仅接了 search 投影后端时可用(未接 → 422);cursor 分页只配默认排序或 `added_at`。",
+            "in": "query",
+            "name": "sort_by",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/MemberSortField"
+            }
+          },
+          {
+            "in": "query",
+            "name": "order",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/SortOrder"
+            }
           }
         ],
         "responses": {
@@ -3911,7 +3969,7 @@ expression: spec
                 }
               }
             },
-            "description": "q 但无 search 投影后端"
+            "description": "q / 非默认排序但无 search 投影后端;cursor 分页 + 不支持 cursor 的排序"
           }
         },
         "security": [
@@ -3976,7 +4034,7 @@ expression: spec
             ]
           }
         ],
-        "summary": "本租户的成员列表(替代旧的后台「用户」页;数据来自租户成员索引,没接 search 时读 idm)。\n默认 offset;带 `cursor` 切 keyset。`q`(用户名 + 显示名模糊)仅接了 search 投影后端时可用,未接 → 422。",
+        "summary": "本租户的成员列表(替代旧的后台「用户」页;数据来自租户成员索引,没接 search 时读 idm)。\n默认 offset;带 `cursor` 切 keyset。`q`(用户名 + 显示名模糊)与非默认排序(`sort_by` = `created_at` / `added_at`,\n`order`)仅接了 search 投影后端时可用,未接 → 422。cursor 只配默认排序或 `sort_by=added_at`(keyset 是「加入时间 + id」,\n与 offset 同序),其余 → 422。",
         "tags": [
           "members"
         ]
@@ -4660,7 +4718,7 @@ expression: spec
                 }
               }
             },
-            "description": "cursor 分页 + 非默认 sort_by;或 q/sort_by=display_name 但无 search 投影后端"
+            "description": "cursor 分页 + 不支持 cursor 的排序;或 q/sort_by=display_name/cursor + sort_by=updated_at 但无 search 投影后端"
           }
         },
         "security": [
@@ -4670,7 +4728,7 @@ expression: spec
             ]
           }
         ],
-        "summary": "分页列出用户(过滤 + 排序 + 富化)。默认 offset;带 `cursor` 切 keyset。\n**平台账号列表**:不论当前租户,列全部账号(不属于任何租户的也在),角色列 / `roles_any` / `roles_none` 都是平台角色。\n接了 search 投影读全局账号目录,没接读 idm。租户成员列表是另外的接口。\ncursor + 非默认 sort_by → 422(keyset 恒按 id 序,非默认排序只能配 offset)。\n`q`(用户名 + 显示名模糊)与 `sort_by=display_name` 仅在接了 search 投影后端时可用;\n未接后端时二者 → 422(回退路只能 idm 直查,不具备搜索能力)。",
+        "summary": "分页列出用户(过滤 + 排序 + 富化)。默认 offset;带 `cursor` 切 keyset。\n**平台账号列表**:不论当前租户,列全部账号(不属于任何租户的也在),角色列 / `roles_any` / `roles_none` 都是平台角色。\n接了 search 投影读全局账号目录,没接读 idm。租户成员列表是另外的接口。\ncursor 只配默认排序(keyset 按 id)或 `sort_by=updated_at`(两个方向,keyset 是「更新时间 + id」,与 offset 同序);\n其余排序 + cursor → 422。\n`q`(用户名 + 显示名模糊)与 `sort_by=display_name` 仅在接了 search 投影后端时可用;\n未接后端时二者 → 422(回退路只能 idm 直查,不具备搜索能力);`sort_by=updated_at` 未接后端时只能 offset(cursor → 422)。",
         "tags": [
           "users"
         ]
@@ -6242,6 +6300,23 @@ expression: spec
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "排序字段。非默认排序仅接了 search 投影后端时可用(未接 → 422);cursor 分页只配默认排序或 `added_at`。",
+            "in": "query",
+            "name": "sort_by",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/MemberSortField"
+            }
+          },
+          {
+            "in": "query",
+            "name": "order",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/SortOrder"
+            }
           }
         ],
         "responses": {
@@ -6293,7 +6368,7 @@ expression: spec
                 }
               }
             },
-            "description": "q 但无 search 投影后端"
+            "description": "q / 非默认排序但无 search 投影后端;cursor 分页 + 不支持 cursor 的排序"
           }
         },
         "security": [

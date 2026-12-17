@@ -16,12 +16,24 @@ use baserust::features::search::{
     AccountCreated, AccountIndexRow, AccountUpdated, AdminUserIndexRow, IndexQuery, IndexSort,
     SearchIndexRepo,
 };
-use baserust::kernel::pagination::PageParams;
+use baserust::kernel::app_error::AppError;
+use baserust::kernel::pagination::{CursorAnchor, PageParams};
 use baserust::kernel::sort_order::SortOrder;
 use baserust::kernel::tenant_id::TenantId;
+use std::cmp::Ordering;
 use std::slice;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
+
+/// 成员事件的加入时间(整秒:PG `timestamptz` 只到微秒,内存与 PG 两边存下来的值才一致)。
+fn joined_at() -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp(1_767_225_600).expect("有效时间戳")
+}
+
+/// `user.updated` 带的账号更新时间(整秒,理由同上)。
+fn edited_at() -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp(1_767_312_000).expect("有效时间戳")
+}
 
 /// 本轮独有的租户(v7,非 nil)。PG 上表跨运行共享,用新租户圈住本轮的行。
 fn fresh_tenant() -> TenantId {
@@ -51,7 +63,7 @@ async fn seed(
     )
     .await
     .unwrap();
-    repo.apply_member_added(tenant, id, "active", &[role.to_owned()], 2)
+    repo.apply_member_added(tenant, id, "active", &[role.to_owned()], joined_at(), 2)
         .await
         .unwrap();
 }
@@ -123,15 +135,36 @@ async fn member_index_scoped_by_tenant(repo: &dyn SearchIndexRepo, reader: &dyn 
     )
     .await
     .unwrap();
-    repo.apply_member_added(tenant_a, first_user, "active", &["admin".to_owned()], 12)
-        .await
-        .unwrap();
-    repo.apply_member_added(tenant_b, first_user, "active", &["user".to_owned()], 13)
-        .await
-        .unwrap();
-    repo.apply_member_added(tenant_a, second_user, "active", &["user".to_owned()], 14)
-        .await
-        .unwrap();
+    repo.apply_member_added(
+        tenant_a,
+        first_user,
+        "active",
+        &["admin".to_owned()],
+        joined_at(),
+        12,
+    )
+    .await
+    .unwrap();
+    repo.apply_member_added(
+        tenant_b,
+        first_user,
+        "active",
+        &["user".to_owned()],
+        joined_at(),
+        13,
+    )
+    .await
+    .unwrap();
+    repo.apply_member_added(
+        tenant_a,
+        second_user,
+        "active",
+        &["user".to_owned()],
+        joined_at(),
+        14,
+    )
+    .await
+    .unwrap();
 
     let mut both = vec![first_user, second_user];
     both.sort();
@@ -258,16 +291,30 @@ async fn member_index_scoped_by_tenant(repo: &dyn SearchIndexRepo, reader: &dyn 
         .unwrap()
         .expect("墓碑行仍在");
     assert!(member_b.removed);
-    repo.apply_member_added(tenant_b, first_user, "active", &["user".to_owned()], 13)
-        .await
-        .unwrap();
+    repo.apply_member_added(
+        tenant_b,
+        first_user,
+        "active",
+        &["user".to_owned()],
+        joined_at(),
+        13,
+    )
+    .await
+    .unwrap();
     assert!(
         ids_in(reader, tenant_b, &tag).await.is_empty(),
         "旧 seq 的 member_added 重投不能复活已移出的成员"
     );
-    repo.apply_member_added(tenant_b, first_user, "active", &["admin".to_owned()], 18)
-        .await
-        .unwrap();
+    repo.apply_member_added(
+        tenant_b,
+        first_user,
+        "active",
+        &["admin".to_owned()],
+        joined_at(),
+        18,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         ids_in(reader, tenant_b, &tag).await,
         vec![first_user],
@@ -304,6 +351,7 @@ async fn member_index_scoped_by_tenant(repo: &dyn SearchIndexRepo, reader: &dyn 
     row.idm_sequence = Some(1);
     row.profile_sequence = Some(1);
     row.member_sequence = Some(1);
+    row.added_at = Some(joined_at());
     repo.rebuild_member(row.clone()).await.unwrap();
     assert_eq!(
         reader.get_member(tenant_a, second_user).await.unwrap(),
@@ -337,10 +385,10 @@ async fn profile_update_refreshes_all_tenant_rows(
     )
     .await
     .unwrap();
-    repo.apply_member_added(tenant_a, user, "active", &[], 21)
+    repo.apply_member_added(tenant_a, user, "active", &[], joined_at(), 21)
         .await
         .unwrap();
-    repo.apply_member_added(tenant_b, user, "active", &[], 22)
+    repo.apply_member_added(tenant_b, user, "active", &[], joined_at(), 22)
         .await
         .unwrap();
 
@@ -380,6 +428,7 @@ async fn profile_update_refreshes_all_tenant_rows(
             username: &renamed,
             email: Some("r@x"),
             email_verified: true,
+            updated_at: edited_at(),
         },
         23,
     )
@@ -418,7 +467,7 @@ async fn profile_update_refreshes_all_tenant_rows(
     )
     .await
     .unwrap();
-    repo.apply_member_added(tenant_a, early_user, "active", &[], 31)
+    repo.apply_member_added(tenant_a, early_user, "active", &[], joined_at(), 31)
         .await
         .unwrap();
     let row = reader
@@ -480,6 +529,7 @@ async fn accounts_list_is_global(repo: &dyn SearchIndexRepo, reader: &dyn Search
         member,
         "active",
         slice::from_ref(&tenant_role),
+        joined_at(),
         2,
     )
     .await
@@ -668,6 +718,7 @@ async fn search_index_contract(repo: &dyn SearchIndexRepo) {
             username: "alice2",
             email: None,
             email_verified: false,
+            updated_at: edited_at(),
         },
         3,
     )
@@ -684,6 +735,7 @@ async fn search_index_contract(repo: &dyn SearchIndexRepo) {
             username: "alice2",
             email: None,
             email_verified: false,
+            updated_at: edited_at(),
         },
         8,
     )
@@ -692,6 +744,11 @@ async fn search_index_contract(repo: &dyn SearchIndexRepo) {
     let row = repo.get_account(alice).await.unwrap().unwrap();
     assert_eq!(row.username.as_deref(), Some("alice2"));
     assert_eq!(row.idm_sequence, Some(8));
+    assert_eq!(
+        row.account_updated_at,
+        Some(edited_at()),
+        "user.updated 写账号更新时间"
+    );
 
     // ── 3. 列不相交:profile 写只动 display_name/profile_seq,idm 列(username)不变 ──
     repo.apply_profile_updated(alice, Some("Alice Disp"), 2)
@@ -768,6 +825,7 @@ async fn search_index_contract(repo: &dyn SearchIndexRepo) {
         display_name: Some("Rebuilt".to_owned()),
         roles: vec!["reb".to_owned()],
         created_at: Some(now),
+        account_updated_at: Some(edited_at()),
         deleted: false,
         idm_sequence: Some(100),
         profile_sequence: Some(100),
@@ -780,6 +838,11 @@ async fn search_index_contract(repo: &dyn SearchIndexRepo) {
     assert!(row.email_verified);
     assert_eq!(row.display_name.as_deref(), Some("Rebuilt"));
     assert_eq!(row.roles, vec!["reb".to_owned()]);
+    assert_eq!(
+        row.account_updated_at,
+        Some(edited_at()),
+        "rebuild 写账号更新时间"
+    );
     assert!(
         !row.deleted,
         "rebuild 快照本身 deleted=false,应覆写掉之前的 true"
@@ -857,7 +920,7 @@ async fn search_index_query_contract(repo: &dyn SearchIndexRepo, reader: &dyn Se
     repo.apply_profile_updated(partial, Some(&format!("Partial Wonder {tag}")), 1)
         .await
         .unwrap();
-    repo.apply_member_added(tenant, partial, "active", &[], 2)
+    repo.apply_member_added(tenant, partial, "active", &[], joined_at(), 2)
         .await
         .unwrap();
 
@@ -1342,7 +1405,343 @@ async fn search_index_query_contract(repo: &dyn SearchIndexRepo, reader: &dyn Se
     );
 }
 
+// ── 时间排序(账号更新时间 / 加入时间):offset 两个方向、cursor 和 offset 同序、空值排最后 ──
+
+/// 一页的 user_id(按返回顺序)。
+fn page_ids<T>(rows: &[T], id: fn(&T) -> Uuid) -> Vec<Uuid> {
+    rows.iter().map(id).collect()
+}
+
+/// 期望顺序:有值的按 (值, id) 在 `order` 方向排,空值恒在最后(空值之间按 id、方向随 `order`)。
+fn expected_order(mut rows: Vec<(Option<OffsetDateTime>, Uuid)>, order: SortOrder) -> Vec<Uuid> {
+    rows.sort_by(|(left_value, left_id), (right_value, right_id)| {
+        let primary = match (left_value, right_value) {
+            (Some(left), Some(right)) => match order {
+                SortOrder::Asc => left.cmp(right),
+                SortOrder::Desc => right.cmp(left),
+            },
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        };
+        primary.then_with(|| match order {
+            SortOrder::Asc => left_id.cmp(right_id),
+            SortOrder::Desc => right_id.cmp(left_id),
+        })
+    });
+    rows.into_iter().map(|(_, id)| id).collect()
+}
+
+const BIG_PAGE: PageParams = PageParams::Offset {
+    page: 1,
+    size: 50,
+    with_total: true,
+};
+
+/// 平台账号列表按账号更新时间(`IndexSort::UpdatedAt`):offset 正序 = 期望序、倒序 = 期望倒序(有值部分互为反序,
+/// 空值两个方向都在最后);cursor(limit 2)逐页走完 = offset 同序,锚点带排序值;只带 id 的 cursor → 400;
+/// 成员列表不收这个键 → 422。
+async fn accounts_sort_by_updated_at(repo: &dyn SearchIndexRepo, reader: &dyn SearchIndexRepo) {
+    let tag = Uuid::now_v7().simple().to_string();
+    let base = OffsetDateTime::from_unix_timestamp(1_767_225_600).expect("有效时间戳");
+    // 五个账号:两个同一时刻(id 兜底)、一个最早、一个最晚,一个没有更新时间(rebuild 前的老行)。
+    let updated = [
+        Some(base + Duration::hours(2)),
+        Some(base + Duration::hours(2)),
+        Some(base),
+        Some(base + Duration::days(3)),
+        None,
+    ];
+    let mut seeded = Vec::new();
+    for (index, value) in updated.into_iter().enumerate() {
+        let id = Uuid::now_v7();
+        let username = format!("upd-{index}-{tag}");
+        repo.apply_user_created(
+            AccountCreated {
+                user_id: id,
+                username: &username,
+                email: None,
+                email_verified: false,
+                roles: &[],
+                created_at: base - Duration::days(10),
+            },
+            1,
+        )
+        .await
+        .unwrap();
+        match value {
+            Some(updated_at) => repo
+                .apply_user_updated(
+                    AccountUpdated {
+                        user_id: id,
+                        username: &username,
+                        email: None,
+                        email_verified: false,
+                        updated_at,
+                    },
+                    2,
+                )
+                .await
+                .unwrap(),
+            None => repo
+                .rebuild_account(AccountIndexRow {
+                    user_id: id,
+                    username: Some(username.clone()),
+                    email: None,
+                    email_verified: false,
+                    display_name: None,
+                    roles: Vec::new(),
+                    created_at: Some(base - Duration::days(10)),
+                    account_updated_at: None,
+                    deleted: false,
+                    idm_sequence: Some(2),
+                    profile_sequence: None,
+                })
+                .await
+                .unwrap(),
+        }
+        seeded.push((value, id));
+    }
+    let filter = IndexQuery {
+        query: Some(tag.clone()),
+        ..Default::default()
+    };
+    let offset_ids = |order: SortOrder| {
+        let filter = &filter;
+        async move {
+            let result = reader
+                .query_accounts(filter, IndexSort::UpdatedAt, order, &BIG_PAGE)
+                .await
+                .unwrap();
+            assert_eq!(result.total, Some(5));
+            page_ids(&result.rows, |row| row.user_id)
+        }
+    };
+    let ascending = offset_ids(SortOrder::Asc).await;
+    let descending = offset_ids(SortOrder::Desc).await;
+    assert_eq!(ascending, expected_order(seeded.clone(), SortOrder::Asc));
+    assert_eq!(descending, expected_order(seeded.clone(), SortOrder::Desc));
+    let without_null = |ids: &[Uuid]| ids[..4].to_vec();
+    let mut reversed = without_null(&descending);
+    reversed.reverse();
+    assert_eq!(
+        without_null(&ascending),
+        reversed,
+        "有值的部分:正序 = 倒序反过来"
+    );
+    assert_eq!(ascending[4], seeded[4].1, "空值正序也在最后");
+    assert_eq!(descending[4], seeded[4].1, "空值倒序也在最后");
+    let row = reader
+        .query_accounts(&filter, IndexSort::UpdatedAt, SortOrder::Desc, &BIG_PAGE)
+        .await
+        .unwrap()
+        .rows
+        .remove(0);
+    assert_eq!(
+        row.account_updated_at,
+        Some(base + Duration::days(3)),
+        "带出账号更新时间"
+    );
+
+    for order in [SortOrder::Asc, SortOrder::Desc] {
+        let mut walked = Vec::new();
+        let mut after = None;
+        for _ in 0..10 {
+            let result = reader
+                .query_accounts(
+                    &filter,
+                    IndexSort::UpdatedAt,
+                    order,
+                    &PageParams::Cursor { after, limit: 2 },
+                )
+                .await
+                .unwrap();
+            assert_eq!(result.total, None);
+            walked.extend(page_ids(&result.rows, |row| row.user_id));
+            match result.next_after {
+                Some(anchor) => {
+                    assert!(anchor.sort_value.is_some(), "锚点带排序值");
+                    after = Some(anchor);
+                }
+                None => break,
+            }
+        }
+        let offset = match order {
+            SortOrder::Asc => &ascending,
+            SortOrder::Desc => &descending,
+        };
+        assert_eq!(&walked, offset, "cursor 逐页走完 = offset 同序({order:?})");
+    }
+
+    let id_only = PageParams::Cursor {
+        after: Some(CursorAnchor::new(seeded[0].1)),
+        limit: 2,
+    };
+    assert!(matches!(
+        reader
+            .query_accounts(&filter, IndexSort::UpdatedAt, SortOrder::Desc, &id_only)
+            .await,
+        Err(AppError::BadRequest(_))
+    ));
+    assert!(matches!(
+        reader
+            .query_accounts(&filter, IndexSort::AddedAt, SortOrder::Desc, &BIG_PAGE)
+            .await,
+        Err(AppError::Validation(_))
+    ));
+    assert!(matches!(
+        reader
+            .query(
+                fresh_tenant(),
+                &filter,
+                IndexSort::UpdatedAt,
+                SortOrder::Desc,
+                &BIG_PAGE
+            )
+            .await,
+        Err(AppError::Validation(_))
+    ));
+}
+
+/// 成员列表按加入时间(`IndexSort::AddedAt`):口径同 [`accounts_sort_by_updated_at`];没来过 `member_added` 的行
+/// (只来过别的成员事件)加入时间为空,排最后。重新加入(移出后再加回)刷新加入时间。
+async fn members_sort_by_added_at(repo: &dyn SearchIndexRepo, reader: &dyn SearchIndexRepo) {
+    let tenant = fresh_tenant();
+    let tag = Uuid::now_v7().simple().to_string();
+    let base = OffsetDateTime::from_unix_timestamp(1_767_225_600).expect("有效时间戳");
+    let joined = [
+        Some(base + Duration::hours(5)),
+        Some(base),
+        Some(base + Duration::hours(5)),
+        Some(base + Duration::days(2)),
+        None,
+    ];
+    let mut seeded = Vec::new();
+    for (index, value) in joined.into_iter().enumerate() {
+        let id = Uuid::now_v7();
+        repo.apply_user_created(
+            AccountCreated {
+                user_id: id,
+                username: &format!("join-{index}-{tag}"),
+                email: None,
+                email_verified: false,
+                roles: &[],
+                created_at: base - Duration::days(10),
+            },
+            1,
+        )
+        .await
+        .unwrap();
+        match value {
+            Some(added_at) => repo
+                .apply_member_added(tenant, id, "active", &[], added_at, 2)
+                .await
+                .unwrap(),
+            None => repo
+                .apply_member_roles_set(tenant, id, &["user".to_owned()], 2)
+                .await
+                .unwrap(),
+        }
+        seeded.push((value, id));
+    }
+    let filter = IndexQuery::default();
+    let offset_ids = |order: SortOrder| async move {
+        let result = reader
+            .query(
+                tenant,
+                &IndexQuery::default(),
+                IndexSort::AddedAt,
+                order,
+                &BIG_PAGE,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.total, Some(5));
+        page_ids(&result.rows, |row| row.user_id)
+    };
+    let ascending = offset_ids(SortOrder::Asc).await;
+    let descending = offset_ids(SortOrder::Desc).await;
+    assert_eq!(ascending, expected_order(seeded.clone(), SortOrder::Asc));
+    assert_eq!(descending, expected_order(seeded.clone(), SortOrder::Desc));
+    let mut reversed = descending[..4].to_vec();
+    reversed.reverse();
+    assert_eq!(
+        ascending[..4].to_vec(),
+        reversed,
+        "有值的部分:正序 = 倒序反过来"
+    );
+    assert_eq!(
+        (ascending[4], descending[4]),
+        (seeded[4].1, seeded[4].1),
+        "空值两个方向都在最后"
+    );
+
+    for order in [SortOrder::Asc, SortOrder::Desc] {
+        let mut walked = Vec::new();
+        let mut after = None;
+        for _ in 0..10 {
+            let result = reader
+                .query(
+                    tenant,
+                    &filter,
+                    IndexSort::AddedAt,
+                    order,
+                    &PageParams::Cursor { after, limit: 2 },
+                )
+                .await
+                .unwrap();
+            walked.extend(page_ids(&result.rows, |row| row.user_id));
+            match result.next_after {
+                Some(anchor) => after = Some(anchor),
+                None => break,
+            }
+        }
+        let offset = match order {
+            SortOrder::Asc => &ascending,
+            SortOrder::Desc => &descending,
+        };
+        assert_eq!(&walked, offset, "cursor 逐页走完 = offset 同序({order:?})");
+    }
+
+    // 移出后再加回 = 新的加入:加入时间刷新,排到最前(倒序)。
+    let (_, earliest) = seeded[1];
+    let rejoined = base + Duration::days(9);
+    repo.apply_member_removed(tenant, earliest, 3)
+        .await
+        .unwrap();
+    repo.apply_member_added(tenant, earliest, "active", &[], rejoined, 4)
+        .await
+        .unwrap();
+    let first = reader
+        .query(
+            tenant,
+            &filter,
+            IndexSort::AddedAt,
+            SortOrder::Desc,
+            &BIG_PAGE,
+        )
+        .await
+        .unwrap()
+        .rows
+        .remove(0);
+    assert_eq!((first.user_id, first.added_at), (earliest, Some(rejoined)));
+}
+
 // ── 入口 1:内存(零 DB,默认 cargo test 就编译+跑)──
+#[tokio::test]
+async fn memory_accounts_sort_by_updated_at() {
+    use baserust::features::search::InMemorySearchIndexRepo;
+    let repo = InMemorySearchIndexRepo::new();
+    accounts_sort_by_updated_at(&repo, &repo).await;
+}
+
+#[tokio::test]
+async fn memory_members_sort_by_added_at() {
+    use baserust::features::search::InMemorySearchIndexRepo;
+    let repo = InMemorySearchIndexRepo::new();
+    members_sort_by_added_at(&repo, &repo).await;
+}
+
 #[tokio::test]
 async fn memory_satisfies_search_index_contract() {
     use baserust::features::search::InMemorySearchIndexRepo;
@@ -1385,8 +1784,8 @@ async fn memory_profile_update_refreshes_all_tenant_rows() {
 #[cfg(feature = "pg-conformance")]
 mod pg {
     use super::{
-        accounts_list_is_global, member_index_scoped_by_tenant,
-        profile_update_refreshes_all_tenant_rows, search_index_contract,
+        accounts_list_is_global, accounts_sort_by_updated_at, member_index_scoped_by_tenant,
+        members_sort_by_added_at, profile_update_refreshes_all_tenant_rows, search_index_contract,
         search_index_query_contract,
     };
     use baserust::features::search::PgSearchIndexRepo;
@@ -1459,6 +1858,28 @@ mod pg {
         assert!(result.is_err(), "运行时账号不该能写 account_index");
     }
 
+    /// 账号更新时间排序:system 写、运行时账号读。
+    #[tokio::test]
+    async fn pg_accounts_sort_by_updated_at() {
+        let (system, runtime) = connect().await;
+        accounts_sort_by_updated_at(
+            &PgSearchIndexRepo::new(system),
+            &PgSearchIndexRepo::new(runtime),
+        )
+        .await;
+    }
+
+    /// 加入时间排序:system 写、运行时账号在租户事务里读(RLS 生效)。
+    #[tokio::test]
+    async fn pg_members_sort_by_added_at() {
+        let (system, runtime) = connect().await;
+        members_sort_by_added_at(
+            &PgSearchIndexRepo::new(system),
+            &PgSearchIndexRepo::new(runtime),
+        )
+        .await;
+    }
+
     #[tokio::test]
     async fn pg_member_index_scoped_by_tenant() {
         let (system, runtime) = connect().await;
@@ -1488,7 +1909,7 @@ mod pg {
         let tenant = super::fresh_tenant();
         let user_id = Uuid::now_v7();
         use baserust::features::search::SearchIndexRepo;
-        repo.apply_member_added(tenant, user_id, "active", &[], 1)
+        repo.apply_member_added(tenant, user_id, "active", &[], super::joined_at(), 1)
             .await
             .unwrap();
         let seen_by_system: i64 =

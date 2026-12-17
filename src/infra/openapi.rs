@@ -16,6 +16,7 @@ use utoipa::{Modify, OpenApi};
 use utoipa_scalar::{Scalar, Servable};
 
 use crate::app::app_state::AppState;
+use crate::features::tenants::adapters::http::dto::MemberSortField;
 use crate::features::users::adapters::http::dto::UserSortField;
 use crate::features::widget::adapters::http::dto::WidgetSortField;
 use crate::infra::http::error::ApiError;
@@ -36,7 +37,7 @@ use crate::kernel::authorization::{self, Permission};
     // IntoParams 字段用的 ToSchema 枚举不会被收集(utoipa#1388)—— 必须在此显式声明,否则 spec 出悬空 $ref。
     // 下面三个**只**出现在 query 参数里,无响应体承载;有响应体承载的(如 RoleName ← AdminUserView.roles)
     // 会被传递收集,登记反而冗余。加错/漏加由 `no_dangling_schema_refs` 兜。
-    components(schemas(SortOrder, WidgetSortField, UserSortField)),
+    components(schemas(SortOrder, WidgetSortField, UserSortField, MemberSortField)),
     modifiers(&SecurityAddon),
     tags(
         (name = "health", description = "健康检查"),

@@ -21,6 +21,10 @@ pub struct AdminUserView {
     pub email_verified: bool,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
+    /// 账号最后一次被改的时刻(用户名 / 邮箱等账号字段;改密码、改角色不算)。列表走 search 投影时,
+    /// 升级前投影的老行在跑 `rebuild_search` 回填前为 null。
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub updated_at: Option<OffsetDateTime>,
     /// idm 角色名(全量;闭集,生成前端 union)。
     #[schema(value_type = Vec<RoleNameSchema>)]
     pub roles: Vec<RoleName>,
@@ -38,6 +42,7 @@ impl From<model::AdminUserView> for AdminUserView {
             email: view.email,
             email_verified: view.email_verified,
             created_at: view.created_at,
+            updated_at: view.updated_at,
             roles: view.roles,
             display_name: view.display_name,
             avatar_url: view.avatar_url,
@@ -141,6 +146,9 @@ pub enum UserSortField {
     Email,
     /// 仅投影路(search 索引)支持;回退路(无 search 后端)在 `list()` 以 422 拦截。
     DisplayName,
+    /// 账号更新时间(空值排最后)。offset 两条路都支持;cursor 分页(按「更新时间 + id」翻页,与 offset 同序)
+    /// 仅投影路支持,回退路 → 422。
+    UpdatedAt,
 }
 
 impl From<UserSortField> for model::UserSortField {
@@ -150,6 +158,7 @@ impl From<UserSortField> for model::UserSortField {
             UserSortField::Username => Self::Username,
             UserSortField::Email => Self::Email,
             UserSortField::DisplayName => Self::DisplayName,
+            UserSortField::UpdatedAt => Self::UpdatedAt,
         }
     }
 }

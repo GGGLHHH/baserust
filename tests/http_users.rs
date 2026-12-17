@@ -26,6 +26,7 @@ use idm::RoleScope;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use baserust::features::search::{AccountCreated, AccountUpdated, SearchIndexRepo};
 use baserust::kernel::authorization::{Permission, Policy, RoleName};
 use http_support::{
     ADMIN, Client, DEFAULT_TENANT, OWNER, PASSWORD, SUPERADMIN, TestServer, USER, expect,
@@ -33,6 +34,10 @@ use http_support::{
 };
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
+use std::time::Duration as StdDuration;
+use time::format_description::well_known::Rfc3339;
+use time::{Duration as TimeDuration, OffsetDateTime};
+use tokio::time::sleep;
 use uuid::Uuid;
 
 const USERS: &str = "/api/v1/admin/auth/users";
@@ -855,6 +860,205 @@ async fn list_cursor_pagination_walks_all() {
     let page = list(&owner, &format!("cursor={next}&size=3&role=platform_admin")).await;
     assert_eq!(usernames(&page).len(), 1);
     assert_eq!(page["page_info"]["has_more"], false);
+}
+
+/// RFC 3339 时间串 → 时刻(响应里的 `created_at` / `updated_at`)。
+fn instant(value: &Value) -> OffsetDateTime {
+    OffsetDateTime::parse(
+        value
+            .as_str()
+            .unwrap_or_else(|| panic!("不是时间串: {value}")),
+        &Rfc3339,
+    )
+    .unwrap()
+}
+
+/// 按账号更新时间排(内存模式没接 search = idm 直查,只能 offset):新建时 `updated_at` = `created_at`;
+/// 改信息刷新它、改角色不刷新;改过的账号倒序排最前、正序排最后,正序 = 倒序反过来;
+/// cursor + `sort_by=updated_at` 没接投影 → 422;账号列表没有 `added_at` 这个排序 → 400。
+#[tokio::test]
+async fn list_sort_by_updated_at() {
+    let (_server, owner) = start().await;
+    let amy = create_id(&owner, "amy", &[]).await;
+    let zed = create_id(&owner, "zed", &[]).await;
+    let created = expect_json(owner.get(&user_url(&amy)).await, StatusCode::OK).await;
+    assert_eq!(
+        instant(&created["updated_at"]),
+        instant(&created["created_at"]),
+        "新建时更新时间 = 创建时间: {created}"
+    );
+
+    sleep(StdDuration::from_millis(5)).await;
+    let renamed = expect_json(
+        owner
+            .put_json(
+                &user_url(&amy),
+                &json!({ "username": "amy2", "email": null }),
+            )
+            .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert!(
+        instant(&renamed["updated_at"]) > instant(&created["updated_at"]),
+        "改信息刷新更新时间: {renamed}"
+    );
+
+    // 改平台角色不算账号更新
+    let before = expect_json(owner.get(&user_url(&zed)).await, StatusCode::OK).await;
+    let ids = role_ids(&owner, &["platform_admin"]).await;
+    expect(
+        owner
+            .put_json(
+                &format!("{}/roles", user_url(&zed)),
+                &json!({ "roles": ids }),
+            )
+            .await,
+        StatusCode::OK,
+    )
+    .await;
+    let after = expect_json(owner.get(&user_url(&zed)).await, StatusCode::OK).await;
+    assert_eq!(
+        after["updated_at"], before["updated_at"],
+        "改角色不刷新更新时间"
+    );
+
+    let descending = usernames(&list(&owner, "sort_by=updated_at&order=desc").await);
+    assert_eq!(descending[0], "amy2", "{descending:?}");
+    let page = list(&owner, "sort_by=updated_at&order=desc").await;
+    assert!(
+        page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["updated_at"].is_string()),
+        "列表项带 updated_at: {page}"
+    );
+    let mut ascending = usernames(&list(&owner, "sort_by=updated_at&order=asc").await);
+    assert_eq!(ascending.last().map(String::as_str), Some("amy2"));
+    ascending.reverse();
+    assert_eq!(ascending, descending, "正序 = 倒序反过来");
+
+    expect_error(
+        owner
+            .get(&format!("{USERS}?cursor=&sort_by=updated_at"))
+            .await,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "validation",
+    )
+    .await;
+    expect_error(
+        owner.get(&format!("{USERS}?sort_by=added_at")).await,
+        StatusCode::BAD_REQUEST,
+        "bad_request",
+    )
+    .await;
+}
+
+/// 接了 search 投影(账号目录):按账号更新时间 offset 两个方向(有值部分互为反序,还没回填的老行两个方向都排最后、
+/// `updated_at` 为 null),cursor 逐页走完 = offset 同序;默认排序发出的 cursor(只有 id)拿来翻它 → 400。
+#[tokio::test]
+async fn list_sort_by_updated_at_over_projection() {
+    let (server, index) = TestServer::start_with_search_index().await;
+    let owner = server.login_admin(OWNER, PASSWORD).await;
+    let base = OffsetDateTime::from_unix_timestamp(1_767_225_600).unwrap();
+    // (用户名, 更新时间):b / c 同一时刻(id 兜底),e 还没回填。
+    let accounts = [
+        ("acct-a", Some(base + TimeDuration::days(2))),
+        ("acct-b", Some(base + TimeDuration::hours(1))),
+        ("acct-c", Some(base + TimeDuration::hours(1))),
+        ("acct-d", Some(base)),
+        ("acct-e", None),
+    ];
+    for (username, updated_at) in accounts {
+        let id = Uuid::now_v7();
+        index
+            .apply_user_created(
+                AccountCreated {
+                    user_id: id,
+                    username,
+                    email: None,
+                    email_verified: false,
+                    roles: &[],
+                    created_at: base - TimeDuration::days(30),
+                },
+                1,
+            )
+            .await
+            .unwrap();
+        match updated_at {
+            Some(updated_at) => index
+                .apply_user_updated(
+                    AccountUpdated {
+                        user_id: id,
+                        username,
+                        email: None,
+                        email_verified: false,
+                        updated_at,
+                    },
+                    2,
+                )
+                .await
+                .unwrap(),
+            // 迁移 0005 之前投影的老行:账号更新时间是空的(rebuild_search 回填前)。
+            None => {
+                let mut row = index.get_account(id).await.unwrap().unwrap();
+                row.account_updated_at = None;
+                index.rebuild_account(row).await.unwrap();
+            }
+        }
+    }
+    // b / c 同值:按 id 兜底(倒序 id 大的在前;c 的 v7 id 更大)。
+    let descending = usernames(&list(&owner, "sort_by=updated_at&order=desc").await);
+    assert_eq!(
+        descending,
+        vec!["acct-a", "acct-c", "acct-b", "acct-d", "acct-e"]
+    );
+    let ascending = usernames(&list(&owner, "sort_by=updated_at&order=asc").await);
+    assert_eq!(
+        ascending,
+        vec!["acct-d", "acct-b", "acct-c", "acct-a", "acct-e"]
+    );
+    let page = list(&owner, "sort_by=updated_at&order=asc").await;
+    assert_eq!(
+        instant(&page["items"][0]["updated_at"]),
+        base,
+        "带出账号更新时间: {page}"
+    );
+    assert_eq!(page["items"][4]["updated_at"], Value::Null, "{page}");
+
+    for (order, offset) in [("desc", &descending), ("asc", &ascending)] {
+        let mut walked = Vec::new();
+        let mut cursor = String::new();
+        for _ in 0..10 {
+            let page = list(
+                &owner,
+                &format!("cursor={cursor}&size=2&sort_by=updated_at&order={order}"),
+            )
+            .await;
+            assert_eq!(page["page_info"]["mode"], "cursor", "{page}");
+            walked.extend(usernames(&page));
+            match page["page_info"]["next_cursor"].as_str() {
+                Some(next) => cursor = next.to_owned(),
+                None => break,
+            }
+        }
+        assert_eq!(&walked, offset, "cursor 逐页走完 = offset 同序({order})");
+    }
+
+    let default_page = list(&owner, "cursor=&size=2").await;
+    let id_only = default_page["page_info"]["next_cursor"]
+        .as_str()
+        .expect("默认排序还有下一页")
+        .to_owned();
+    expect_error(
+        owner
+            .get(&format!("{USERS}?cursor={id_only}&sort_by=updated_at"))
+            .await,
+        StatusCode::BAD_REQUEST,
+        "bad_request",
+    )
+    .await;
 }
 
 /// 分页参数冲突 / 非法:cursor + 非默认排序 → 422;page + cursor → 422;坏 cursor → 400。

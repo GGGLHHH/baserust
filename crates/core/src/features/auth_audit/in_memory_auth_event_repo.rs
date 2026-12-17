@@ -14,7 +14,7 @@ use crate::features::auth_audit::model::{
     NewAuthEvent, ReasonCount, StatBucket, TypeCount,
 };
 use crate::kernel::app_error::AppError;
-use crate::kernel::pagination::{OffsetPosition, Page, PageParams};
+use crate::kernel::pagination::{CursorAnchor, OffsetPosition, Page, PageParams};
 use crate::kernel::time_range::TimeRange;
 
 /// 认证事件仓储的内存实现(脚手架默认 / 测试替身)。只追加,保留期 job 删旧行。
@@ -150,13 +150,13 @@ impl AuthEventRepo for InMemoryAuthEventRepo {
                 // keyset 恒按 id DESC(v7 id 即创建序倒序);id < after 配 ORDER BY id DESC(parity 于 PG)。
                 let mut rows: Vec<AuthEventRow> = out
                     .into_iter()
-                    .filter(|r| after.is_none_or(|a| r.id < a))
+                    .filter(|r| after.is_none_or(|anchor| r.id < anchor.id))
                     .take(limit as usize + 1)
                     .collect();
                 let has_more = rows.len() as u64 > limit;
                 let next = if has_more {
                     rows.truncate(limit as usize);
-                    rows.last().map(|r| r.id)
+                    rows.last().map(|r| CursorAnchor::new(r.id))
                 } else {
                     None
                 };

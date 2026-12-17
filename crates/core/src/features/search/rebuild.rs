@@ -1,6 +1,7 @@
 //! 全量回填/重建(bootstrap + 漂移恢复)——从**当前状态**(idm `UserRepo::list` / `TenantRepo::list` /
 //! `MemberRepo::list_by_tenant` + profile 显示名)灌注账号目录 `account_index` 与租户成员索引
-//! `admin_user_index`(**一个成员关系一行**),而非从事件流。用途两个:
+//! `admin_user_index`(**一个成员关系一行**),而非从事件流。账号更新时间取 idm `updated_at`、加入时间取
+//! `Membership.added_at`(迁移 0005 加的这两列只有它能回填:源在 idm 库,迁移读不到)。用途两个:
 //! 1) bootstrap:项目上线前已存在的用户(早于事件投影接线)需要一次性建索引;
 //! 2) 漂移恢复:projector 挂了 / 消息丢失后,用它把读模型拉回与源真相一致 —— **双向**:
 //!    存活用户 upsert 覆写(修"索引说已删、源里还活着"),快照外的残留行扫成已删
@@ -137,6 +138,7 @@ async fn rebuild_accounts(
                     display_name,
                     roles: row.roles,
                     created_at: Some(row.created_at),
+                    account_updated_at: Some(row.updated_at),
                     deleted: false,
                     idm_sequence: Some(watermarks.idm),
                     profile_sequence: Some(watermarks.app),
@@ -215,6 +217,7 @@ async fn rebuild_members(
                             profile_sequence: Some(watermarks.app),
                             roles: membership.roles,
                             status: Some(membership.status.as_str().to_owned()),
+                            added_at: Some(membership.added_at),
                             removed: false,
                             member_sequence: Some(watermarks.idm),
                         })

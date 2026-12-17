@@ -9,6 +9,8 @@
 //!   `tenant_id = $1`),RLS 是第二道防线。
 //! - `query`(某租户成员列表)/ `query_accounts`(平台账号列表,账号目录)动态 filter / 排序 / 分页走 sea-query,
 //!   两表共用一套构造(`run_query`);其余是固定 SQL。
+//! - 两张表上的 `updated_at` 是**投影写入时刻**;账号的更新时间是账号目录的 `account_updated_at`,成员的加入时间是
+//!   成员索引的 `added_at`(迁移 0005)。
 
 use async_trait::async_trait;
 use sea_query::extension::postgres::PgBinOper;
@@ -72,6 +74,7 @@ struct AccountRecord {
     display_name: Option<String>,
     roles: Vec<String>,
     created_at: Option<OffsetDateTime>,
+    account_updated_at: Option<OffsetDateTime>,
     deleted: bool,
     idm_seq: Option<i64>,
     profile_seq: Option<i64>,
@@ -87,6 +90,7 @@ impl From<AccountRecord> for AccountIndexRow {
             display_name: record.display_name,
             roles: record.roles,
             created_at: record.created_at,
+            account_updated_at: record.account_updated_at,
             deleted: record.deleted,
             idm_sequence: record.idm_seq,
             profile_sequence: record.profile_seq,
@@ -109,6 +113,7 @@ struct MemberRecord {
     profile_seq: Option<i64>,
     roles: Vec<String>,
     status: Option<String>,
+    added_at: Option<OffsetDateTime>,
     removed: bool,
     member_seq: Option<i64>,
 }
@@ -132,6 +137,7 @@ impl TryFrom<MemberRecord> for AdminUserIndexRow {
             profile_sequence: record.profile_seq,
             roles: record.roles,
             status: record.status,
+            added_at: record.added_at,
             removed: record.removed,
             member_sequence: record.member_seq,
         })
@@ -155,10 +161,14 @@ enum AdminUserIndex {
     DisplayName,
     Roles,
     CreatedAt,
+    /// 账号目录独有:账号更新时间(`updated_at` 列是投影写入时刻,不是它)。
+    AccountUpdatedAt,
     Deleted,
     IdmSeq,
     ProfileSeq,
     Status,
+    /// 成员索引独有:加入该租户的时刻。
+    AddedAt,
     Removed,
     MemberSeq,
 }
@@ -185,7 +195,7 @@ impl Target {
 }
 
 /// 账号目录的列(列名与成员索引同名)。
-const ACCOUNT_QUERY_COLUMNS: [AdminUserIndex; 10] = [
+const ACCOUNT_QUERY_COLUMNS: [AdminUserIndex; 11] = [
     AdminUserIndex::UserId,
     AdminUserIndex::Username,
     AdminUserIndex::Email,
@@ -193,12 +203,13 @@ const ACCOUNT_QUERY_COLUMNS: [AdminUserIndex; 10] = [
     AdminUserIndex::DisplayName,
     AdminUserIndex::Roles,
     AdminUserIndex::CreatedAt,
+    AdminUserIndex::AccountUpdatedAt,
     AdminUserIndex::Deleted,
     AdminUserIndex::IdmSeq,
     AdminUserIndex::ProfileSeq,
 ];
 
-const QUERY_COLUMNS: [AdminUserIndex; 14] = [
+const QUERY_COLUMNS: [AdminUserIndex; 15] = [
     AdminUserIndex::TenantId,
     AdminUserIndex::UserId,
     AdminUserIndex::Username,
@@ -211,6 +222,7 @@ const QUERY_COLUMNS: [AdminUserIndex; 14] = [
     AdminUserIndex::IdmSeq,
     AdminUserIndex::ProfileSeq,
     AdminUserIndex::Status,
+    AdminUserIndex::AddedAt,
     AdminUserIndex::Removed,
     AdminUserIndex::MemberSeq,
 ];
@@ -306,7 +318,7 @@ fn apply_query_filters(query: &mut SelectStatement, filter: &IndexQuery) {
 }
 
 /// 排序主键表达式:字符串列加 `COLLATE "C"` 强制字节序,与内存 `str Ord` parity(否则 PG 按列
-/// collation 可能大小写混排漂移);`created_at` 是时间戳,无 collation。
+/// collation 可能大小写混排漂移);时间列无 collation。
 fn sort_expr(target: Target, sort: IndexSort) -> Expr {
     let collated =
         |column: &str| Expr::cust(format!(r#""{}"."{column}" COLLATE "C""#, target.table()));
@@ -315,12 +327,55 @@ fn sort_expr(target: Target, sort: IndexSort) -> Expr {
         IndexSort::Username => collated("username"),
         IndexSort::DisplayName => collated("display_name"),
         IndexSort::Email => collated("email"),
+        IndexSort::UpdatedAt => Expr::col(AdminUserIndex::AccountUpdatedAt),
+        IndexSort::AddedAt => Expr::col(AdminUserIndex::AddedAt),
+    }
+}
+
+/// 按「列 + user_id」keyset 翻页的键对应的列(`IndexSort::is_timestamp_keyset`);其余键 → `None`(按 user_id keyset)。
+/// `query` / `query_accounts` 已先挡掉查错表的键。
+fn timestamp_column(sort: IndexSort) -> Option<AdminUserIndex> {
+    match sort {
+        IndexSort::UpdatedAt => Some(AdminUserIndex::AccountUpdatedAt),
+        IndexSort::AddedAt => Some(AdminUserIndex::AddedAt),
+        IndexSort::CreatedAt | IndexSort::Username | IndexSort::DisplayName | IndexSort::Email => {
+            None
+        }
+    }
+}
+
+/// 时间列 keyset 的「越过锚点」条件,和 offset 的 `ORDER BY 列 <order> NULLS LAST, user_id <order>` 同序:
+/// 锚点有值 → `列` 越过它、或同值且 user_id 越过、或 `列` 为空(空值恒在最后);锚点为空 → 只剩空值里 user_id 越过的。
+fn timestamp_after(
+    column: AdminUserIndex,
+    order: SortOrder,
+    value: Option<OffsetDateTime>,
+    id: Uuid,
+) -> Cond {
+    let id_after = match order {
+        SortOrder::Asc => Expr::col(AdminUserIndex::UserId).gt(id),
+        SortOrder::Desc => Expr::col(AdminUserIndex::UserId).lt(id),
+    };
+    match value {
+        Some(value) => {
+            let value_after = match order {
+                SortOrder::Asc => Expr::col(column).gt(value),
+                SortOrder::Desc => Expr::col(column).lt(value),
+            };
+            Cond::any()
+                .add(value_after)
+                .add(Cond::all().add(Expr::col(column).eq(value)).add(id_after))
+                .add(Expr::col(column).is_null())
+        }
+        None => Cond::all().add(Expr::col(column).is_null()).add(id_after),
     }
 }
 
 /// 动态 filter + 排序 + 分页的执行(两张表共用;`connection` 由调用方给 —— 成员索引是租户事务,账号目录是池连接)。
-/// offset:按 `sort` 排(NULLS LAST)+ user_id 兜底,带 total 时同口径 COUNT;cursor:恒按 user_id keyset,
-/// 方向随 `order`(镜像 idm `PgUserRepo::list`;只有默认 created_at 排序时 handler 才放行 cursor),取 limit+1 判 has_more。
+/// offset:按 `sort` 排(NULLS LAST)+ user_id 兜底,带 total 时同口径 COUNT;cursor:时间 keyset 键
+/// (`UpdatedAt` / `AddedAt`)按「列 + user_id」keyset(和 offset 同一个 ORDER BY),其余键恒按 user_id keyset,
+/// 方向随 `order`(镜像 idm `PgUserRepo::list`;只有默认 created_at 排序时边界才放行 cursor),取 limit+1 判 has_more。
+/// `key` 取一行的 (user_id, 时间 keyset 列的值) 组下一页锚点。
 #[expect(
     clippy::too_many_arguments,
     reason = "查询参数逐个透传(两张表共用),拆参数结构体不值当"
@@ -333,7 +388,7 @@ async fn run_query<R>(
     sort: IndexSort,
     order: SortOrder,
     page: &PageParams,
-    key: fn(&R) -> Uuid,
+    key: fn(&R) -> (Uuid, Option<OffsetDateTime>),
 ) -> Result<IndexQueryResult<R>, AppError>
 where
     R: for<'r> FromRow<'r, PgRow> + Send + Unpin,
@@ -385,16 +440,33 @@ where
             })
         }
         PageParams::Cursor { after, limit } => {
-            if let Some(after) = after {
-                let condition = match order {
-                    SortOrder::Asc => Expr::col(AdminUserIndex::UserId).gt(*after),
-                    SortOrder::Desc => Expr::col(AdminUserIndex::UserId).lt(*after),
-                };
-                query.and_where(condition);
+            if let Some(column) = timestamp_column(sort) {
+                if let Some(anchor) = after {
+                    query.cond_where(timestamp_after(
+                        column,
+                        order,
+                        anchor.timestamp()?,
+                        anchor.id,
+                    ));
+                }
+                query
+                    .order_by_expr_with_nulls(
+                        Expr::col(column),
+                        direction.clone(),
+                        NullOrdering::Last,
+                    )
+                    .order_by(AdminUserIndex::UserId, direction);
+            } else {
+                if let Some(anchor) = after {
+                    let condition = match order {
+                        SortOrder::Asc => Expr::col(AdminUserIndex::UserId).gt(anchor.id),
+                        SortOrder::Desc => Expr::col(AdminUserIndex::UserId).lt(anchor.id),
+                    };
+                    query.and_where(condition);
+                }
+                query.order_by(AdminUserIndex::UserId, direction);
             }
-            query
-                .order_by(AdminUserIndex::UserId, direction)
-                .limit(*limit + 1);
+            query.limit(*limit + 1);
             let (sql, values) = query.build_sqlx(PostgresQueryBuilder);
             let mut rows: Vec<R> = sqlx::query_as_with(AssertSqlSafe(sql), values)
                 .fetch_all(&mut *connection)
@@ -403,7 +475,10 @@ where
             let has_more = rows.len() as u64 > *limit;
             let next_after = if has_more {
                 rows.truncate(*limit as usize);
-                rows.last().map(key)
+                rows.last().map(|row| {
+                    let (user_id, timestamp) = key(row);
+                    sort.next_anchor(user_id, timestamp)
+                })
             } else {
                 None
             };
@@ -417,37 +492,40 @@ where
 }
 
 const ACCOUNT_COLUMNS: &str = "user_id, username, email, email_verified, display_name, roles, created_at, \
-     deleted, idm_seq, profile_seq";
+     account_updated_at, deleted, idm_seq, profile_seq";
 const MEMBER_COLUMNS: &str = "tenant_id, user_id, username, email, email_verified, display_name, \
-     created_at, deleted, idm_seq, profile_seq, roles, status, removed, member_seq";
+     created_at, deleted, idm_seq, profile_seq, roles, status, added_at, removed, member_seq";
 
 /// 成员行时间戳(各 SQL 共用)。
 const NOW_UTC: &str = "(now() at time zone 'utc')";
 
 // ── 账号目录(account_index):守卫 upsert,同多租户之前的 admin_user_index ──
 
-/// `user.created`:idm 列一次填全(含 `deleted=false` 基线)+ `idm_seq`。
+/// `user.created`:idm 列一次填全(含 `deleted=false` 基线;账号更新时间 = 建号时刻)+ `idm_seq`。
 const ACCOUNT_USER_CREATED_SQL: &str = "insert into account_index \
-     (user_id, username, email, email_verified, roles, created_at, deleted, idm_seq) \
-     values ($1, $2, $3, $4, $5, $6, false, $7) \
+     (user_id, username, email, email_verified, roles, created_at, account_updated_at, deleted, idm_seq) \
+     values ($1, $2, $3, $4, $5, $6, $6, false, $7) \
      on conflict (user_id) do update set \
        username = excluded.username, \
        email = excluded.email, \
        email_verified = excluded.email_verified, \
        roles = excluded.roles, \
        created_at = excluded.created_at, \
+       account_updated_at = excluded.account_updated_at, \
        deleted = false, \
        idm_seq = excluded.idm_seq, \
        updated_at = (now() at time zone 'utc') \
      where account_index.idm_seq is null or account_index.idm_seq < excluded.idm_seq";
 
-/// `user.updated`:只动 username/email/email_verified + `idm_seq`(**不碰** roles/created_at/deleted)。
+/// `user.updated`:只动 username/email/email_verified/account_updated_at + `idm_seq`
+/// (**不碰** roles/created_at/deleted)。
 const ACCOUNT_USER_UPDATED_SQL: &str = "insert into account_index \
-     (user_id, username, email, email_verified, idm_seq) \
-     values ($1, $2, $3, $4, $5) \
+     (user_id, username, email, email_verified, idm_seq, account_updated_at) \
+     values ($1, $2, $3, $4, $5, $6) \
      on conflict (user_id) do update set \
        username = excluded.username, email = excluded.email, \
        email_verified = excluded.email_verified, idm_seq = excluded.idm_seq, \
+       account_updated_at = excluded.account_updated_at, \
        updated_at = (now() at time zone 'utc') \
      where account_index.idm_seq is null or account_index.idm_seq < excluded.idm_seq";
 
@@ -478,8 +556,8 @@ const ACCOUNT_PROFILE_UPDATED_SQL: &str = "insert into account_index (user_id, d
 /// 重建 bin 用:全列 upsert,**无 WHERE 守卫**——无条件覆写(快照重建语义,非事件回放)。
 const ACCOUNT_REBUILD_SQL: &str = "insert into account_index \
      (user_id, username, email, email_verified, display_name, roles, created_at, deleted, \
-      idm_seq, profile_seq) \
-     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+      idm_seq, profile_seq, account_updated_at) \
+     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
      on conflict (user_id) do update set \
        username = excluded.username, \
        email = excluded.email, \
@@ -487,6 +565,7 @@ const ACCOUNT_REBUILD_SQL: &str = "insert into account_index \
        display_name = excluded.display_name, \
        roles = excluded.roles, \
        created_at = excluded.created_at, \
+       account_updated_at = excluded.account_updated_at, \
        deleted = excluded.deleted, \
        idm_seq = excluded.idm_seq, \
        profile_seq = excluded.profile_seq, \
@@ -518,7 +597,7 @@ const MEMBERS_PROFILE_UPDATED_SQL: &str = "update admin_user_index set \
 /// 新成员行的账号列(从账号目录抄),拼在各成员 SQL 的 select 里。参数 $1 = tenant_id、$2 = user_id。
 const MEMBER_INSERT_HEAD: &str = "insert into admin_user_index \
      (tenant_id, user_id, username, email, email_verified, display_name, created_at, deleted, \
-      idm_seq, profile_seq, status, roles, removed, member_seq) \
+      idm_seq, profile_seq, status, roles, added_at, removed, member_seq) \
      select $1, $2, a.username, a.email, coalesce(a.email_verified, false), a.display_name, \
       a.created_at, coalesce(a.deleted, false), a.idm_seq, a.profile_seq, ";
 const MEMBER_INSERT_TAIL: &str = " from (select 1) one left join account_index a on a.user_id = $2 \
@@ -526,7 +605,7 @@ const MEMBER_INSERT_TAIL: &str = " from (select 1) one left join account_index a
 const MEMBER_GUARD: &str = " where admin_user_index.member_seq is null \
      or admin_user_index.member_seq < excluded.member_seq";
 
-/// 拼一条成员事件 SQL:`values` = status, roles, removed, member_seq 四列的取值表达式;`set` = 冲突时
+/// 拼一条成员事件 SQL:`values` = status, roles, added_at, removed, member_seq 五列的取值表达式;`set` = 冲突时
 /// 只改的那几列(本事件拥有的列)。
 fn member_sql(values: &str, set: &str) -> String {
     format!(
@@ -538,15 +617,16 @@ fn member_sql(values: &str, set: &str) -> String {
 /// 重建 bin 用:成员行全列 upsert,无守卫。
 const MEMBER_REBUILD_SQL: &str = "insert into admin_user_index \
      (tenant_id, user_id, username, email, email_verified, display_name, created_at, deleted, \
-      idm_seq, profile_seq, roles, status, removed, member_seq) \
-     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
+      idm_seq, profile_seq, roles, status, removed, member_seq, added_at) \
+     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) \
      on conflict (tenant_id, user_id) do update set \
        username = excluded.username, email = excluded.email, \
        email_verified = excluded.email_verified, display_name = excluded.display_name, \
        created_at = excluded.created_at, deleted = excluded.deleted, \
        idm_seq = excluded.idm_seq, profile_seq = excluded.profile_seq, \
        roles = excluded.roles, status = excluded.status, removed = excluded.removed, \
-       member_seq = excluded.member_seq, updated_at = (now() at time zone 'utc')";
+       member_seq = excluded.member_seq, added_at = excluded.added_at, \
+       updated_at = (now() at time zone 'utc')";
 
 /// `tenant.deleted`:该租户全部成员行标记移出(水位落后的行)。
 const TENANT_DELETED_SQL: &str = "update admin_user_index set \
@@ -605,19 +685,29 @@ impl SearchIndexRepo for PgSearchIndexRepo {
             username,
             email,
             email_verified,
+            updated_at,
         } = account;
         let mut transaction = self.begin_transaction().await?;
-        for sql in [ACCOUNT_USER_UPDATED_SQL, MEMBERS_USER_UPDATED_SQL] {
-            sqlx::query(sql)
-                .bind(user_id)
-                .bind(username)
-                .bind(email)
-                .bind(email_verified)
-                .bind(sequence)
-                .execute(&mut *transaction)
-                .await
-                .map_err(internal)?;
-        }
+        // 账号更新时间只在账号目录(成员行不存它),两条 SQL 的参数个数不同,分开绑。
+        sqlx::query(ACCOUNT_USER_UPDATED_SQL)
+            .bind(user_id)
+            .bind(username)
+            .bind(email)
+            .bind(email_verified)
+            .bind(sequence)
+            .bind(updated_at)
+            .execute(&mut *transaction)
+            .await
+            .map_err(internal)?;
+        sqlx::query(MEMBERS_USER_UPDATED_SQL)
+            .bind(user_id)
+            .bind(username)
+            .bind(email)
+            .bind(email_verified)
+            .bind(sequence)
+            .execute(&mut *transaction)
+            .await
+            .map_err(internal)?;
         transaction.commit().await.map_err(internal)
     }
 
@@ -680,11 +770,13 @@ impl SearchIndexRepo for PgSearchIndexRepo {
         user_id: Uuid,
         status: &str,
         roles: &[String],
+        added_at: OffsetDateTime,
         sequence: i64,
     ) -> Result<(), AppError> {
         let sql = member_sql(
-            "$3, $4, false, $5",
-            "status = excluded.status, roles = excluded.roles, removed = false",
+            "$3, $4, $5, false, $6",
+            "status = excluded.status, roles = excluded.roles, added_at = excluded.added_at, \
+             removed = false",
         );
         let mut transaction = self.tenant_transaction(tenant).await?;
         sqlx::query(AssertSqlSafe(sql))
@@ -692,6 +784,7 @@ impl SearchIndexRepo for PgSearchIndexRepo {
             .bind(user_id)
             .bind(status)
             .bind(roles)
+            .bind(added_at)
             .bind(sequence)
             .execute(&mut *transaction)
             .await
@@ -707,7 +800,7 @@ impl SearchIndexRepo for PgSearchIndexRepo {
         status: &str,
         sequence: i64,
     ) -> Result<(), AppError> {
-        let sql = member_sql("$3, '{}', false, $4", "status = excluded.status");
+        let sql = member_sql("$3, '{}', null, false, $4", "status = excluded.status");
         let mut transaction = self.tenant_transaction(tenant).await?;
         sqlx::query(AssertSqlSafe(sql))
             .bind(tenant.as_uuid())
@@ -728,7 +821,7 @@ impl SearchIndexRepo for PgSearchIndexRepo {
         roles: &[String],
         sequence: i64,
     ) -> Result<(), AppError> {
-        let sql = member_sql("null, $3, false, $4", "roles = excluded.roles");
+        let sql = member_sql("null, $3, null, false, $4", "roles = excluded.roles");
         let mut transaction = self.tenant_transaction(tenant).await?;
         sqlx::query(AssertSqlSafe(sql))
             .bind(tenant.as_uuid())
@@ -748,7 +841,7 @@ impl SearchIndexRepo for PgSearchIndexRepo {
         user_id: Uuid,
         sequence: i64,
     ) -> Result<(), AppError> {
-        let sql = member_sql("null, '{}', true, $3", "removed = true");
+        let sql = member_sql("null, '{}', null, true, $3", "removed = true");
         let mut transaction = self.tenant_transaction(tenant).await?;
         sqlx::query(AssertSqlSafe(sql))
             .bind(tenant.as_uuid())
@@ -786,6 +879,7 @@ impl SearchIndexRepo for PgSearchIndexRepo {
             .bind(row.deleted)
             .bind(row.idm_sequence)
             .bind(row.profile_sequence)
+            .bind(row.account_updated_at)
             .execute(&self.pool)
             .await
             .map_err(internal)?;
@@ -810,6 +904,7 @@ impl SearchIndexRepo for PgSearchIndexRepo {
             .bind(row.status)
             .bind(row.removed)
             .bind(row.member_sequence)
+            .bind(row.added_at)
             .execute(&mut *transaction)
             .await
             .map_err(internal)?;
@@ -857,6 +952,7 @@ impl SearchIndexRepo for PgSearchIndexRepo {
         order: SortOrder,
         page: &PageParams,
     ) -> Result<IndexQueryResult, AppError> {
+        sort.ensure_member_sort()?;
         // 读在租户事务里(运行时账号受 RLS 约束,只看得见本租户);SQL 里也写了 tenant_id = $1。
         let mut transaction = self.tenant_transaction(tenant).await?;
         let raw: IndexQueryResult<MemberRecord> = run_query(
@@ -867,7 +963,7 @@ impl SearchIndexRepo for PgSearchIndexRepo {
             sort,
             order,
             page,
-            |record: &MemberRecord| record.user_id,
+            |record: &MemberRecord| (record.user_id, record.added_at),
         )
         .await?;
         transaction.commit().await.map_err(internal)?;
@@ -886,6 +982,7 @@ impl SearchIndexRepo for PgSearchIndexRepo {
         order: SortOrder,
         page: &PageParams,
     ) -> Result<IndexQueryResult<AccountIndexRow>, AppError> {
+        sort.ensure_account_sort()?;
         // 账号目录是全局表(不开 RLS),运行时池直接读。
         let mut connection = self.pool.acquire().await.map_err(internal)?;
         let raw: IndexQueryResult<AccountRecord> = run_query(
@@ -896,7 +993,7 @@ impl SearchIndexRepo for PgSearchIndexRepo {
             sort,
             order,
             page,
-            |record: &AccountRecord| record.user_id,
+            |record: &AccountRecord| (record.user_id, record.account_updated_at),
         )
         .await?;
         Ok(IndexQueryResult {

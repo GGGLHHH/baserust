@@ -20,7 +20,7 @@ use crate::features::search::model::{
 };
 use crate::features::search::search_index_repo::SearchIndexRepo;
 use crate::kernel::app_error::AppError;
-use crate::kernel::pagination::PageParams;
+use crate::kernel::pagination::{CursorAnchor, PageParams};
 use crate::kernel::sort_order::SortOrder;
 use crate::kernel::tenant_id::TenantId;
 
@@ -57,6 +57,7 @@ fn empty_account(user_id: Uuid) -> AccountIndexRow {
         display_name: None,
         roles: Vec::new(),
         created_at: None,
+        account_updated_at: None,
         deleted: false,
         idm_sequence: None,
         profile_sequence: None,
@@ -176,6 +177,7 @@ impl SearchIndexRepo for InMemorySearchIndexRepo {
                 account_row.email_verified = email_verified;
                 account_row.roles = roles.to_vec();
                 account_row.created_at = Some(created_at);
+                account_row.account_updated_at = Some(created_at);
                 account_row.deleted = false;
             },
             |member_row| {
@@ -199,6 +201,7 @@ impl SearchIndexRepo for InMemorySearchIndexRepo {
             username,
             email,
             email_verified,
+            updated_at,
         } = account;
         self.lock().apply_idm(
             user_id,
@@ -207,6 +210,7 @@ impl SearchIndexRepo for InMemorySearchIndexRepo {
                 account_row.username = Some(username.to_owned());
                 account_row.email = email.map(str::to_owned);
                 account_row.email_verified = email_verified;
+                account_row.account_updated_at = Some(updated_at);
             },
             |member_row| {
                 member_row.username = Some(username.to_owned());
@@ -277,12 +281,14 @@ impl SearchIndexRepo for InMemorySearchIndexRepo {
         user_id: Uuid,
         status: &str,
         roles: &[String],
+        added_at: OffsetDateTime,
         sequence: i64,
     ) -> Result<(), AppError> {
         self.lock()
             .apply_member(tenant, user_id, sequence, |member_row| {
                 member_row.status = Some(status.to_owned());
                 member_row.roles = roles.to_vec();
+                member_row.added_at = Some(added_at);
                 member_row.removed = false;
             });
         Ok(())
@@ -372,6 +378,7 @@ impl SearchIndexRepo for InMemorySearchIndexRepo {
         order: SortOrder,
         page: &PageParams,
     ) -> Result<IndexQueryResult, AppError> {
+        sort.ensure_member_sort()?;
         // 只看本租户(内存实现没有 RLS,参数是唯一防线);已移出的成员永不出现。
         let candidates: Vec<AdminUserIndexRow> = self
             .lock()
@@ -380,7 +387,7 @@ impl SearchIndexRepo for InMemorySearchIndexRepo {
             .filter(|row| row.tenant_id == tenant && !row.removed)
             .cloned()
             .collect();
-        Ok(run_query(candidates, filter, sort, order, page))
+        run_query(candidates, filter, sort, order, page)
     }
 
     async fn query_accounts(
@@ -390,8 +397,9 @@ impl SearchIndexRepo for InMemorySearchIndexRepo {
         order: SortOrder,
         page: &PageParams,
     ) -> Result<IndexQueryResult<AccountIndexRow>, AppError> {
+        sort.ensure_account_sort()?;
         let candidates: Vec<AccountIndexRow> = self.lock().accounts.values().cloned().collect();
-        Ok(run_query(candidates, filter, sort, order, page))
+        run_query(candidates, filter, sort, order, page)
     }
 }
 
@@ -405,6 +413,9 @@ trait QueryRow: Clone {
     fn roles(&self) -> &[String];
     fn created_at(&self) -> Option<OffsetDateTime>;
     fn deleted(&self) -> bool;
+    /// 时间 keyset 键(`IndexSort::is_timestamp_keyset`)在这一行的值;这张表没有这一列 → `None`
+    /// (`query` / `query_accounts` 已先挡掉查错表的键)。
+    fn timestamp_key(&self, sort: IndexSort) -> Option<OffsetDateTime>;
 }
 
 impl QueryRow for AccountIndexRow {
@@ -429,6 +440,16 @@ impl QueryRow for AccountIndexRow {
     fn deleted(&self) -> bool {
         self.deleted
     }
+    fn timestamp_key(&self, sort: IndexSort) -> Option<OffsetDateTime> {
+        match sort {
+            IndexSort::UpdatedAt => self.account_updated_at,
+            IndexSort::CreatedAt => self.created_at,
+            IndexSort::AddedAt
+            | IndexSort::Username
+            | IndexSort::DisplayName
+            | IndexSort::Email => None,
+        }
+    }
 }
 
 impl QueryRow for AdminUserIndexRow {
@@ -452,6 +473,16 @@ impl QueryRow for AdminUserIndexRow {
     }
     fn deleted(&self) -> bool {
         self.deleted
+    }
+    fn timestamp_key(&self, sort: IndexSort) -> Option<OffsetDateTime> {
+        match sort {
+            IndexSort::AddedAt => self.added_at,
+            IndexSort::CreatedAt => self.created_at,
+            IndexSort::UpdatedAt
+            | IndexSort::Username
+            | IndexSort::DisplayName
+            | IndexSort::Email => None,
+        }
     }
 }
 
@@ -500,7 +531,7 @@ fn run_query<R: QueryRow>(
     sort: IndexSort,
     order: SortOrder,
     page: &PageParams,
-) -> IndexQueryResult<R> {
+) -> Result<IndexQueryResult<R>, AppError> {
     let needle = search_needle(filter.query.as_deref());
     let username_needle = search_needle(filter.username.as_deref());
     let mut rows: Vec<R> = candidates
@@ -521,11 +552,13 @@ fn run_query<R: QueryRow>(
                 compare_optional_in_order(left.display_name(), right.display_name(), order)
             }
             IndexSort::Email => compare_optional_in_order(left.email(), right.email(), order),
+            IndexSort::UpdatedAt | IndexSort::AddedAt => compare_optional_in_order(
+                left.timestamp_key(sort),
+                right.timestamp_key(sort),
+                order,
+            ),
         };
-        primary.then_with(|| match order {
-            SortOrder::Asc => left.user_id().cmp(&right.user_id()),
-            SortOrder::Desc => right.user_id().cmp(&left.user_id()),
-        })
+        primary.then_with(|| compare_user_id(left.user_id(), right.user_id(), order))
     });
 
     match page {
@@ -542,24 +575,56 @@ fn run_query<R: QueryRow>(
                 let end = (start as u64 + size).min(rows.len() as u64) as usize;
                 rows[start..end].to_vec()
             };
-            IndexQueryResult {
+            Ok(IndexQueryResult {
                 rows: page_rows,
                 total,
                 next_after: None,
-            }
+            })
+        }
+        PageParams::Cursor { after, limit } if sort.is_timestamp_keyset() => {
+            // 时间列 keyset:锚点 = (排序值, user_id),取排在锚点**之后**的行 —— 用的就是上面 offset 的
+            // 同一把比较器,所以和 offset 同序(镜像 PG 的 `(列, user_id)` 越过锚点 + NULLS LAST)。
+            let anchor = after
+                .map(|anchor| anchor.timestamp().map(|value| (value, anchor.id)))
+                .transpose()?;
+            let mut page_rows: Vec<R> = rows
+                .into_iter()
+                .filter(|row| {
+                    anchor.is_none_or(|(value, id)| {
+                        compare_optional_in_order(row.timestamp_key(sort), value, order)
+                            .then_with(|| compare_user_id(row.user_id(), id, order))
+                            == Ordering::Greater
+                    })
+                })
+                .collect();
+            let has_more = page_rows.len() as u64 > *limit;
+            page_rows.truncate(*limit as usize);
+            let next_after = if has_more {
+                page_rows
+                    .last()
+                    .map(|row| sort.next_anchor(row.user_id(), row.timestamp_key(sort)))
+            } else {
+                None
+            };
+            Ok(IndexQueryResult {
+                rows: page_rows,
+                total: None,
+                next_after,
+            })
         }
         PageParams::Cursor { after, limit } => {
-            // cursor 分支恒按 user_id keyset,忽略 sort(镜像 pg 实现,换排序键会破翻页正确性),
+            // 其余键:cursor 分支恒按 user_id keyset,忽略 sort(镜像 pg 实现,换排序键会破翻页正确性),
             // 但方向跟 order 走(镜像 idm `PgUserRepo::list`)——只有默认 created_at 排序时
             // handler 才放行 cursor,这时 order 是唯一有意义的方向信号,不能悄悄扣死升序。
             match order {
                 SortOrder::Asc => rows.sort_by_key(|r| r.user_id()),
                 SortOrder::Desc => rows.sort_by_key(|r| Reverse(r.user_id())),
             }
+            let anchor = after.map(|anchor| anchor.id);
             let mut page_rows: Vec<R> = rows
                 .into_iter()
                 .filter(|row| {
-                    after.is_none_or(|anchor| match order {
+                    anchor.is_none_or(|anchor| match order {
                         SortOrder::Asc => row.user_id() > anchor,
                         SortOrder::Desc => row.user_id() < anchor,
                     })
@@ -568,15 +633,23 @@ fn run_query<R: QueryRow>(
             let has_more = page_rows.len() as u64 > *limit;
             page_rows.truncate(*limit as usize);
             let next_after = if has_more {
-                page_rows.last().map(|r| r.user_id())
+                page_rows.last().map(|r| CursorAnchor::new(r.user_id()))
             } else {
                 None
             };
-            IndexQueryResult {
+            Ok(IndexQueryResult {
                 rows: page_rows,
                 total: None,
                 next_after,
-            }
+            })
         }
+    }
+}
+
+/// user_id 兜底序(方向随 order)。
+fn compare_user_id(left: Uuid, right: Uuid, order: SortOrder) -> Ordering {
+    match order {
+        SortOrder::Asc => left.cmp(&right),
+        SortOrder::Desc => right.cmp(&left),
     }
 }

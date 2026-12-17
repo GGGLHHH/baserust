@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use super::ports::MemberSearchSort;
 use crate::kernel::authorization::{Permission, RoleName};
+use crate::kernel::sort_order::SortOrder;
 
 /// 租户状态(闭集)。`Suspended` = 停用:成员登录 / 切换 / refresh 都进不去(idm 判定)。
 /// wire 串与 idm 库里存的文本一致(`active` / `suspended`)。
@@ -182,6 +184,9 @@ pub struct MemberView {
     /// 该租户里的**租户角色**(闭集;闭集外的存量角色名被 `RoleName::parse_lossy` 跳过)。
     pub roles: Vec<RoleName>,
     pub status: MemberStatus,
+    /// 加入该租户的时刻(idm `Membership.added_at`;停用 / 恢复、改角色不动它,移出后再加回算新的加入)。
+    /// 走 search 投影时老行在 `rebuild_search` 回填前为 `None`;直查 idm 恒有值。
+    pub added_at: Option<OffsetDateTime>,
     /// 该账号持有任一**平台角色**(系统所有者 / 超管 / 平台管理员 / 闭集外的平台角色名,fail-closed,看未过滤原始名)。
     /// 兼容字段:新代码看 `manage_permission`。
     pub holds_platform_role: bool,
@@ -200,10 +205,49 @@ pub struct AddMember {
     pub roles: Vec<RoleName>,
 }
 
-/// 成员列表过滤。`q` = 用户名 / 显示名模糊搜索(仅投影 / search 后端支持;无后端 → 422)。
+/// 成员列表的排序字段(白名单)。默认账号创建时间(多租户之后成员列表一直按它倒序)。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MemberSortField {
+    /// 账号创建时间。
+    #[default]
+    CreatedAt,
+    /// 加入该租户的时刻。cursor 分页是「加入时间 + id」keyset,和 offset 同序。
+    AddedAt,
+}
+
+impl MemberSortField {
+    /// 一一映射到投影侧排序键。
+    #[must_use]
+    pub fn to_search(self) -> MemberSearchSort {
+        match self {
+            MemberSortField::CreatedAt => MemberSearchSort::CreatedAt,
+            MemberSortField::AddedAt => MemberSearchSort::AddedAt,
+        }
+    }
+}
+
+/// 成员列表过滤 + 排序。`q` = 用户名 / 显示名模糊搜索(仅投影 / search 后端支持;无后端 → 422);
+/// 非默认排序(`sort_by` / `order`)也只有投影路支持(idm 直查的成员列表没有排序参数)。
 #[derive(Debug, Clone, Default)]
 pub struct ListMembers {
     pub query: Option<String>,
+    pub sort_by: MemberSortField,
+    pub order: SortOrder,
+}
+
+impl ListMembers {
+    /// 是否默认排序(账号创建时间倒序)。
+    #[must_use]
+    pub fn is_default_sort(&self) -> bool {
+        matches!(self.sort_by, MemberSortField::CreatedAt) && matches!(self.order, SortOrder::Desc)
+    }
+
+    /// 这个排序能不能配 cursor 分页:默认排序(keyset 按 id)或按加入时间(两个方向,keyset 是「加入时间 + id」);
+    /// 其余只能 offset。
+    #[must_use]
+    pub fn supports_cursor(&self) -> bool {
+        self.is_default_sort() || matches!(self.sort_by, MemberSortField::AddedAt)
+    }
 }
 
 #[cfg(test)]
@@ -226,6 +270,20 @@ mod tests {
             assert_eq!(status.as_str().parse::<MemberStatus>().unwrap(), status);
         }
         assert!("deleted".parse::<TenantStatus>().is_err());
+    }
+
+    #[test]
+    fn member_list_cursor_needs_default_sort_or_added_at() {
+        let with = |sort_by, order| ListMembers {
+            sort_by,
+            order,
+            ..Default::default()
+        };
+        assert!(ListMembers::default().is_default_sort());
+        assert!(ListMembers::default().supports_cursor());
+        assert!(with(MemberSortField::AddedAt, SortOrder::Asc).supports_cursor());
+        assert!(with(MemberSortField::AddedAt, SortOrder::Desc).supports_cursor());
+        assert!(!with(MemberSortField::CreatedAt, SortOrder::Asc).supports_cursor());
     }
 
     #[test]

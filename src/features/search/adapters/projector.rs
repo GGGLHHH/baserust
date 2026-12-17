@@ -47,12 +47,15 @@ struct UserCreatedData {
     created_at: OffsetDateTime,
 }
 
+/// `updated_at` = 改完后的账号更新时间(idm 0.11 起带;更早的事件没有 → 用事件时间)。
 #[derive(Debug, Deserialize)]
 struct UserUpdatedData {
     user_id: Uuid,
     username: String,
     email: Option<String>,
     email_verified: bool,
+    #[serde(default)]
+    updated_at: Option<OffsetDateTime>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -72,7 +75,8 @@ struct ProfileUpdatedData {
     display_name: Option<String>,
 }
 
-/// `tenant.member_*` 的 data(idm `member_payload`):`status` / `roles` 视事件类型可缺。
+/// `tenant.member_*` 的 data(idm `member_payload`):`status` / `roles` 视事件类型可缺;`added_at` 只有
+/// `member_added` 带(idm 0.11 起;更早的事件没有 → 用事件时间)。
 /// `tenant_id` 反序列化成 `TenantId`:nil → 解析失败 → 毒消息(nil 永远不是合法租户)。
 #[derive(Debug, Deserialize)]
 struct MemberData {
@@ -82,6 +86,8 @@ struct MemberData {
     status: Option<String>,
     #[serde(default)]
     roles: Option<Vec<String>>,
+    #[serde(default)]
+    added_at: Option<OffsetDateTime>,
 }
 
 /// `tenant.deleted` 的 data(只用得上 tenant_id)。
@@ -288,7 +294,11 @@ impl Projector {
     ) -> Result<(), ApplyError> {
         use tokio::time;
 
-        let mut apply = pin!(Self::apply_message(repo, &message.payload));
+        // 事件时间 = JetStream 收下这条消息的时刻(信封里没有发生时刻):老事件缺 updated_at / added_at 时用它代替。
+        let event_time = message
+            .info()
+            .map_or_else(|_| OffsetDateTime::now_utc(), |info| info.published);
+        let mut apply = pin!(Self::apply_message(repo, &message.payload, event_time));
         loop {
             tokio::select! {
                 result = &mut apply => return result,
@@ -303,9 +313,15 @@ impl Projector {
 
     /// 纯路由逻辑(单测入口,不碰 NATS):解 envelope → 按 `type` 分支解 `data` → 调对应
     /// `repo.apply_*`(`seq` 用 envelope 的、`user_id` 用 data 里的,= aggregate_id)。
+    /// `event_time` = 事件时间(JetStream 收下消息的时刻):`user.updated` / `tenant.member_added` 的 payload
+    /// 没有 `updated_at` / `added_at`(idm 0.11 之前发的老事件)时用它写账号更新时间 / 加入时间。
     /// 反序列化失败(envelope 或 data)= [`ApplyError::Poison`](调用方 ack 跳过,永不可投);
     /// repo 写失败 = [`ApplyError::Transient`](调用方不 ack、等重投);未知 type 前向兼容忽略(`Ok`)。
-    async fn apply_message(repo: &dyn SearchIndexRepo, payload: &[u8]) -> Result<(), ApplyError> {
+    async fn apply_message(
+        repo: &dyn SearchIndexRepo,
+        payload: &[u8],
+        event_time: OffsetDateTime,
+    ) -> Result<(), ApplyError> {
         let envelope: Envelope = serde_json::from_slice(payload)
             .map_err(|e| ApplyError::Poison(format!("envelope 反序列化: {e}")))?;
 
@@ -343,6 +359,7 @@ impl Projector {
                         username: &data.username,
                         email: data.email.as_deref(),
                         email_verified: data.email_verified,
+                        updated_at: data.updated_at.unwrap_or(event_time),
                     },
                     envelope.seq,
                 )
@@ -382,6 +399,7 @@ impl Projector {
                     data.user_id,
                     data.status.as_deref().unwrap_or(DEFAULT_MEMBER_STATUS),
                     &data.roles.unwrap_or_default(),
+                    data.added_at.unwrap_or(event_time),
                     envelope.seq,
                 )
                 .await
@@ -448,6 +466,11 @@ mod tests {
         OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("有效时间戳")
     }
 
+    /// 事件时间(JetStream 收下消息的时刻)的固定值:payload 缺 updated_at / added_at 时的替补。
+    fn event_time_fixture() -> OffsetDateTime {
+        OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("有效时间戳")
+    }
+
     #[tokio::test]
     async fn user_created_upserts_username_and_seq() {
         let repo = InMemorySearchIndexRepo::new();
@@ -467,9 +490,13 @@ mod tests {
             }
         });
 
-        Projector::apply_message(&repo, &serde_json::to_vec(&envelope).unwrap())
-            .await
-            .unwrap();
+        Projector::apply_message(
+            &repo,
+            &serde_json::to_vec(&envelope).unwrap(),
+            event_time_fixture(),
+        )
+        .await
+        .unwrap();
 
         let row = repo.get_account(user_id).await.unwrap().expect("行已写入");
         assert_eq!(row.username.as_deref(), Some("alice"));
@@ -489,9 +516,13 @@ mod tests {
             "data": { "user_id": user_id, "display_name": "D" }
         });
 
-        Projector::apply_message(&repo, &serde_json::to_vec(&envelope).unwrap())
-            .await
-            .unwrap();
+        Projector::apply_message(
+            &repo,
+            &serde_json::to_vec(&envelope).unwrap(),
+            event_time_fixture(),
+        )
+        .await
+        .unwrap();
 
         let row = repo.get_account(user_id).await.unwrap().expect("行已写入");
         assert_eq!(row.display_name.as_deref(), Some("D"));
@@ -510,9 +541,13 @@ mod tests {
             "data": { "user_id": user_id, "roles": ["admin"] }
         });
 
-        Projector::apply_message(&repo, &serde_json::to_vec(&envelope).unwrap())
-            .await
-            .unwrap();
+        Projector::apply_message(
+            &repo,
+            &serde_json::to_vec(&envelope).unwrap(),
+            event_time_fixture(),
+        )
+        .await
+        .unwrap();
 
         let row = repo.get_account(user_id).await.unwrap().expect("行已写入");
         assert_eq!(row.roles, vec!["admin".to_string()]);
@@ -530,9 +565,13 @@ mod tests {
             "data": { "user_id": user_id }
         });
 
-        Projector::apply_message(&repo, &serde_json::to_vec(&envelope).unwrap())
-            .await
-            .unwrap();
+        Projector::apply_message(
+            &repo,
+            &serde_json::to_vec(&envelope).unwrap(),
+            event_time_fixture(),
+        )
+        .await
+        .unwrap();
 
         let row = repo.get_account(user_id).await.unwrap().expect("行已写入");
         assert!(row.deleted);
@@ -550,9 +589,13 @@ mod tests {
             "data": { "whatever": "value" }
         });
 
-        Projector::apply_message(&repo, &serde_json::to_vec(&envelope).unwrap())
-            .await
-            .unwrap();
+        Projector::apply_message(
+            &repo,
+            &serde_json::to_vec(&envelope).unwrap(),
+            event_time_fixture(),
+        )
+        .await
+        .unwrap();
 
         assert!(repo.get_account(user_id).await.unwrap().is_none());
     }
@@ -571,9 +614,13 @@ mod tests {
             "data": { "occurred_at": "2026-07-12T10:00:00Z", "channel": "public", "outcome": "success" }
         });
 
-        Projector::apply_message(&repo, &serde_json::to_vec(&envelope).unwrap())
-            .await
-            .unwrap();
+        Projector::apply_message(
+            &repo,
+            &serde_json::to_vec(&envelope).unwrap(),
+            event_time_fixture(),
+        )
+        .await
+        .unwrap();
 
         assert!(repo.get_account(user_id).await.unwrap().is_none());
     }
@@ -596,9 +643,13 @@ mod tests {
                 "created_at": created_at_fixture(),
             }
         });
-        Projector::apply_message(&repo, &serde_json::to_vec(&created).unwrap())
-            .await
-            .unwrap();
+        Projector::apply_message(
+            &repo,
+            &serde_json::to_vec(&created).unwrap(),
+            event_time_fixture(),
+        )
+        .await
+        .unwrap();
 
         // 陈旧 seq(3 < 已应用的 5):守卫应跳过,username 不变。
         let stale_update = json!({
@@ -613,9 +664,13 @@ mod tests {
                 "email_verified": false,
             }
         });
-        Projector::apply_message(&repo, &serde_json::to_vec(&stale_update).unwrap())
-            .await
-            .unwrap();
+        Projector::apply_message(
+            &repo,
+            &serde_json::to_vec(&stale_update).unwrap(),
+            event_time_fixture(),
+        )
+        .await
+        .unwrap();
 
         let row = repo.get_account(user_id).await.unwrap().expect("行已写入");
         assert_eq!(row.username.as_deref(), Some("alice"));
@@ -633,7 +688,12 @@ mod tests {
             "data": { "missing": "required fields" }
         });
 
-        let result = Projector::apply_message(&repo, &serde_json::to_vec(&envelope).unwrap()).await;
+        let result = Projector::apply_message(
+            &repo,
+            &serde_json::to_vec(&envelope).unwrap(),
+            event_time_fixture(),
+        )
+        .await;
 
         assert!(
             matches!(result, Err(ApplyError::Poison(_))),
@@ -646,7 +706,8 @@ mod tests {
         // 流里混入非 envelope 格式的消息(如 smoke 测试载荷 / 别的 producer)→ 判毒消息,
         // 调用方 ack 跳过、不死循环重投(bug 修复前会撑爆 max-ack-pending 挡真事件)。
         let repo = InMemorySearchIndexRepo::new();
-        let result = Projector::apply_message(&repo, b"not an envelope at all").await;
+        let result =
+            Projector::apply_message(&repo, b"not an envelope at all", event_time_fixture()).await;
         assert!(
             matches!(result, Err(ApplyError::Poison(_))),
             "非 envelope 载荷应判毒消息"
@@ -679,7 +740,11 @@ mod tests {
         let user_id = Uuid::now_v7();
         let apply = |bytes: Vec<u8>| {
             let repo = &repo;
-            async move { Projector::apply_message(repo, &bytes).await.unwrap() }
+            async move {
+                Projector::apply_message(repo, &bytes, event_time_fixture())
+                    .await
+                    .unwrap()
+            }
         };
 
         apply(envelope_bytes(
@@ -821,12 +886,157 @@ mod tests {
             ),
             ("tenant.member_removed", json!({ "user_id": user_id })),
         ] {
-            let result =
-                Projector::apply_message(&repo, &envelope_bytes(1, "idm", event_type, data)).await;
+            let result = Projector::apply_message(
+                &repo,
+                &envelope_bytes(1, "idm", event_type, data),
+                event_time_fixture(),
+            )
+            .await;
             assert!(
                 matches!(result, Err(ApplyError::Poison(_))),
                 "{event_type} 坏 data 应判毒消息"
             );
         }
+    }
+
+    /// 账号更新时间:`user.created` 用建号时刻,`user.updated` 用 payload 的 `updated_at`;
+    /// 老事件(idm 0.11 之前,没有 `updated_at`)退回事件时间。
+    #[tokio::test]
+    async fn account_updated_at_follows_user_events() {
+        let repo = InMemorySearchIndexRepo::new();
+        let user_id = Uuid::now_v7();
+        let account_updated_at = || {
+            let repo = &repo;
+            async move {
+                repo.get_account(user_id)
+                    .await
+                    .unwrap()
+                    .expect("行已写入")
+                    .account_updated_at
+            }
+        };
+        let apply = |bytes: Vec<u8>| {
+            let repo = &repo;
+            async move {
+                Projector::apply_message(repo, &bytes, event_time_fixture())
+                    .await
+                    .unwrap()
+            }
+        };
+
+        apply(envelope_bytes(
+            1,
+            "idm",
+            "user.created",
+            json!({
+                "user_id": user_id, "username": "alice", "email": null, "email_verified": false,
+                "roles": [], "created_at": created_at_fixture(),
+            }),
+        ))
+        .await;
+        assert_eq!(account_updated_at().await, Some(created_at_fixture()));
+
+        let edited = OffsetDateTime::from_unix_timestamp(1_750_000_000).unwrap();
+        apply(envelope_bytes(
+            2,
+            "idm",
+            "user.updated",
+            json!({
+                "user_id": user_id, "username": "alice2", "email": null, "email_verified": false,
+                "updated_at": edited,
+            }),
+        ))
+        .await;
+        assert_eq!(account_updated_at().await, Some(edited));
+
+        apply(envelope_bytes(
+            3,
+            "idm",
+            "user.updated",
+            json!({
+                "user_id": user_id, "username": "alice3", "email": null, "email_verified": false,
+            }),
+        ))
+        .await;
+        assert_eq!(
+            account_updated_at().await,
+            Some(event_time_fixture()),
+            "老事件没有 updated_at → 事件时间"
+        );
+
+        // 改平台角色不算账号更新。
+        apply(envelope_bytes(
+            4,
+            "idm",
+            "user.roles_set",
+            json!({ "user_id": user_id, "roles": ["platform_admin"] }),
+        ))
+        .await;
+        assert_eq!(account_updated_at().await, Some(event_time_fixture()));
+    }
+
+    /// 加入时间:`tenant.member_added` 用 payload 的 `added_at`,老事件退回事件时间;改角色 / 停用不动它。
+    #[tokio::test]
+    async fn member_added_writes_added_at_or_event_time() {
+        let repo = InMemorySearchIndexRepo::new();
+        let tenant = TenantId::try_new(Uuid::now_v7()).unwrap();
+        let with_time = Uuid::now_v7();
+        let legacy = Uuid::now_v7();
+        let joined = OffsetDateTime::from_unix_timestamp(1_750_000_000).unwrap();
+        for (sequence, event_type, data) in [
+            (
+                1,
+                "tenant.member_added",
+                json!({
+                    "tenant_id": tenant, "user_id": with_time, "status": "active", "roles": ["user"],
+                    "added_at": joined,
+                }),
+            ),
+            (
+                2,
+                "tenant.member_added",
+                json!({
+                    "tenant_id": tenant, "user_id": legacy, "status": "active", "roles": ["user"],
+                }),
+            ),
+            (
+                3,
+                "tenant.member_roles_set",
+                json!({ "tenant_id": tenant, "user_id": with_time, "roles": ["admin"] }),
+            ),
+            (
+                4,
+                "tenant.member_updated",
+                json!({ "tenant_id": tenant, "user_id": with_time, "status": "inactive" }),
+            ),
+        ] {
+            Projector::apply_message(
+                &repo,
+                &envelope_bytes(sequence, "idm", event_type, data),
+                event_time_fixture(),
+            )
+            .await
+            .unwrap();
+        }
+        let added_at = |user_id: Uuid| {
+            let repo = &repo;
+            async move {
+                repo.get_member(tenant, user_id)
+                    .await
+                    .unwrap()
+                    .expect("成员行")
+                    .added_at
+            }
+        };
+        assert_eq!(
+            added_at(with_time).await,
+            Some(joined),
+            "改角色 / 停用不动加入时间"
+        );
+        assert_eq!(
+            added_at(legacy).await,
+            Some(event_time_fixture()),
+            "老事件没有 added_at → 事件时间"
+        );
     }
 }

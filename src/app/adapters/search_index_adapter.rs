@@ -32,6 +32,7 @@ fn map_sort(sort: UserSearchSort) -> IndexSort {
         UserSearchSort::Username => IndexSort::Username,
         UserSearchSort::DisplayName => IndexSort::DisplayName,
         UserSearchSort::Email => IndexSort::Email,
+        UserSearchSort::UpdatedAt => IndexSort::UpdatedAt,
     }
 }
 
@@ -70,6 +71,8 @@ impl UserSearchIndex for SearchIndexAdapter {
                 // `user.created` 被 seq 守卫跳过,靠 rebuild_search 自愈;epoch 只是那个窗口内的
                 // 无害占位,不影响排序/展示语义。
                 created_at: row.created_at.unwrap_or(OffsetDateTime::UNIX_EPOCH),
+                // 迁移 0005 之前投影的行在 rebuild_search 回填前没有账号更新时间 → null(不编造)。
+                updated_at: row.account_updated_at,
                 roles: row.roles,
                 display_name: row.display_name,
             })
