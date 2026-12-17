@@ -19,6 +19,9 @@ pub struct AdminUserView {
     pub email: Option<String>,
     pub email_verified: bool,
     pub created_at: OffsetDateTime,
+    /// 账号最后一次被改的时刻(idm `users.updated_at`:用户名 / 邮箱等账号行上的字段;改密码、改角色不算)。
+    /// 走 search 投影时老行在 `rebuild_search` 回填前为 `None`;直查 idm 恒有值。
+    pub updated_at: Option<OffsetDateTime>,
     /// idm 角色名(闭集;闭集外的存量角色被 `RoleName::parse_lossy` 跳过)。
     pub roles: Vec<RoleName>,
     /// 富化:app.profiles 的显示名(悬空/分进程 → None)。
@@ -93,6 +96,9 @@ pub enum UserSortField {
     Email,
     /// 仅投影路(search 索引)支持;回退路(无 search 后端)在 `list()` 以 Validation 拦截。
     DisplayName,
+    /// 账号更新时间。两条路都能 offset 分页;cursor 分页(「更新时间 + id」keyset)只有投影路支持
+    /// (idm 直查的 cursor 恒按 id,和更新时间不同序),回退路在 `list()` 以 Validation 拦截。
+    UpdatedAt,
 }
 
 impl UserSortField {
@@ -107,6 +113,7 @@ impl UserSortField {
             UserSortField::CreatedAt => UserSortBy::CreatedAt,
             UserSortField::Username => UserSortBy::Username,
             UserSortField::Email => UserSortBy::Email,
+            UserSortField::UpdatedAt => UserSortBy::UpdatedAt,
             UserSortField::DisplayName => {
                 unreachable!("display_name 排序仅投影路;回退路已在 list() 以 422 拦截")
             }
@@ -121,6 +128,7 @@ impl UserSortField {
             UserSortField::Username => UserSearchSort::Username,
             UserSortField::Email => UserSearchSort::Email,
             UserSortField::DisplayName => UserSearchSort::DisplayName,
+            UserSortField::UpdatedAt => UserSearchSort::UpdatedAt,
         }
     }
 }
@@ -158,10 +166,17 @@ impl ListUsers {
             .collect()
     }
 
-    /// 是否默认排序(created_at desc)—— keyset 恒按 id 序,只有默认排序能配 cursor。
+    /// 是否默认排序(created_at desc)。
     #[must_use]
     pub fn is_default_sort(&self) -> bool {
         matches!(self.sort_by, UserSortField::CreatedAt) && matches!(self.order, SortOrder::Desc)
+    }
+
+    /// 这个排序能不能配 cursor 分页:默认排序(keyset 按 id,v7 = 创建序)或按账号更新时间(两个方向,
+    /// keyset 是「更新时间 + id」);其余排序只能 offset。
+    #[must_use]
+    pub fn supports_cursor(&self) -> bool {
+        self.is_default_sort() || matches!(self.sort_by, UserSortField::UpdatedAt)
     }
 }
 
@@ -183,5 +198,19 @@ mod tests {
         assert_eq!(filter.roles_none(), vec!["superadmin".to_string()]);
         assert!(ListUsers::default().roles_any().is_empty());
         assert!(ListUsers::default().is_default_sort());
+    }
+
+    #[test]
+    fn cursor_needs_default_sort_or_updated_at() {
+        let with = |sort_by, order| ListUsers {
+            sort_by,
+            order,
+            ..Default::default()
+        };
+        assert!(ListUsers::default().supports_cursor());
+        assert!(with(UserSortField::UpdatedAt, SortOrder::Asc).supports_cursor());
+        assert!(with(UserSortField::UpdatedAt, SortOrder::Desc).supports_cursor());
+        assert!(!with(UserSortField::CreatedAt, SortOrder::Asc).supports_cursor());
+        assert!(!with(UserSortField::Username, SortOrder::Desc).supports_cursor());
     }
 }

@@ -6,13 +6,15 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use crate::features::search::{IndexQuery, IndexSort, SearchIndexRepo};
-use crate::features::tenants::{MemberSearchIndex, MemberSearchPage, MemberSearchRow};
+use crate::features::tenants::{
+    MemberSearchIndex, MemberSearchPage, MemberSearchRow, MemberSearchSort,
+};
 use crate::kernel::app_error::AppError;
 use crate::kernel::pagination::PageParams;
 use crate::kernel::sort_order::SortOrder;
 use crate::kernel::tenant_id::TenantId;
 
-/// 租户成员列表的搜索 / 分页:读 search 的成员索引(按创建时间倒序)。
+/// 租户成员列表的搜索 / 排序 / 分页:读 search 的成员索引。
 pub struct MemberSearchAdapter {
     inner: Arc<dyn SearchIndexRepo>,
 }
@@ -24,12 +26,21 @@ impl MemberSearchAdapter {
     }
 }
 
+fn map_sort(sort: MemberSearchSort) -> IndexSort {
+    match sort {
+        MemberSearchSort::CreatedAt => IndexSort::CreatedAt,
+        MemberSearchSort::AddedAt => IndexSort::AddedAt,
+    }
+}
+
 #[async_trait]
 impl MemberSearchIndex for MemberSearchAdapter {
     async fn query(
         &self,
         tenant: TenantId,
         query_text: Option<&str>,
+        sort: MemberSearchSort,
+        order: SortOrder,
         page: &PageParams,
     ) -> Result<MemberSearchPage, AppError> {
         let query = IndexQuery {
@@ -38,7 +49,7 @@ impl MemberSearchIndex for MemberSearchAdapter {
         };
         let result = self
             .inner
-            .query(tenant, &query, IndexSort::CreatedAt, SortOrder::Desc, page)
+            .query(tenant, &query, map_sort(sort), order, page)
             .await?;
         let rows = result
             .rows
@@ -52,6 +63,7 @@ impl MemberSearchIndex for MemberSearchAdapter {
                     display_name: row.display_name,
                     roles: row.roles,
                     status: row.status,
+                    added_at: row.added_at,
                 })
             })
             .collect();
@@ -92,10 +104,18 @@ mod tests {
             .await
             .unwrap();
         }
-        repo.apply_member_added(DEFAULT_TENANT_ID, alice, "active", &["admin".into()], 1)
-            .await
-            .unwrap();
-        repo.apply_member_added(other, bob, "inactive", &["user".into()], 1)
+        let joined = datetime!(2026-02-01 00:00 UTC);
+        repo.apply_member_added(
+            DEFAULT_TENANT_ID,
+            alice,
+            "active",
+            &["admin".into()],
+            joined,
+            1,
+        )
+        .await
+        .unwrap();
+        repo.apply_member_added(other, bob, "inactive", &["user".into()], joined, 1)
             .await
             .unwrap();
 
@@ -105,17 +125,106 @@ mod tests {
             size: 10,
             with_total: true,
         };
-        let got = adapter.query(DEFAULT_TENANT_ID, None, &page).await.unwrap();
+        let sort = MemberSearchSort::CreatedAt;
+        let got = adapter
+            .query(DEFAULT_TENANT_ID, None, sort, SortOrder::Desc, &page)
+            .await
+            .unwrap();
         assert_eq!(got.total, Some(1));
         let row = &got.rows[0];
         assert_eq!((row.user_id, row.username.as_str()), (alice, "alice"));
         assert_eq!(row.roles, vec!["admin".to_string()]);
         assert_eq!(row.status.as_deref(), Some("active"));
+        assert_eq!(row.added_at, Some(joined));
         // q 透传
         let none = adapter
-            .query(DEFAULT_TENANT_ID, Some("bob"), &page)
+            .query(DEFAULT_TENANT_ID, Some("bob"), sort, SortOrder::Desc, &page)
             .await
             .unwrap();
         assert!(none.rows.is_empty());
+    }
+
+    /// 排序透传:按加入时间两个方向,cursor 带「加入时间 + id」锚点、翻页和 offset 同序。
+    #[tokio::test]
+    async fn added_at_sort_passes_through_with_timestamp_cursor() {
+        let repo = Arc::new(InMemorySearchIndexRepo::new());
+        let mut expected = Vec::new();
+        for (index, joined) in [
+            datetime!(2026-03-01 00:00 UTC),
+            datetime!(2026-01-01 00:00 UTC),
+            datetime!(2026-02-01 00:00 UTC),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = Uuid::now_v7();
+            repo.apply_user_created(
+                AccountCreated {
+                    user_id: id,
+                    username: &format!("member{index}"),
+                    email: None,
+                    email_verified: false,
+                    roles: &[],
+                    created_at: datetime!(2025-01-01 00:00 UTC),
+                },
+                1,
+            )
+            .await
+            .unwrap();
+            repo.apply_member_added(DEFAULT_TENANT_ID, id, "active", &[], joined, 2)
+                .await
+                .unwrap();
+            expected.push((joined, id));
+        }
+        expected.sort();
+        let ascending: Vec<Uuid> = expected.iter().map(|(_, id)| *id).collect();
+
+        let adapter = MemberSearchAdapter::new(repo);
+        let offset = PageParams::Offset {
+            page: 1,
+            size: 10,
+            with_total: false,
+        };
+        let ids = |page: MemberSearchPage| page.rows.iter().map(|r| r.user_id).collect::<Vec<_>>();
+        let sort = MemberSearchSort::AddedAt;
+        let got = adapter
+            .query(DEFAULT_TENANT_ID, None, sort, SortOrder::Asc, &offset)
+            .await
+            .unwrap();
+        assert_eq!(ids(got), ascending);
+
+        let first = adapter
+            .query(
+                DEFAULT_TENANT_ID,
+                None,
+                sort,
+                SortOrder::Desc,
+                &PageParams::Cursor {
+                    after: None,
+                    limit: 2,
+                },
+            )
+            .await
+            .unwrap();
+        let anchor = first.next_after.expect("还有下一页");
+        assert!(anchor.sort_value.is_some(), "锚点带加入时间");
+        let second = adapter
+            .query(
+                DEFAULT_TENANT_ID,
+                None,
+                sort,
+                SortOrder::Desc,
+                &PageParams::Cursor {
+                    after: Some(anchor),
+                    limit: 2,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(second.next_after.is_none());
+        let mut walked = ids(first);
+        walked.extend(ids(second));
+        let descending: Vec<Uuid> = ascending.into_iter().rev().collect();
+        assert_eq!(walked, descending);
     }
 }

@@ -321,6 +321,7 @@ async fn list_with_search_backend_uses_projection_and_enriches_avatar() {
                 email: Some("c@x.io".into()),
                 email_verified: true,
                 created_at: time::OffsetDateTime::now_utc(),
+                updated_at: None,
                 roles: vec!["user".into()],
                 display_name: Some("Carol Projection".into()),
             }],

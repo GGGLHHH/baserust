@@ -7,7 +7,7 @@
 
 use baserust::features::widget::{WidgetRepo, WidgetSortField};
 use baserust::kernel::app_error::AppError;
-use baserust::kernel::pagination::{PageInfo, PageParams};
+use baserust::kernel::pagination::{CursorAnchor, PageInfo, PageParams};
 use baserust::kernel::sort_order::SortOrder;
 use baserust::kernel::tenant_id::TenantId;
 use uuid::Uuid;
@@ -153,7 +153,7 @@ async fn tenant_isolation(repo: &dyn WidgetRepo) {
         repo.list(
             tenant_a,
             &PageParams::Cursor {
-                after: Some(widget_b.id),
+                after: Some(CursorAnchor::new(widget_b.id)),
                 limit: 2
             },
             None,
@@ -513,7 +513,7 @@ async fn widget_repo_contract(repo: &dyn WidgetRepo, tenant: TenantId) {
 
     // 逐页拼接必须**逐位**等于 offset 全量。上限保护:漏掉严格不等会翻不完(否则死循环挂 CI)。
     let mut got: Vec<String> = Vec::new();
-    let mut after: Option<Uuid> = None;
+    let mut after: Option<CursorAnchor> = None;
     let mut done = false;
     for _ in 0..expected.len() + 2 {
         let page = repo
@@ -571,7 +571,7 @@ async fn widget_repo_contract(repo: &dyn WidgetRepo, tenant: TenantId) {
             repo.list(
                 tenant,
                 &PageParams::Cursor {
-                    after: Some(Uuid::now_v7()),
+                    after: Some(CursorAnchor::new(Uuid::now_v7())),
                     limit: 2
                 },
                 None,

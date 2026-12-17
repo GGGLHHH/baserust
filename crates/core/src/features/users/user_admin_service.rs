@@ -19,7 +19,7 @@ use super::model::{
 use super::ports::{ProfileDirectory, UserSearchFilter, UserSearchIndex};
 use crate::kernel::app_error::AppError;
 use crate::kernel::authorization::RoleName;
-use crate::kernel::pagination::{OffsetPosition, Page, PageParams};
+use crate::kernel::pagination::{CursorAnchor, OffsetPosition, Page, PageParams};
 use crate::kernel::sort_order::SortOrder;
 
 /// `SortOrder`(共享内核)→ idm 侧排序方向。SortOrder 是本 crate 类型,orphan 规则允许。
@@ -76,8 +76,9 @@ impl UserAdminService {
     /// **平台账号列表**(全部账号,不分租户;角色列 / `roles_any` / `roles_none` 都是**平台角色**)。
     /// 租户成员列表另有接口(读租户成员索引),不在这里。
     /// 有 search 投影后端 → 走账号目录(支持 `q`/`display_name` 排序);无 → 回退 idm 直查
-    /// (此时 `q`/`sort_by=display_name` → 422,因为回退路无法提供搜索能力)。
-    /// `page` 的 cursor + 非默认 sort 的 422 校验在边界(此处只翻译参数)。
+    /// (此时 `q`/`sort_by=display_name` → 422,因为回退路无法提供搜索能力;cursor + `sort_by=updated_at`
+    /// 也 422:idm 的 cursor 恒按 id keyset,和更新时间不同序)。
+    /// `page` 的 cursor + 不支持 cursor 的排序([`ListUsers::supports_cursor`])的 422 校验在边界(此处只翻译参数)。
     pub async fn list(
         &self,
         filter: &ListUsers,
@@ -97,6 +98,14 @@ impl UserAdminService {
                 if wants_search {
                     return Err(AppError::Validation(
                         "search requires projection backend".into(),
+                    ));
+                }
+                if matches!(page, PageParams::Cursor { .. })
+                    && matches!(filter.sort_by, UserSortField::UpdatedAt)
+                {
+                    return Err(AppError::Validation(
+                        "cursor pagination with sort_by=updated_at requires projection backend"
+                            .into(),
                     ));
                 }
                 self.list_via_idm(filter, page).await
@@ -140,6 +149,7 @@ impl UserAdminService {
                 email: row.email,
                 email_verified: row.email_verified,
                 created_at: row.created_at,
+                updated_at: row.updated_at,
                 roles: platform_roles(row.roles), // 账号目录:平台角色
                 display_name: row.display_name,   // 投影(可搜键)
                 avatar_url: briefs.get(&row.id).and_then(|b| b.avatar_url.clone()), // 富化(display-only)
@@ -180,8 +190,9 @@ impl UserAdminService {
                 limit: *size,
                 with_total: *with_total,
             },
+            // 回退路只放行按 id keyset 的排序(见 `list()`),锚点只用 id。
             PageParams::Cursor { after, limit } => ListPage::Cursor {
-                after: *after,
+                after: after.map(|anchor| anchor.id),
                 limit: *limit,
             },
         };
@@ -209,6 +220,7 @@ impl UserAdminService {
                     email: row.email,
                     email_verified: row.email_verified,
                     created_at: row.created_at,
+                    updated_at: Some(row.updated_at),
                     roles: platform_roles(row.roles),
                     display_name: brief.and_then(|b| b.display_name.clone()),
                     avatar_url: brief.and_then(|b| b.avatar_url.clone()),
@@ -221,7 +233,7 @@ impl UserAdminService {
                 Page::new_with_offset(items, OffsetPosition { page, size }, result.total)
             }
             PageParams::Cursor { limit, .. } => {
-                Page::new_with_cursor(items, limit, result.next_after)
+                Page::new_with_cursor(items, limit, result.next_after.map(CursorAnchor::new))
             }
         })
     }
@@ -422,6 +434,7 @@ impl UserAdminService {
             email: user.email,
             email_verified: user.email_verified,
             created_at: user.created_at,
+            updated_at: Some(user.updated_at),
             roles: RoleName::parse_lossy(roles),
             display_name: brief.and_then(|b| b.display_name.clone()),
             avatar_url: brief.and_then(|b| b.avatar_url.clone()),

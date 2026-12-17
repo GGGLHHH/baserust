@@ -17,7 +17,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use baserust::features::auth_audit::{
     AuthEventQuery, AuthEventRepo, AuthEventType, AuthOutcome, AuthStats, NewAuthEvent,
 };
-use baserust::kernel::pagination::{Page, PageInfo, PageParams};
+use baserust::kernel::pagination::{CursorAnchor, Page, PageInfo, PageParams};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
@@ -185,7 +185,7 @@ fn total<T>(page: &Page<T>) -> Option<u64> {
     }
 }
 
-fn next_after<T>(page: &Page<T>) -> Option<Uuid> {
+fn next_after<T>(page: &Page<T>) -> Option<CursorAnchor> {
     match page.page_info {
         PageInfo::Cursor { next_after, .. } => next_after,
         PageInfo::Offset { .. } => panic!("应是 cursor 页"),

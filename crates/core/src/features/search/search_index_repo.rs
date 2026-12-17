@@ -9,6 +9,7 @@
 //! (`set_config('app.tenant_id', …, true)`)执行,请求路径用运行时池。
 
 use async_trait::async_trait;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::model::{
@@ -25,14 +26,16 @@ use crate::kernel::tenant_id::TenantId;
 #[async_trait]
 pub trait SearchIndexRepo: Send + Sync {
     /// idm `user.created`:账号目录写 username/email/email_verified/roles(平台角色)/created_at +
-    /// `deleted=false` + `idm_seq`;该用户已有的成员行同步账号列(不含 roles)。守卫:`sequence > idm_seq`。
+    /// account_updated_at(= created_at)+ `deleted=false` + `idm_seq`;该用户已有的成员行同步账号列(不含 roles)。
+    /// 守卫:`sequence > idm_seq`。
     async fn apply_user_created(
         &self,
         account: AccountCreated<'_>,
         sequence: i64,
     ) -> Result<(), AppError>;
 
-    /// idm `user.updated`:只写 username/email/email_verified + `idm_seq`(账号目录 + 该用户所有成员行)。
+    /// idm `user.updated`:只写 username/email/email_verified + `idm_seq`(账号目录 + 该用户所有成员行),
+    /// 账号目录另写 account_updated_at。
     async fn apply_user_updated(
         &self,
         account: AccountUpdated<'_>,
@@ -59,14 +62,15 @@ pub trait SearchIndexRepo: Send + Sync {
         sequence: i64,
     ) -> Result<(), AppError>;
 
-    /// idm `tenant.member_added`:成员行写 status/roles(租户角色)+ `removed=false` + `member_seq`。
-    /// 新行的账号列从账号目录抄(还没有账号行 → 留空,等 `user.*` 补)。
+    /// idm `tenant.member_added`:成员行写 status/roles(租户角色)/added_at + `removed=false` + `member_seq`。
+    /// 新行的账号列从账号目录抄(还没有账号行 → 留空,等 `user.*` 补)。移出后再加回 = 新的加入,added_at 覆写。
     async fn apply_member_added(
         &self,
         tenant: TenantId,
         user_id: Uuid,
         status: &str,
         roles: &[String],
+        added_at: OffsetDateTime,
         sequence: i64,
     ) -> Result<(), AppError>;
 
@@ -117,9 +121,10 @@ pub trait SearchIndexRepo: Send + Sync {
 
     /// CQRS 读路径:**某租户**的成员列表,动态 filter + 排序 + 分页。基线过滤
     /// (`username IS NOT NULL AND !deleted AND !removed`)恒生效 —— 半行(账号列未落地)、已删账号、
-    /// 已移出的成员永不出现在结果里。cursor 分页是 `user_id` 上的 keyset,方向跟随 `order`(不跟随
-    /// `sort`)——因此只在默认 `created_at` 排序时才与 `order` 语义一致(handler 层对非默认 `sort_by` +
-    /// cursor 组合 422)。
+    /// 已移出的成员永不出现在结果里。cursor 分页:`AddedAt` 是「added_at + user_id」keyset(与 offset 同序,
+    /// 锚点没带时间排序值 → 400);其余键是 `user_id` 上的 keyset,方向跟随 `order`(不跟随 `sort`)——
+    /// 因此只在默认 `created_at` 排序时才与 `order` 语义一致(边界对其余非默认 `sort_by` + cursor 组合 422)。
+    /// `UpdatedAt` 不适用于成员索引 → 422。
     async fn query(
         &self,
         tenant: TenantId,
@@ -130,7 +135,8 @@ pub trait SearchIndexRepo: Send + Sync {
     ) -> Result<IndexQueryResult, AppError>;
 
     /// **平台账号列表**(账号目录 `account_index`,全局,不分租户):过滤 / 排序 / 分页口径同 [`Self::query`],
-    /// roles 是平台角色。基线 `username IS NOT NULL AND !deleted`。表不开 RLS,运行时池可读。
+    /// roles 是平台角色;时间 keyset 键是 `UpdatedAt`(账号更新时间),`AddedAt` → 422。
+    /// 基线 `username IS NOT NULL AND !deleted`。表不开 RLS,运行时池可读。
     async fn query_accounts(
         &self,
         filter: &IndexQuery,

@@ -25,11 +25,19 @@ use std::time::Duration;
 use tokio::net::TcpListener as TokioTcpListener;
 use tokio::time;
 
+use baserust::app::adapters::{MemberSearchAdapter, SearchIndexAdapter};
 use baserust::app::{AppState, Mount};
 use baserust::features::auth::{AppTokenSigner, ScopedTenant};
 use baserust::features::auth_audit::{AuthAuditService, AuthEventBus, InMemoryAuthEventRepo};
+use baserust::features::search::InMemorySearchIndexRepo;
+use baserust::features::tenants::{StaticMemberProfiles, TenantAdminService};
+use baserust::features::users::{StaticProfileDirectory, UserAdminService};
 use baserust::infra::config::Config;
 use baserust::kernel::authorization::Permission;
+use idm::{
+    FakeHasher, InMemoryMemberRepo, InMemoryRoleRepo, InMemorySessionRepo, InMemoryTenantRepo,
+    InMemoryUserRepo,
+};
 use reqwest::{Method, RequestBuilder, Response, StatusCode};
 use serde_json::Value;
 use uuid::Uuid;
@@ -102,6 +110,40 @@ impl TestServer {
     /// 起服务前改装配(如换授权策略)。
     pub async fn start_with(customize: impl FnOnce(&mut AppState)) -> Self {
         Self::start_mounted(Mount::Both, customize).await
+    }
+
+    /// 接了 search 投影后端(内存读模型)的服务:平台账号列表(`GET /admin/auth/users`)和成员列表
+    /// (`GET /admin/auth/members`)读返回的那个读模型 —— 生产里由 projector 从 JetStream 投影写入,黑盒测试直接
+    /// 经仓储造数据(同 [`TestServer::auth_events`])。内存模式默认不接 search,列表走 idm 直查;要测投影路
+    /// (`q`、按账号更新时间 / 加入时间的 cursor 分页)用这个。
+    ///
+    /// 账号管理 / 成员管理换成只认这个读模型的实例,背后是新的空内存 idm 仓储:**只拿来测这两个列表**
+    /// (登录、权限照常走默认装配)。
+    pub async fn start_with_search_index() -> (Self, Arc<InMemorySearchIndexRepo>) {
+        let index = Arc::new(InMemorySearchIndexRepo::new());
+        let server = Self::start_with(|state| {
+            let users = InMemoryUserRepo::new();
+            let roles = InMemoryRoleRepo::new_shared_with(&users);
+            state.user_admin = UserAdminService::new(
+                Arc::new(users),
+                Arc::new(roles),
+                Arc::new(InMemorySessionRepo::new()),
+                Arc::new(FakeHasher),
+                Arc::new(StaticProfileDirectory::new()),
+                Some(Arc::new(SearchIndexAdapter::new(index.clone()))),
+            );
+            state.tenant_admin = TenantAdminService::new(
+                Arc::new(InMemoryTenantRepo::new()),
+                Arc::new(InMemoryMemberRepo::new()),
+                Arc::new(InMemoryUserRepo::new()),
+                Arc::new(InMemoryRoleRepo::new()),
+                Arc::new(InMemorySessionRepo::new()),
+                Arc::new(StaticMemberProfiles::new()),
+                Some(Arc::new(MemberSearchAdapter::new(index.clone()))),
+            );
+        })
+        .await;
+        (server, index)
     }
 
     /// 换一份 mock 数据起服务(`tests/http_support/<file>`):演示租户 / 成员关系等经组合根的 mock 装进去,

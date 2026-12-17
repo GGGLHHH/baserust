@@ -8,9 +8,9 @@
 
 pub use baserust_core::features::tenants::{
     AddMember, CreateTenant, ListMembers, MemberProfile, MemberProfiles, MemberSearchIndex,
-    MemberSearchPage, MemberSearchRow, MemberStatus, MemberView, ResolvedMember,
-    StaticMemberProfiles, TenantAdminService, TenantStatus, TenantView, UpdateTenant, model, ports,
-    static_member_profiles,
+    MemberSearchPage, MemberSearchRow, MemberSearchSort, MemberSortField, MemberStatus, MemberView,
+    ResolvedMember, StaticMemberProfiles, TenantAdminService, TenantStatus, TenantView,
+    UpdateTenant, model, ports, static_member_profiles,
 };
 
 pub mod adapters;

@@ -8,10 +8,12 @@
 use std::collections::HashMap;
 
 use async_trait::async_trait;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::kernel::app_error::AppError;
-use crate::kernel::pagination::PageParams;
+use crate::kernel::pagination::{CursorAnchor, PageParams};
+use crate::kernel::sort_order::SortOrder;
 use crate::kernel::tenant_id::TenantId;
 
 /// 资料瘦快照(成员列表要展示的两个富化字段)。
@@ -36,6 +38,18 @@ pub struct MemberSearchRow {
     pub display_name: Option<String>,
     pub roles: Vec<String>,
     pub status: Option<String>,
+    /// 加入该租户的时刻;投影的老行在 `rebuild_search` 回填前为 `None`。
+    pub added_at: Option<OffsetDateTime>,
+}
+
+/// 成员列表的排序键(白名单,一一对应 search 投影的 `IndexSort`,类型不共享)。
+/// `AddedAt` 的 cursor 分页是「加入时间 + id」keyset,和 offset 同序。
+#[derive(Debug, Clone, Copy)]
+pub enum MemberSearchSort {
+    /// 账号创建时间。
+    CreatedAt,
+    /// 加入该租户的时刻。
+    AddedAt,
 }
 
 /// `MemberSearchIndex::query` 结果。`total` / `next_after` 语义同分页范式(互斥,见 `kernel::pagination`)。
@@ -43,17 +57,19 @@ pub struct MemberSearchRow {
 pub struct MemberSearchPage {
     pub rows: Vec<MemberSearchRow>,
     pub total: Option<u64>,
-    pub next_after: Option<Uuid>,
+    pub next_after: Option<CursorAnchor>,
 }
 
 /// 成员列表的**只读检索端口**:读 search 的租户成员索引(按租户 RLS;已移出 / 已删账号不出现),
-/// 默认按账号创建时间倒序。实现在请求路径上走运行时池 + 租户事务。
+/// 按 `sort` / `order` 排(默认账号创建时间倒序)。实现在请求路径上走运行时池 + 租户事务。
 #[async_trait]
 pub trait MemberSearchIndex: Send + Sync {
     async fn query(
         &self,
         tenant: TenantId,
         query: Option<&str>,
+        sort: MemberSearchSort,
+        order: SortOrder,
         page: &PageParams,
     ) -> Result<MemberSearchPage, AppError>;
 }

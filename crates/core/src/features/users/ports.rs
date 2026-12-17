@@ -12,7 +12,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::kernel::app_error::AppError;
-use crate::kernel::pagination::PageParams;
+use crate::kernel::pagination::{CursorAnchor, PageParams};
 use crate::kernel::sort_order::SortOrder;
 
 /// profile 瘦快照 —— 只含 users 列表要展示的两个富化字段(窄接口)。
@@ -40,12 +40,14 @@ pub struct UserSearchFilter {
 }
 
 /// 排序键白名单(防注入)。一一对应 search 投影的 `IndexSort`,但类型不共享。
+/// `UpdatedAt`(账号更新时间)的 cursor 分页是「排序值 + id」keyset,和 offset 同序。
 #[derive(Debug, Clone, Copy)]
 pub enum UserSearchSort {
     CreatedAt,
     Username,
     DisplayName,
     Email,
+    UpdatedAt,
 }
 
 /// 列表一行。**不含 avatar_url**——投影不存 avatar,service 用 [`ProfileDirectory`] 另行补齐。
@@ -58,6 +60,8 @@ pub struct UserSearchRow {
     pub email: Option<String>,
     pub email_verified: bool,
     pub created_at: OffsetDateTime,
+    /// 账号更新时间;投影的老行在 `rebuild_search` 回填前为 `None`。
+    pub updated_at: Option<OffsetDateTime>,
     pub roles: Vec<String>,
     pub display_name: Option<String>,
 }
@@ -67,7 +71,7 @@ pub struct UserSearchRow {
 pub struct UserSearchPage {
     pub rows: Vec<UserSearchRow>,
     pub total: Option<u64>,
-    pub next_after: Option<Uuid>,
+    pub next_after: Option<CursorAnchor>,
 }
 
 /// users 的**只读检索端口**:平台账号列表 / 搜索走 search 模块的 CQRS 投影(**账号目录** `account_index`,全局),

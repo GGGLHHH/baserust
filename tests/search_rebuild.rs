@@ -4,6 +4,8 @@
 
 use idm::{MemberKey, NewRole, NewTenant, NewUser};
 use std::sync::Arc;
+use std::time::Duration as StdDuration;
+use tokio::time::sleep;
 
 use baserust::app::adapters::ProfileDisplayNames;
 use baserust::features::profile::{InMemoryProfileRepo, ProfileFields, ProfileRepo};
@@ -95,6 +97,13 @@ async fn backfills_all_alive_users_with_profile_enrichment_and_watermarks() {
         )
         .await
         .unwrap();
+    // 改过信息的账号:账号更新时间晚于建号时间,回填要写的是改后的那个。
+    sleep(StdDuration::from_millis(5)).await;
+    let alice = users
+        .update(alice.id, "alice", Some("alice@new"), None)
+        .await
+        .unwrap();
+    assert!(alice.updated_at > alice.created_at);
 
     let written = rebuild(
         idm.sources(),
@@ -123,6 +132,11 @@ async fn backfills_all_alive_users_with_profile_enrichment_and_watermarks() {
     assert_eq!(row1.idm_sequence, Some(100));
     assert_eq!(row1.profile_sequence, Some(200));
     assert!(!row1.deleted);
+    assert_eq!(
+        row1.account_updated_at,
+        Some(alice.updated_at),
+        "回填 idm 的账号更新时间"
+    );
 
     let row2 = index
         .get_account(bob.id)
@@ -133,6 +147,7 @@ async fn backfills_all_alive_users_with_profile_enrichment_and_watermarks() {
     assert_eq!(row2.display_name, None, "无 profile 的用户应回填 None");
     assert_eq!(row2.idm_sequence, Some(100));
     assert_eq!(row2.profile_sequence, Some(200));
+    assert_eq!(row2.account_updated_at, Some(bob.updated_at));
 }
 
 /// **翻页必须收全**:超过一页时,keyset 要把每一页都走到,`alive` 才完整 —— 漏掉任何一个
@@ -390,6 +405,20 @@ async fn rebuild_fills_one_member_row_per_membership() {
     assert_eq!(alice_a.idm_sequence, Some(100));
     assert_eq!(alice_a.member_sequence, Some(100));
     assert_eq!(alice_a.profile_sequence, Some(200));
+    let membership = idm
+        .members
+        .get(MemberKey {
+            tenant_id: tenant_a.id,
+            user_id: alice.id,
+        })
+        .await
+        .unwrap()
+        .expect("成员关系");
+    assert_eq!(
+        alice_a.added_at,
+        Some(membership.added_at),
+        "回填 idm 的加入时间"
+    );
     let alice_b = index
         .get_member(tenant_b_id, alice.id)
         .await

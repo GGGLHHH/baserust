@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use crate::features::tenants::model::{self, MemberStatus, TenantStatus};
 use crate::infra::authorization::PermissionSchema;
+use crate::infra::http::sort_order::SortOrder;
 use crate::kernel::authorization::{Permission, RoleName};
 
 crate::closed_enum_to_schema!(TenantStatusSchema => TenantStatus, TenantStatus::ALL, "租户状态闭集");
@@ -109,6 +110,10 @@ pub struct MemberView {
     pub roles: Vec<RoleName>,
     #[schema(value_type = MemberStatusSchema)]
     pub status: MemberStatus,
+    /// 加入该租户的时刻(停用 / 恢复、改角色不动它;移出后再加回算新的加入)。列表走 search 投影时,
+    /// 升级前投影的老行在跑 `rebuild_search` 回填前为 null。
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub added_at: Option<OffsetDateTime>,
     /// 该账号持有任一平台角色(系统所有者 / 超管 / 平台管理员)。兼容字段:判断能不能管他请看 `manage_permission`。
     pub holds_platform_role: bool,
     /// 改这个成员的组织角色 / 移出他**额外**要的权限(防接管,按他持有的平台角色分级:所有者 / 超管 →
@@ -127,6 +132,7 @@ impl From<model::MemberView> for MemberView {
             avatar_url: member.avatar_url,
             roles: member.roles,
             status: member.status,
+            added_at: member.added_at,
             holds_platform_role: member.holds_platform_role,
             manage_permission: member.manage_permission,
         }
@@ -158,7 +164,27 @@ pub struct MemberRolesRequest {
     pub roles: Vec<RoleName>,
 }
 
-/// 成员列表过滤 query。`#[serde(default)]`:缺字段回落默认,不 400。
+/// 成员列表的排序字段(白名单,防注入)。未知值 → 400。
+#[derive(Debug, Clone, Copy, Default, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MemberSortField {
+    /// 账号创建时间(默认)。
+    #[default]
+    CreatedAt,
+    /// 加入该租户的时刻(空值排最后)。cursor 分页按「加入时间 + id」翻页,与 offset 同序。
+    AddedAt,
+}
+
+impl From<MemberSortField> for model::MemberSortField {
+    fn from(field: MemberSortField) -> Self {
+        match field {
+            MemberSortField::CreatedAt => Self::CreatedAt,
+            MemberSortField::AddedAt => Self::AddedAt,
+        }
+    }
+}
+
+/// 成员列表过滤 + 排序 query。`#[serde(default)]`:缺字段回落默认(账号创建时间倒序),不 400。
 #[derive(Debug, Default, Deserialize, IntoParams)]
 #[serde(default)]
 #[into_params(parameter_in = Query)]
@@ -166,12 +192,17 @@ pub struct ListMembersFilter {
     /// 用户名 + 显示名模糊搜索(仅接了 search 投影后端时可用;未接 → 422)。
     #[serde(rename = "q")]
     pub query: Option<String>,
+    /// 排序字段。非默认排序仅接了 search 投影后端时可用(未接 → 422);cursor 分页只配默认排序或 `added_at`。
+    pub sort_by: MemberSortField,
+    pub order: SortOrder,
 }
 
 impl From<ListMembersFilter> for model::ListMembers {
     fn from(filter: ListMembersFilter) -> Self {
         Self {
             query: filter.query,
+            sort_by: filter.sort_by.into(),
+            order: filter.order.into(),
         }
     }
 }

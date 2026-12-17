@@ -18,7 +18,8 @@ fn new_user<'fields>(username: &'fields str, email: Option<&'fields str>) -> New
     }
 }
 
-use crate::features::tenants::ports::{MemberSearchPage, MemberSearchRow};
+use crate::features::tenants::ports::{MemberSearchPage, MemberSearchRow, MemberSearchSort};
+use crate::kernel::sort_order::SortOrder;
 
 struct Env {
     service: TenantAdminService,
@@ -477,6 +478,7 @@ async fn list_without_search_backend_rejects_q() {
     let acme = tenant(&env, "acme").await;
     let filter = ListMembers {
         query: Some("x".into()),
+        ..Default::default()
     };
     assert!(matches!(
         env.service.list_members(acme, &filter, page()).await,
@@ -485,6 +487,7 @@ async fn list_without_search_backend_rejects_q() {
     // 纯空白 q 不算搜索
     let filter = ListMembers {
         query: Some("  ".into()),
+        ..Default::default()
     };
     assert!(
         env.service
@@ -503,6 +506,8 @@ impl MemberSearchIndex for FakeIndex {
         &self,
         _tenant: TenantId,
         _query: Option<&str>,
+        _sort: MemberSearchSort,
+        _order: SortOrder,
         _page: &PageParams,
     ) -> Result<MemberSearchPage, AppError> {
         Ok(MemberSearchPage {
@@ -523,11 +528,13 @@ async fn list_with_search_backend_maps_projection_rows() {
         display_name: Some("Dora".into()),
         roles: vec!["admin".into(), "legacy".into()],
         status: status.map(str::to_owned),
+        added_at: Some(time::OffsetDateTime::from_unix_timestamp(1_770_000_000).unwrap()),
     };
     let env = env_with(Some(Arc::new(FakeIndex(vec![row(Some("inactive"))])))).await;
     let acme = tenant(&env, "acme").await;
     let filter = ListMembers {
         query: Some("do".into()),
+        ..Default::default()
     };
     let got = env
         .service

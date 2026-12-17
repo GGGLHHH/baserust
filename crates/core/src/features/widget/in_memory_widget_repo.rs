@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::features::widget::model::{Widget, WidgetSortField};
 use crate::features::widget::ports::WidgetRepo;
 use crate::kernel::app_error::AppError;
-use crate::kernel::pagination::{OffsetPosition, Page, PageParams};
+use crate::kernel::pagination::{CursorAnchor, OffsetPosition, Page, PageParams};
 use crate::kernel::sort_order::SortOrder;
 use crate::kernel::tenant_id::TenantId;
 
@@ -141,10 +141,10 @@ impl WidgetRepo for InMemoryWidgetRepo {
                 // 锚点行:**不过滤软删**(翻页途中锚点被软删,后续页仍要翻得下去),但**按租户过滤**
                 // (别的租户的 id 当 cursor = 不是本租户发出的);查不到 → 400,parity 于 PG 的 `anchor()`。
                 let anchor = match after {
-                    Some(anchor_id) => Some(
+                    Some(anchor) => Some(
                         store
                             .widgets
-                            .get(anchor_id)
+                            .get(&anchor.id)
                             .filter(|r| r.tenant_id == tenant)
                             .ok_or_else(|| AppError::BadRequest("Invalid cursor".to_owned()))?
                             .to_widget(),
@@ -189,7 +189,7 @@ impl WidgetRepo for InMemoryWidgetRepo {
                 let has_more = items.len() as u64 > *limit;
                 let next_after = if has_more {
                     items.truncate(*limit as usize);
-                    items.last().map(|w| w.id)
+                    items.last().map(|w| CursorAnchor::new(w.id))
                 } else {
                     None
                 };

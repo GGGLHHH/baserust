@@ -9,11 +9,12 @@ pub mod static_member_profiles;
 mod tenant_admin_service;
 
 pub use model::{
-    AddMember, CreateTenant, ListMembers, MemberStatus, MemberView, ResolvedMember, TenantStatus,
-    TenantView, UpdateTenant,
+    AddMember, CreateTenant, ListMembers, MemberSortField, MemberStatus, MemberView,
+    ResolvedMember, TenantStatus, TenantView, UpdateTenant,
 };
 pub use ports::{
     MemberProfile, MemberProfiles, MemberSearchIndex, MemberSearchPage, MemberSearchRow,
+    MemberSearchSort,
 };
 pub use static_member_profiles::StaticMemberProfiles;
 pub use tenant_admin_service::TenantAdminService;

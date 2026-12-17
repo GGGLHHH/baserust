@@ -222,7 +222,7 @@ pub async fn update_tenant(
         (status = 401, description = "未认证", body = ErrorBody),
         (status = 403, description = "无 tenants:admin 权限", body = ErrorBody),
         (status = 404, description = "租户不存在", body = ErrorBody),
-        (status = 422, description = "q 但无 search 投影后端", body = ErrorBody)
+        (status = 422, description = "q / 非默认排序但无 search 投影后端;cursor 分页 + 不支持 cursor 的排序", body = ErrorBody)
     )
 )]
 pub async fn list_tenant_members(
@@ -335,7 +335,9 @@ pub async fn remove_tenant_member(
 // ───────────────────────────── 租户管理员:本租户的成员 ─────────────────────────────
 
 /// 本租户的成员列表(替代旧的后台「用户」页;数据来自租户成员索引,没接 search 时读 idm)。
-/// 默认 offset;带 `cursor` 切 keyset。`q`(用户名 + 显示名模糊)仅接了 search 投影后端时可用,未接 → 422。
+/// 默认 offset;带 `cursor` 切 keyset。`q`(用户名 + 显示名模糊)与非默认排序(`sort_by` = `created_at` / `added_at`,
+/// `order`)仅接了 search 投影后端时可用,未接 → 422。cursor 只配默认排序或 `sort_by=added_at`(keyset 是「加入时间 + id」,
+/// 与 offset 同序),其余 → 422。
 #[utoipa::path(
     get,
     path = "/members",
@@ -345,7 +347,7 @@ pub async fn remove_tenant_member(
         (status = 200, description = "成员分页列表(display_name / avatar 富化,缺则 null)", body = Page<MemberView>),
         (status = 401, description = "未认证", body = ErrorBody),
         (status = 403, description = "无 members:read 权限 / 没有当前租户(tenant_required)", body = ErrorBody),
-        (status = 422, description = "q 但无 search 投影后端", body = ErrorBody)
+        (status = 422, description = "q / 非默认排序但无 search 投影后端;cursor 分页 + 不支持 cursor 的排序", body = ErrorBody)
     )
 )]
 pub async fn list_members(

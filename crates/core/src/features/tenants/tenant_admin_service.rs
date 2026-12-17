@@ -27,7 +27,7 @@ use crate::kernel::app_error::AppError;
 use crate::kernel::authorization::{
     Permission, RoleName, holds_platform_role, platform_authority_required,
 };
-use crate::kernel::pagination::{OffsetPosition, Page, PageParams};
+use crate::kernel::pagination::{CursorAnchor, OffsetPosition, Page, PageParams};
 use crate::kernel::tenant_id::TenantId;
 
 /// 核心分页参数 → idm 列表分页。
@@ -42,8 +42,9 @@ fn list_page(page: &PageParams) -> ListPage {
             limit: *size,
             with_total: *with_total,
         },
+        // idm 列表的 cursor 恒按 id keyset,锚点只用 id(按时间排序的 keyset 只在投影路)。
         PageParams::Cursor { after, limit } => ListPage::Cursor {
-            after: *after,
+            after: after.map(|anchor| anchor.id),
             limit: *limit,
         },
     }
@@ -54,7 +55,7 @@ fn into_page<T>(
     items: Vec<T>,
     page: PageParams,
     total: Option<u64>,
-    next_after: Option<Uuid>,
+    next_after: Option<CursorAnchor>,
 ) -> Page<T> {
     match page {
         PageParams::Offset { page, size, .. } => {
@@ -105,7 +106,8 @@ impl TenantAdminService {
     pub async fn list_tenants(&self, page: PageParams) -> Result<Page<TenantView>, AppError> {
         let listing = self.tenants.list(&list_page(&page)).await?;
         let items = listing.rows.into_iter().map(TenantView::from).collect();
-        Ok(into_page(items, page, listing.total, listing.next_after))
+        let next_after = listing.next_after.map(CursorAnchor::new);
+        Ok(into_page(items, page, listing.total, next_after))
     }
 
     /// 建租户(status = active)。slug 被占(含已软删的)→ 409。
@@ -161,8 +163,10 @@ impl TenantAdminService {
 
     // ───────────────────────────── 成员 ─────────────────────────────
 
-    /// 某租户的成员列表(已移出的不在;投影路还滤掉已删账号)。有 search 后端 → 读租户成员索引(支持 `q`);
-    /// 没有 → 回退 idm 直查(按 user_id 升序;`q` → 422,回退路没有搜索能力;已删账号的成员行跳过)。
+    /// 某租户的成员列表(已移出的不在;投影路还滤掉已删账号)。有 search 后端 → 读租户成员索引(支持 `q`、
+    /// `sort_by` = 账号创建时间 / 加入时间、两个方向);没有 → 回退 idm 直查(按 user_id 升序;`q` / 非默认排序 → 422,
+    /// 回退路没有搜索、排序能力;已删账号的成员行跳过)。cursor 分页只配默认排序或按加入时间(`ListMembers::supports_cursor`),
+    /// 其余 → 422。
     pub async fn list_members(
         &self,
         tenant: TenantId,
@@ -170,9 +174,22 @@ impl TenantAdminService {
         page: PageParams,
     ) -> Result<Page<MemberView>, AppError> {
         let query = filter.query.as_deref().filter(|s| !s.trim().is_empty());
+        if matches!(page, PageParams::Cursor { .. }) && !filter.supports_cursor() {
+            return Err(AppError::Validation(
+                "sort_by requires offset/page pagination".into(),
+            ));
+        }
         match &self.search {
             Some(search) => {
-                let listing = search.query(tenant, query, &page).await?;
+                let listing = search
+                    .query(
+                        tenant,
+                        query,
+                        filter.sort_by.to_search(),
+                        filter.order,
+                        &page,
+                    )
+                    .await?;
                 let ids: Vec<Uuid> = listing.rows.iter().map(|row| row.user_id).collect();
                 let profiles = self.profiles.batch(&ids).await?;
                 let platform = self.platform_roles_of(&ids).await?;
@@ -190,6 +207,7 @@ impl TenantAdminService {
                                 .and_then(|p| p.avatar_url.clone()),
                             roles: RoleName::parse_lossy(row.roles),
                             status: parse_member_status(row.status.as_deref())?,
+                            added_at: row.added_at,
                             holds_platform_role: platform.contains_key(&row.user_id),
                             manage_permission: manage_permission(&platform, row.user_id),
                         })
@@ -201,6 +219,12 @@ impl TenantAdminService {
                 if query.is_some() {
                     return Err(AppError::Validation(
                         "search requires projection backend".into(),
+                    ));
+                }
+                // idm 直查的成员列表没有排序参数:只给默认顺序。
+                if !filter.is_default_sort() {
+                    return Err(AppError::Validation(
+                        "sort_by / order require projection backend".into(),
                     ));
                 }
                 let listing = self
@@ -232,12 +256,14 @@ impl TenantAdminService {
                             avatar_url: profile.and_then(|p| p.avatar_url.clone()),
                             roles: RoleName::parse_lossy(member.roles),
                             status: member.status.into(),
+                            added_at: Some(member.added_at),
                             holds_platform_role: platform.contains_key(&member.user_id),
                             manage_permission: manage_permission(&platform, member.user_id),
                         })
                     })
                     .collect();
-                Ok(into_page(items, page, listing.total, listing.next_after))
+                let next_after = listing.next_after.map(CursorAnchor::new);
+                Ok(into_page(items, page, listing.total, next_after))
             }
         }
     }
@@ -378,6 +404,7 @@ impl TenantAdminService {
             avatar_url: profile.and_then(|p| p.avatar_url.clone()),
             roles: RoleName::parse_lossy(membership.roles),
             status: membership.status.into(),
+            added_at: Some(membership.added_at),
             holds_platform_role: holds_platform_role(&platform_roles),
             manage_permission: platform_authority_required(&platform_roles),
         })

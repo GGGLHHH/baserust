@@ -18,7 +18,7 @@ use crate::features::auth_audit::model::{
     NewAuthEvent, ReasonCount, StatBucket, TypeCount,
 };
 use crate::kernel::app_error::AppError;
-use crate::kernel::pagination::{OffsetPosition, Page, PageParams};
+use crate::kernel::pagination::{CursorAnchor, OffsetPosition, Page, PageParams};
 use crate::kernel::time_range::TimeRange;
 
 // 只列出动态 filter/order 实际引用到的列(insert/FROM 走固定 SQL 字符串,不经这个 Iden;无 Table 变体)。
@@ -241,8 +241,8 @@ impl AuthEventRepo for PgAuthEventRepo {
                 let mut query = Query::select();
                 query.expr(Expr::cust(SELECT_COLUMNS));
                 apply_filters(&mut query, filter);
-                if let Some(after) = after {
-                    query.and_where(Expr::col(AuthEvent::Id).lt(after)); // id v7 DESC keyset
+                if let Some(anchor) = after {
+                    query.and_where(Expr::col(AuthEvent::Id).lt(anchor.id)); // id v7 DESC keyset
                 }
                 query.order_by(AuthEvent::Id, Order::Desc).limit(limit + 1);
                 let (sql, values) = query.build_sqlx(PostgresQueryBuilder);
@@ -254,7 +254,7 @@ impl AuthEventRepo for PgAuthEventRepo {
                 let has_more = rows.len() as u64 > limit;
                 let next = if has_more {
                     rows.truncate(limit as usize);
-                    rows.last().map(|row| row.id)
+                    rows.last().map(|row| CursorAnchor::new(row.id))
                 } else {
                     None
                 };
