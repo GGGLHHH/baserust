@@ -94,13 +94,13 @@ fn embedded_seed_accounts_reference_known_roles() {
     }
 }
 
-/// role→权限默认映射能建成 `Policy`:superadmin 当平台角色持全部平台级权限,
+/// role→权限默认映射能建成 `Policy`:owner 当平台角色持全部平台级权限,
 /// admin 当租户角色持后台准入。
 #[test]
-fn default_policy_superadmin_has_all_platform_perms() {
+fn default_policy_owner_has_all_platform_perms() {
     let policy = SeedData::default().policy();
     let permissions = policy.permissions_for(RoleNames {
-        platform: &["superadmin".to_owned()],
+        platform: &["owner".to_owned()],
         tenant: &[],
     });
     for permission in Permission::ALL {
@@ -151,33 +151,33 @@ slug = "default"
 name = "x""#);
 }
 
-/// superadmin 只有一个:seed 声明给多个账号(新旧格式混着写也算)→ 载入即报错;声明 platform_admin 不受限。
+/// owner 只有一个:seed 声明给多个账号(新旧格式混着写也算)→ 载入即报错;声明 platform_admin 不受限。
 #[test]
-fn seed_rejects_multiple_superadmins() {
+fn seed_rejects_multiple_owners() {
     let data: SeedData = toml::from_str(
         r#"[[users]]
 username = "root1"
 password = "p"
-platform_roles = ["superadmin"]
+platform_roles = ["owner"]
 [[users]]
 username = "root2"
 password = "p"
-roles = ["superadmin"]"#,
+roles = ["owner"]"#,
     )
     .unwrap();
     let error = data.validate().unwrap_err().to_string();
-    assert!(error.contains("superadmin 只能有一个"), "{error}");
+    assert!(error.contains("owner(系统所有者)只能有一个"), "{error}");
     assert!(
         error.contains("root1") && error.contains("root2"),
         "{error}"
     );
 
-    // 一个 superadmin + 多个平台管理员:合法
+    // 一个 owner + 多个平台管理员:合法
     parse(
         r#"[[users]]
 username = "root"
 password = "p"
-platform_roles = ["superadmin"]
+platform_roles = ["owner"]
 [[users]]
 username = "pa1"
 password = "p"
@@ -195,13 +195,13 @@ name = "默认组织"
 [[users]]
 username = "root"
 password = "p"
-platform_roles = ["superadmin"]
+platform_roles = ["owner"]
 tenants = [{ slug = "default", roles = ["admin"] }]"#;
 
-/// 库里已有唯一的 superadmin、但 seed 声明的是另一个用户名(seed 换了名 / superadmin 自己改了名)→ 跳过这条
+/// 库里已有唯一的 owner、但 seed 声明的是另一个用户名(seed 换了名 / owner 自己改了名)→ 跳过这条
 /// 声明,不报错、不建第二个;同一个账号重跑照常幂等。
 #[tokio::test]
-async fn seed_skips_superadmin_declared_under_another_name() {
+async fn seed_skips_owner_declared_under_another_name() {
     let idm = Idm::new();
     let first = parse(ROOT_SEED);
     idm.apply(&first).await;
@@ -211,7 +211,7 @@ async fn seed_skips_superadmin_declared_under_another_name() {
         r#"[[users]]
 username = "newroot"
 password = "p"
-platform_roles = ["superadmin"]"#,
+platform_roles = ["owner"]"#,
     );
     apply(idm.repos(), &FakeHasher, &renamed, None)
         .await
@@ -222,15 +222,21 @@ platform_roles = ["superadmin"]"#,
             .await
             .unwrap()
             .is_none(),
-        "没建出第二个 superadmin 账号"
+        "没建出第二个 owner 账号"
     );
-    assert_eq!(superadmin_holders(&idm.users).await.unwrap().len(), 1);
+    assert_eq!(
+        role_holders(&idm.users, RoleName::Owner)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
-/// superadmin 经 `PUT /frontend/auth/me` 改了用户名 → 下次启动 seed 按旧名找不到它:不能报错(prod 每次启动都跑
-/// seed,报错 = idm 起不来),也不能再建一个旧名的 superadmin。改名后的账号照旧是唯一的 superadmin。
+/// owner 经 `PUT /frontend/auth/me` 改了用户名 → 下次启动 seed 按旧名找不到它:不能报错(prod 每次启动都跑
+/// seed,报错 = idm 起不来),也不能再建一个旧名的 owner。改名后的账号照旧是唯一的 owner。
 #[tokio::test]
-async fn seed_tolerates_renamed_superadmin() {
+async fn seed_tolerates_renamed_owner() {
     let idm = Idm::new();
     let data = parse(ROOT_SEED);
     idm.apply(&data).await;
@@ -239,7 +245,7 @@ async fn seed_tolerates_renamed_superadmin() {
 
     apply(idm.repos(), &FakeHasher, &data, None)
         .await
-        .expect("superadmin 改名后重跑 seed 不应报错");
+        .expect("owner 改名后重跑 seed 不应报错");
     let profiles = InMemoryProfileRepo::new();
     apply_profiles(&profiles, &idm.users, &data, &SeedReport::default(), None)
         .await
@@ -252,17 +258,17 @@ async fn seed_tolerates_renamed_superadmin() {
             .is_none(),
         "不应按旧名再建账号"
     );
-    let holders = superadmin_holders(&idm.users).await.unwrap();
+    let holders = role_holders(&idm.users, RoleName::Owner).await.unwrap();
     assert_eq!(
         holders,
-        vec![SuperadminHolder {
+        vec![RoleHolder {
             user_id: root,
             username: "boss".to_owned(),
         }]
     );
-    ensure_single_superadmin(&idm.users).await.unwrap();
+    ensure_single_owner(&idm.users).await.unwrap();
 
-    // 旧名随后被人公开注册了:同样跳过 —— 不授 superadmin、不加成员关系,也不因此起不来。
+    // 旧名随后被人公开注册了:同样跳过 —— 不授 owner、不加成员关系,也不因此起不来。
     let squatter = idm
         .users
         .create_with_roles(
@@ -307,12 +313,12 @@ async fn seed_tolerates_renamed_superadmin() {
 
 /// 同名账号已存在、seed 要给它补授它还没有的平台角色 / 组织角色 / 成员关系,密码对不上 seed(抢注)→ 不报错
 /// (prod 每次启动都跑 seed,报错 = idm 起不来),跳过补授并记进报告:什么都不授、也不给它建 seed 资料;
-/// 声明的 superadmin 被抢注 → 库里 0 个 superadmin,启动检查照常放行。对得上 → 照常补授。
+/// 声明的 owner 被抢注 → 库里 0 个 owner,启动检查照常放行。对得上 → 照常补授。
 #[tokio::test]
 async fn seed_skips_grants_to_squatted_account() {
     let idm = Idm::new();
     // 空库上有人先注册了 seed 里的用户名(公开注册;密码不是 seed 里的)
-    let superadmin = idm
+    let owner = idm
         .users
         .create_with_roles(
             NewUser {
@@ -354,7 +360,7 @@ async fn seed_skips_grants_to_squatted_account() {
     let tenant = DEFAULT_TENANT_ID.as_uuid();
     let profiles = InMemoryProfileRepo::new();
     let cases = [
-        (superadmin.id, "root", ROOT_SEED, "平台角色 superadmin"),
+        (owner.id, "root", ROOT_SEED, "平台角色 owner"),
         (
             platform_admin.id,
             "ops",
@@ -414,9 +420,14 @@ tenants = [{ slug = "default", roles = ["admin"] }]"#,
             "不给抢注的账号建 seed 资料({what})"
         );
     }
-    // 声明的 superadmin 被抢注、被跳过 → 库里 0 个 superadmin:启动检查(≤ 1)照常放行
-    assert!(superadmin_holders(&idm.users).await.unwrap().is_empty());
-    ensure_single_superadmin(&idm.users).await.unwrap();
+    // 声明的 owner 被抢注、被跳过 → 库里 0 个 owner:启动检查(≤ 1)照常放行
+    assert!(
+        role_holders(&idm.users, RoleName::Owner)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    ensure_single_owner(&idm.users).await.unwrap();
 
     // 密码对得上 seed(运维先建的号)→ 照常补授,报告为空
     let mine = parse(
@@ -528,7 +539,7 @@ async fn seed_skips_password_check_when_nothing_to_grant() {
     assert!(report.skipped.is_empty(), "什么都不缺 → 不校验、不跳过");
     assert_eq!(
         idm.roles.roles_for_user(root).await.unwrap(),
-        vec!["superadmin".to_owned()]
+        vec!["owner".to_owned()]
     );
 
     // 但改过密码后 seed 再多声明一个组织角色 → 要补授 → 密码对不上 → 跳过补授(不报错),报告里写明缺什么
@@ -539,7 +550,7 @@ name = "默认组织"
 [[users]]
 username = "root"
 password = "p"
-platform_roles = ["superadmin"]
+platform_roles = ["owner"]
 tenants = [{ slug = "default", roles = ["admin", "user"] }]"#,
     );
     let report = apply(idm.repos(), &FakeHasher, &more, None)
@@ -651,10 +662,10 @@ tenants = [{ slug = "default", roles = ["admin"] }, { slug = "acme", roles = ["u
     );
 }
 
-/// 声明的 superadmin 改过密码、其 superadmin 授予又被删掉了(按 README 清理时删错 / 直接改库)→ 重启 seed 不报错、
-/// 不补授:库里 0 个 superadmin,启动检查(≤ 1)照常放行;要恢复按警告里的办法(seed 填现在的密码再启动)。
+/// 声明的 owner 改过密码、其 owner 授予又被删掉了(按 README 清理时删错 / 直接改库)→ 重启 seed 不报错、
+/// 不补授:库里 0 个 owner,启动检查(≤ 1)照常放行;要恢复按警告里的办法(seed 填现在的密码再启动)。
 #[tokio::test]
-async fn seed_skips_superadmin_regrant_when_password_differs() {
+async fn seed_skips_owner_regrant_when_password_differs() {
     let idm = Idm::new();
     let data = parse(ROOT_SEED);
     idm.apply(&data).await;
@@ -665,15 +676,20 @@ async fn seed_skips_superadmin_regrant_when_password_differs() {
         .unwrap();
     idm.roles.set_roles(root, &[], None).await.unwrap();
 
-    ensure_single_superadmin(&idm.users).await.unwrap();
+    ensure_single_owner(&idm.users).await.unwrap();
     let report = apply(idm.repos(), &FakeHasher, &data, None)
         .await
         .expect("不应让 idm 起不来");
     assert_eq!(report.skipped.len(), 1);
-    assert_eq!(report.skipped[0].missing, vec!["平台角色 superadmin"]);
+    assert_eq!(report.skipped[0].missing, vec!["平台角色 owner"]);
     assert!(idm.roles.roles_for_user(root).await.unwrap().is_empty());
-    assert!(superadmin_holders(&idm.users).await.unwrap().is_empty());
-    ensure_single_superadmin(&idm.users).await.unwrap();
+    assert!(
+        role_holders(&idm.users, RoleName::Owner)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    ensure_single_owner(&idm.users).await.unwrap();
 
     // 按警告处理:seed 里填上它现在的密码 → 补授回来
     let fixed = parse(&ROOT_SEED.replace(r#"password = "p""#, r#"password = "rotated""#));
@@ -681,16 +697,194 @@ async fn seed_skips_superadmin_regrant_when_password_differs() {
     assert!(report.skipped.is_empty());
     assert_eq!(
         idm.roles.roles_for_user(root).await.unwrap(),
-        vec!["superadmin".to_owned()]
+        vec!["owner".to_owned()]
     );
 }
 
-/// 启动期检查:库里持 superadmin 的存活账号多于一个(改动前经接口授出的存量)→ 报错并列出用户名、指向清理办法;
-/// 一个 / 零个照常;被删掉的账号不算。
+/// 超管不限个数:seed 可以声明多个;一个账号可以同时是系统所有者和超管(升级时直接给现有的超管加上 owner)。
 #[tokio::test]
-async fn startup_rejects_store_with_multiple_superadmins() {
+async fn seed_allows_many_superadmins_and_owner_plus_superadmin() {
     let idm = Idm::new();
-    ensure_single_superadmin(&idm.users).await.unwrap(); // 空库
+    idm.apply(&parse(
+        r#"[[users]]
+username = "boss"
+password = "p"
+platform_roles = ["superadmin", "owner"]
+[[users]]
+username = "sa1"
+password = "p"
+platform_roles = ["superadmin"]
+[[users]]
+username = "sa2"
+password = "p"
+platform_roles = ["superadmin"]"#,
+    ))
+    .await;
+    assert_eq!(
+        role_holders(&idm.users, RoleName::Superadmin)
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(
+        role_holders(&idm.users, RoleName::Owner)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    ensure_single_owner(&idm.users).await.unwrap();
+}
+
+/// 库里已有超管时,seed 里声明的超管账号**在库里不存在** → 跳过、不新建(老部署的 seed 里留着超管改名前的用户名,
+/// 不跳过就会凭空多出一个超管);账号已存在则照常补授超管;库里还没有超管时照常新建(首次 seed)。
+#[tokio::test]
+async fn seed_does_not_create_new_superadmin_once_one_exists() {
+    let idm = Idm::new();
+    idm.apply(&parse(
+        r#"[[users]]
+username = "sa1"
+password = "p"
+platform_roles = ["superadmin"]"#,
+    ))
+    .await;
+    assert_eq!(
+        role_holders(&idm.users, RoleName::Superadmin)
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "首次照常新建"
+    );
+
+    let stale = parse(
+        r#"[[users]]
+username = "old-root-name"
+password = "p"
+platform_roles = ["superadmin"]
+tenants = [{ slug = "default", roles = ["admin"] }]"#,
+    );
+    apply(idm.repos(), &FakeHasher, &stale, None)
+        .await
+        .expect("过时的超管声明应跳过而不是报错");
+    assert!(
+        idm.users
+            .find_by_identifier("old-root-name")
+            .await
+            .unwrap()
+            .is_none(),
+        "不凭空新建超管账号"
+    );
+    let profiles = InMemoryProfileRepo::new();
+    apply_profiles(&profiles, &idm.users, &stale, &SeedReport::default(), None)
+        .await
+        .expect("初始资料这一步同样跳过过时的声明");
+
+    // 已存在、但当前不是超管的账号:seed 不补授超管(只在首次建号时授出;撤掉的超管不会被重启加回去),
+    // 也不算「确认不了是运维建的」那类跳过,照常启动
+    let plain = idm
+        .users
+        .create_with_roles(
+            NewUser {
+                username: "plain",
+                email: None,
+                password_hash: "fake$p",
+            },
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+    idm.apply(&parse(
+        r#"[[users]]
+username = "plain"
+password = "p"
+platform_roles = ["superadmin"]"#,
+    ))
+    .await;
+    assert!(
+        idm.roles.roles_for_user(plain.id).await.unwrap().is_empty(),
+        "不给已存在的账号补授超管"
+    );
+}
+
+/// 系统所有者在后台撤掉了 seed 里声明的超管 → 重启时 seed **不把超管加回去**(哪怕密码还对得上):
+/// 超管只在全新部署时由 seed 授出,之后的任免归所有者。(撤销超管只有所有者能做,所以库里有所有者。)
+#[tokio::test]
+async fn seed_does_not_regrant_a_revoked_superadmin() {
+    let idm = Idm::new();
+    let data = parse(
+        r#"[[tenants]]
+slug = "default"
+name = "默认组织"
+[[users]]
+username = "keeper"
+password = "p"
+platform_roles = ["owner"]
+[[users]]
+username = "root"
+password = "p"
+platform_roles = ["superadmin"]
+tenants = [{ slug = "default", roles = ["admin"] }]"#,
+    );
+    idm.apply(&data).await;
+    let root = idm.user_id_of("root").await;
+    assert_eq!(
+        idm.roles.roles_for_user(root).await.unwrap(),
+        vec!["superadmin".to_owned()]
+    );
+
+    idm.roles.set_roles(root, &[], None).await.unwrap(); // 所有者撤销
+    idm.apply(&data).await; // 重启
+    assert!(
+        idm.roles.roles_for_user(root).await.unwrap().is_empty(),
+        "撤掉的超管不该被 seed 加回去"
+    );
+}
+
+/// 超管只在全新部署时由 seed 授出:之后被删号(或自己注销)的超管,哪怕还写在 seed 里,重启时也**不会被重建**
+/// (否则会用 seed 里的旧密码建出一个新超管)。
+#[tokio::test]
+async fn seed_does_not_recreate_a_deleted_superadmin() {
+    let idm = Idm::new();
+    let data = parse(
+        r#"[[users]]
+username = "boss"
+password = "p"
+platform_roles = ["owner"]
+[[users]]
+username = "sa1"
+password = "p"
+platform_roles = ["superadmin"]"#,
+    );
+    idm.apply(&data).await;
+    let sa1 = idm.user_id_of("sa1").await;
+    idm.users.soft_delete(sa1, None).await.unwrap();
+    apply(idm.repos(), &FakeHasher, &data, None)
+        .await
+        .expect("删掉的超管还写在 seed 里,重启不应报错");
+    assert!(
+        idm.users.find_by_identifier("sa1").await.unwrap().is_none(),
+        "不重建被删的超管"
+    );
+    assert!(
+        role_holders(&idm.users, RoleName::Superadmin)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let profiles = InMemoryProfileRepo::new();
+    apply_profiles(&profiles, &idm.users, &data, &SeedReport::default(), None)
+        .await
+        .expect("初始资料这一步同样跳过");
+}
+
+/// 已经有超管时,seed 给一个**还不存在**的账号同时声明 owner 和 superadmin(多半是超管改过名的过时声明):整条跳过,
+/// 不按旧用户名新建所有者账号;另写一条只有 owner 的新账号则照常建出。
+#[tokio::test]
+async fn stale_superadmin_declaration_with_owner_is_skipped_but_owner_only_account_is_created() {
+    let idm = Idm::new();
     idm.apply(&parse(
         r#"[[users]]
 username = "root"
@@ -698,9 +892,69 @@ password = "p"
 platform_roles = ["superadmin"]"#,
     ))
     .await;
-    ensure_single_superadmin(&idm.users).await.unwrap(); // 一个
-    // 模拟改动前经账号接口授出的第二个 superadmin(seed 现在不会这样做,直接写库)
-    let superadmin_role = role_ids_by_name(&idm.roles, ["superadmin".to_owned()].iter())
+    let data = parse(
+        r#"[[users]]
+username = "old-root-name"
+password = "p"
+platform_roles = ["superadmin", "owner"]"#,
+    );
+    apply(idm.repos(), &FakeHasher, &data, None)
+        .await
+        .expect("过时声明应跳过而不是报错");
+    assert!(
+        idm.users
+            .find_by_identifier("old-root-name")
+            .await
+            .unwrap()
+            .is_none(),
+        "不按旧用户名新建所有者账号"
+    );
+    assert!(
+        role_holders(&idm.users, RoleName::Owner)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    idm.apply(&parse(
+        r#"[[users]]
+username = "keeper"
+password = "p"
+platform_roles = ["owner"]"#,
+    ))
+    .await;
+    let keeper = idm.user_id_of("keeper").await;
+    assert_eq!(
+        idm.roles.roles_for_user(keeper).await.unwrap(),
+        vec!["owner".to_owned()]
+    );
+}
+
+/// 没有系统所有者也能启动(只警告):已有部署不改 seed 也能升级。
+#[tokio::test]
+async fn missing_owner_only_warns() {
+    let idm = Idm::new();
+    assert!(!warn_if_no_owner(&idm.users).await.unwrap());
+    idm.apply(&parse(ROOT_SEED)).await;
+    assert!(warn_if_no_owner(&idm.users).await.unwrap());
+}
+
+/// 启动期检查:库里持 owner 的存活账号多于一个(改动前经接口授出的存量)→ 报错并列出用户名、指向清理办法;
+/// 一个 / 零个照常;被删掉的账号不算。
+#[tokio::test]
+async fn startup_rejects_store_with_multiple_owners() {
+    let idm = Idm::new();
+    ensure_single_owner(&idm.users).await.unwrap(); // 空库
+    idm.apply(&parse(
+        r#"[[users]]
+username = "root"
+password = "p"
+platform_roles = ["owner"]"#,
+    ))
+    .await;
+    ensure_single_owner(&idm.users).await.unwrap(); // 一个
+    // 模拟改动前经账号接口授出的第二个 owner(seed 现在不会这样做,直接写库)
+    let owner_role = role_ids_by_name(&idm.roles, ["owner".to_owned()].iter())
         .await
         .unwrap();
     let second = idm
@@ -711,12 +965,12 @@ platform_roles = ["superadmin"]"#,
                 email: None,
                 password_hash: "h",
             },
-            &superadmin_role,
+            &owner_role,
             None,
         )
         .await
         .unwrap();
-    let error = ensure_single_superadmin(&idm.users)
+    let error = ensure_single_owner(&idm.users)
         .await
         .unwrap_err()
         .to_string();
@@ -727,7 +981,7 @@ platform_roles = ["superadmin"]"#,
     assert!(error.contains("scripts/prod/README.md"), "{error}");
     // 清理(删号)后恢复
     idm.users.soft_delete(second.id, None).await.unwrap();
-    ensure_single_superadmin(&idm.users).await.unwrap();
+    ensure_single_owner(&idm.users).await.unwrap();
 }
 
 /// 旧格式 `[[accounts]].roles` 仍认:平台角色进 platform_roles,租户角色进默认租户。
@@ -955,12 +1209,15 @@ password = "p""#,
         r#"[[users]]
 username = "alice"
 password = "p"
-platform_roles = ["superadmin"]"#,
+platform_roles = ["platform_admin"]"#,
     );
     idm.apply(&data).await;
     let mut names = idm.roles.roles_for_user(alice).await.unwrap();
     names.sort();
-    assert_eq!(names, vec!["auditor".to_owned(), "superadmin".to_owned()]);
+    assert_eq!(
+        names,
+        vec!["auditor".to_owned(), "platform_admin".to_owned()]
+    );
     let roles_set: Vec<_> = idm
         .outbox
         .poll_unpublished(100)
@@ -972,7 +1229,7 @@ platform_roles = ["superadmin"]"#,
     assert_eq!(roles_set.len(), 1, "补授必须发一条 user.roles_set");
     assert_eq!(
         roles_set[0].payload["roles"],
-        serde_json::json!(["auditor", "superadmin"])
+        serde_json::json!(["auditor", "platform_admin"])
     );
     idm.apply(&data).await;
     assert_eq!(

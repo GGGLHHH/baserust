@@ -1274,13 +1274,24 @@ expression: spec
             ]
           },
           "holds_platform_role": {
-            "description": "该账号持有任一平台角色(superadmin / 平台管理员)。这样的成员只有持 `platform:roles` 的人能改角色 / 移出\n(防接管,否则 403);前端据此隐藏按钮。",
+            "description": "该账号持有任一平台角色(系统所有者 / 超管 / 平台管理员)。兼容字段:判断能不能管他请看 `manage_permission`。",
             "type": "boolean"
           },
           "id": {
             "description": "账号 id(user id)。",
             "format": "uuid",
             "type": "string"
+          },
+          "manage_permission": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Perm",
+                "description": "改这个成员的组织角色 / 移出他**额外**要的权限(防接管,按他持有的平台角色分级:所有者 / 超管 →\n`platform:superadmins`,平台管理员 → `platform:roles`);不持平台角色 → null。调用者没有它 → 403;前端据此隐藏按钮。"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "roles": {
             "description": "该租户里的租户角色(闭集)。",
@@ -1913,13 +1924,24 @@ expression: spec
                   ]
                 },
                 "holds_platform_role": {
-                  "description": "该账号持有任一平台角色(superadmin / 平台管理员)。这样的成员只有持 `platform:roles` 的人能改角色 / 移出\n(防接管,否则 403);前端据此隐藏按钮。",
+                  "description": "该账号持有任一平台角色(系统所有者 / 超管 / 平台管理员)。兼容字段:判断能不能管他请看 `manage_permission`。",
                   "type": "boolean"
                 },
                 "id": {
                   "description": "账号 id(user id)。",
                   "format": "uuid",
                   "type": "string"
+                },
+                "manage_permission": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Perm",
+                      "description": "改这个成员的组织角色 / 移出他**额外**要的权限(防接管,按他持有的平台角色分级:所有者 / 超管 →\n`platform:superadmins`,平台管理员 → `platform:roles`);不持平台角色 → null。调用者没有它 → 403;前端据此隐藏按钮。"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
                 "roles": {
                   "description": "该租户里的租户角色(闭集)。",
@@ -2130,6 +2152,7 @@ expression: spec
           "ops:read",
           "audit:read",
           "platform:roles",
+          "platform:superadmins",
           "members:read",
           "members:admin",
           "admin:login",
@@ -2520,6 +2543,7 @@ expression: spec
       "RoleName": {
         "description": "角色名的**唯一真相**(封闭集)。角色本身不做动态 CRUD(角色**有哪些权限**才可运行时改,\n见 `role_permissions` 表);故角色集编进代码。wire 串经 `rename`,与 idm.roles.name / JWT\nclaim / `role_permissions.role_name` 同源。加角色 = 加变体 + 补 `ALL`/`display_name`/`scope`/`default_permissions`。",
         "enum": [
+          "owner",
           "superadmin",
           "platform_admin",
           "admin",
@@ -3240,6 +3264,7 @@ expression: spec
               "members:read": "read members",
               "ops:read": "read ops",
               "platform:roles": "roles platform",
+              "platform:superadmins": "superadmins platform",
               "profiles:read": "read profiles",
               "profiles:write": "write profiles",
               "profiles:write:all": "write profiles (all)",
@@ -3395,7 +3420,7 @@ expression: spec
                 }
               }
             },
-            "description": "无 audit:read 权限(superadmin 独占)"
+            "description": "无 audit:read 权限(超管与系统所有者)"
           },
           "404": {
             "content": {
@@ -3483,7 +3508,7 @@ expression: spec
                 }
               }
             },
-            "description": "无 audit:read 权限(superadmin 独占)"
+            "description": "无 audit:read 权限(超管与系统所有者)"
           },
           "404": {
             "content": {
@@ -3541,7 +3566,7 @@ expression: spec
                 }
               }
             },
-            "description": "无 audit:read 权限(superadmin 独占)"
+            "description": "无 audit:read 权限(超管与系统所有者)"
           },
           "404": {
             "content": {
@@ -3691,6 +3716,11 @@ expression: spec
           {
             "oauth2": [
               "platform:roles"
+            ]
+          },
+          {
+            "oauth2": [
+              "platform:superadmins"
             ]
           },
           {
@@ -3850,6 +3880,12 @@ expression: spec
           {
             "oauth2": [
               "members:read",
+              "platform:superadmins"
+            ]
+          },
+          {
+            "oauth2": [
+              "members:read",
               "profiles:read"
             ]
           },
@@ -3912,7 +3948,7 @@ expression: spec
                 }
               }
             },
-            "description": "无 members:admin 权限 / 授出的角色超出自己的权限 / 对方持平台角色(要 platform:roles)/ 没有当前租户"
+            "description": "无 members:admin 权限 / 授出的角色超出自己的权限 / 对方持平台角色(要分级的 platform:roles / platform:superadmins)/ 没有当前租户"
           },
           "404": {
             "content": {
@@ -3985,6 +4021,12 @@ expression: spec
           {
             "oauth2": [
               "members:admin",
+              "platform:superadmins"
+            ]
+          },
+          {
+            "oauth2": [
+              "members:admin",
               "profiles:read"
             ]
           },
@@ -4001,7 +4043,7 @@ expression: spec
             ]
           }
         ],
-        "summary": "按**完整用户名**把已有账号加进本租户(spec §4.5)。精确匹配(邮箱、大小写不同都不算),查不到 → 404\n`account_not_found`(不建账号:账号由平台管理员建)。只能授租户角色,且不能授出自己没有的权限。\n对方持平台角色(superadmin / 平台管理员)→ 要 `platform:roles`(与「移出」同一口径:组织管理员加进来就移不走)。",
+        "summary": "按**完整用户名**把已有账号加进本租户(spec §4.5)。精确匹配(邮箱、大小写不同都不算),查不到 → 404\n`account_not_found`(不建账号:账号由平台管理员建)。只能授租户角色,且不能授出自己没有的权限。\n对方持平台角色 → 按分级要 `platform:roles` / `platform:superadmins`(与「移出」同一口径:组织管理员加进来就移不走)。",
         "tags": [
           "members"
         ]
@@ -4044,7 +4086,7 @@ expression: spec
                 }
               }
             },
-            "description": "无 members:admin 权限 / 越权 / 目标持平台角色(要 platform:roles)/ 没有当前租户"
+            "description": "无 members:admin 权限 / 越权 / 目标持平台角色(要分级的 platform:roles / platform:superadmins)/ 没有当前租户"
           },
           "404": {
             "content": {
@@ -4102,6 +4144,12 @@ expression: spec
             "oauth2": [
               "members:admin",
               "platform:roles"
+            ]
+          },
+          {
+            "oauth2": [
+              "members:admin",
+              "platform:superadmins"
             ]
           },
           {
@@ -4183,7 +4231,7 @@ expression: spec
                 }
               }
             },
-            "description": "无 members:admin 权限 / 越权 / 目标持平台角色(要 platform:roles)/ 没有当前租户"
+            "description": "无 members:admin 权限 / 越权 / 目标持平台角色(要分级的 platform:roles / platform:superadmins)/ 没有当前租户"
           },
           "404": {
             "content": {
@@ -4251,6 +4299,12 @@ expression: spec
             "oauth2": [
               "members:admin",
               "platform:roles"
+            ]
+          },
+          {
+            "oauth2": [
+              "members:admin",
+              "platform:superadmins"
             ]
           },
           {
@@ -4332,7 +4386,7 @@ expression: spec
                 }
               }
             },
-            "description": "角色目录(单页;调用者能授出的平台角色:不含 superadmin,无 platform:roles 时为空)"
+            "description": "角色目录(单页;调用者能授出的平台角色:不含系统所有者,superadmin 要 platform:superadmins,平台管理员要 platform:roles)"
           },
           "401": {
             "content": {
@@ -4362,7 +4416,7 @@ expression: spec
             ]
           }
         ],
-        "summary": "角色目录(分配角色的候选集 = **调用者能授出的平台角色**),单页游标包络(has_more=false)。\n供前端 role-select 拉候选;`name`=机器码,`display_name`=展示名。\nsuperadmin 永不出现(不经接口授予);授平台角色要 `platform:roles`,没有它的调用者(平台管理员)拿到空目录。",
+        "summary": "角色目录(分配角色的候选集 = **调用者能授出的平台角色**),单页游标包络(has_more=false)。\n供前端 role-select 拉候选;`name`=机器码,`display_name`=展示名。\n系统所有者永不出现(不经接口授予);superadmin 只列给持 `platform:superadmins` 的调用者(系统所有者),\n平台管理员角色只列给持 `platform:roles` 的(超管、所有者);平台管理员拿到空目录。",
         "tags": [
           "users"
         ]
@@ -4522,7 +4576,7 @@ expression: spec
                 }
               }
             },
-            "description": "无 users:admin 权限(仅 superadmin)"
+            "description": "无 users:admin 权限(平台管理员、超管与系统所有者才有)"
           },
           "422": {
             "content": {
@@ -4618,7 +4672,7 @@ expression: spec
             ]
           }
         ],
-        "summary": "建号(原子含角色)。`by` = 当前 superadmin。",
+        "summary": "建号(原子含角色)。`by` = 当前操作者(平台管理员 / 超管 / 系统所有者)。",
         "tags": [
           "users"
         ]
@@ -4759,7 +4813,7 @@ expression: spec
             ]
           }
         ],
-        "summary": "详情。不存在/软删 → 404(superadmin 看全部,不 404-隐藏 ownership)。",
+        "summary": "详情。不存在/软删 → 404(持 users:admin 的看全部,不 404-隐藏 ownership)。",
         "tags": [
           "users"
         ]
@@ -4999,7 +5053,7 @@ expression: spec
                 }
               }
             },
-            "description": "无 audit:read 权限(superadmin 独占)"
+            "description": "无 audit:read 权限(超管与系统所有者)"
           },
           "404": {
             "content": {
@@ -5110,7 +5164,7 @@ expression: spec
                 }
               }
             },
-            "description": "无 users:admin 权限 / 目标持平台角色而无 platform:roles"
+            "description": "无 users:admin 权限 / 目标持平台角色而无对应的 platform:roles / platform:superadmins"
           },
           "413": {
             "content": {
@@ -5351,7 +5405,7 @@ expression: spec
                 }
               }
             },
-            "description": "无 users:admin 权限 / 目标持平台角色而无 platform:roles"
+            "description": "无 users:admin 权限 / 目标持平台角色而无对应的 platform:roles / platform:superadmins"
           },
           "422": {
             "content": {
@@ -5509,7 +5563,7 @@ expression: spec
                 }
               }
             },
-            "description": "无 ops:read 权限(superadmin 独占)"
+            "description": "无 ops:read 权限(系统所有者独占)"
           }
         },
         "security": [
@@ -5568,7 +5622,7 @@ expression: spec
                 }
               }
             },
-            "description": "无 ops:read 权限(superadmin 独占)"
+            "description": "无 ops:read 权限(系统所有者独占)"
           }
         },
         "security": [
@@ -5702,7 +5756,7 @@ expression: spec
                 }
               }
             },
-            "description": "无 ops:read 权限(superadmin 独占)"
+            "description": "无 ops:read 权限(系统所有者独占)"
           },
           "422": {
             "content": {
@@ -6228,7 +6282,7 @@ expression: spec
                 }
               }
             },
-            "description": "无 tenants:admin 权限 / 移出持平台角色的账号而无 platform:roles"
+            "description": "无 tenants:admin 权限 / 移出持平台角色的账号而无对应的 platform:roles / platform:superadmins"
           },
           "404": {
             "content": {
@@ -6316,7 +6370,7 @@ expression: spec
                 }
               }
             },
-            "description": "无 tenants:admin 权限 / 改持平台角色的成员而无 platform:roles"
+            "description": "无 tenants:admin 权限 / 改持平台角色的成员而无对应的 platform:roles / platform:superadmins"
           },
           "404": {
             "content": {
@@ -6496,6 +6550,12 @@ expression: spec
           {
             "oauth2": [
               "widgets:read",
+              "platform:superadmins"
+            ]
+          },
+          {
+            "oauth2": [
+              "widgets:read",
               "profiles:read"
             ]
           },
@@ -6581,7 +6641,7 @@ expression: spec
                 }
               }
             },
-            "description": "superadmin 不能注销自己(superadmin 不经任何接口撤销)"
+            "description": "系统所有者不能注销自己(系统所有者不经任何接口撤销)"
           },
           "422": {
             "content": {
@@ -8129,7 +8189,7 @@ expression: spec
         ]
       },
       "put": {
-        "description": "条件权限:路径里的 user_id 不是调用者本人(改别人)时另需 `profiles:write:all` + `platform:roles`(缺 → 403)。",
+        "description": "条件权限:路径里的 user_id 不是调用者本人(改别人)时另需 `profiles:write:all` + `platform:superadmins`(缺 → 403)。",
         "operationId": "put_profile",
         "parameters": [
           {
@@ -8192,7 +8252,7 @@ expression: spec
                 }
               }
             },
-            "description": "无 profiles:write / 改别人缺 profiles:write:all 或 platform:roles(平台级;平台管理员改别人走后台资料接口)"
+            "description": "无 profiles:write / 改别人缺 profiles:write:all 或 platform:superadmins(平台级;平台管理员 / 超管改别人走后台资料接口)"
           },
           "422": {
             "content": {
@@ -8212,7 +8272,7 @@ expression: spec
             ]
           }
         ],
-        "summary": "按 id 全量替换 upsert 资料(`profiles:write`,**平台级**);改别人还要 `profiles:write:all` **和** `platform:roles`\n(只有 superadmin —— 防平台管理员改 superadmin 的资料;平台管理员改普通账号走后台 `PUT /admin/auth/users/{id}/profile`)。\n未建 → 201,已有 → 200(PUT 即建即替,RFC 7231 本义;profile 无独立 POST)。本人改自己走 `PUT /profiles/me`。",
+        "summary": "按 id 全量替换 upsert 资料(`profiles:write`,**平台级**);改别人还要 `profiles:write:all` **和** `platform:superadmins`\n(只有系统所有者 —— 本端点查不到目标角色,按最高一级收紧;平台管理员 / 超管改别人走后台 `PUT /admin/auth/users/{id}/profile`)。\n未建 → 201,已有 → 200(PUT 即建即替,RFC 7231 本义;profile 无独立 POST)。本人改自己走 `PUT /profiles/me`。",
         "tags": [
           "profiles"
         ],
@@ -8220,7 +8280,7 @@ expression: spec
           {
             "scopes": [
               "profiles:write:all",
-              "platform:roles"
+              "platform:superadmins"
             ],
             "when": "other_user"
           }

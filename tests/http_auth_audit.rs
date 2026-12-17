@@ -6,7 +6,7 @@
 //! `server.auth_events`(`AuthEventRepo::insert`)写行、`server.auth_bus.publish` 推帧,再经 HTTP 断言。
 //!
 //! 授权口径(seed 策略):`/api/v1/admin` 组闸要后台准入(租户 `admin:login` 或任一平台级权限),
-//! 四个端点内再 gate `audit:read`(superadmin 独占;平台管理员有 users:admin 也不行)。
+//! 四个端点内再 gate `audit:read`(超管与系统所有者才有;平台管理员有 users:admin 也不行)。
 //!
 //! covers: GET /api/v1/admin/auth/auth-events
 //! covers: GET /api/v1/admin/auth/auth-events/stats
@@ -197,7 +197,7 @@ async fn all_endpoints_require_login_401() {
 }
 
 /// 权限矩阵:普通用户(无 admin:login)被组闸挡 403;admin 能进后台但无 audit:read → 403;
-/// 平台管理员(users:admin / tenants:admin 都有,但 audit:read 是 superadmin 独占)→ 403;
+/// 平台管理员(users:admin / tenants:admin 都有,但 audit:read 只有超管与系统所有者有)→ 403;
 /// 降权令牌(scope 不含 audit:read / 一个后台准入权限都不含)即便 role 是 superadmin 也 403。
 #[tokio::test]
 async fn all_endpoints_forbid_without_audit_read_403() {

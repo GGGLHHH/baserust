@@ -30,8 +30,8 @@ use baserust::app::adapters::ContentAvatarProbe;
 use baserust::features::profile::{InMemoryProfileRepo, ProfileService};
 use baserust::kernel::authorization::Permission;
 use http_support::{
-    ADMIN, Client, DEFAULT_TENANT, PASSWORD, SUPERADMIN, TestServer, USER, expect, expect_error,
-    expect_json, mint, superadmin_token, user_token,
+    ADMIN, Client, DEFAULT_TENANT, OWNER, PASSWORD, SUPERADMIN, TestServer, USER, expect,
+    expect_error, expect_json, mint, owner_token, superadmin_token, user_token,
 };
 use reqwest::multipart::{Form, Part};
 use reqwest::{Method, Response, StatusCode};
@@ -125,9 +125,9 @@ async fn put_my_avatar_id(client: &Client, content_id: &str) -> Response {
         .await
 }
 
-/// 平台管理员会话(平台角色 superadmin:持 `profiles:*`)。
-fn platform_admin(server: &TestServer) -> Client {
-    server.bearer(&superadmin_token(Uuid::now_v7(), vec![]))
+/// 系统所有者会话(平台角色 owner:持 `profiles:*` 与按 id 改别人资料要的 `platform:superadmins`)。
+fn owner_session(server: &TestServer) -> Client {
+    server.bearer(&owner_token(Uuid::now_v7(), vec![]))
 }
 
 /// 别的租户里的一个成员(随机租户、随机主体)。
@@ -188,7 +188,7 @@ async fn me_blank_before_creation_then_equals_by_id() {
 
     let me = expect_json(user.get(ME).await, StatusCode::OK).await;
     let by_id = expect_json(
-        platform_admin(&server).get(&profile_path(&user_id)).await,
+        owner_session(&server).get(&profile_path(&user_id)).await,
         StatusCode::OK,
     )
     .await;
@@ -357,7 +357,7 @@ async fn put_me_validation_and_bad_input() {
 // ───────────────────────────── 前台:按 id 读 / 写(平台级) ─────────────────────────────
 
 /// 按 id 读 / 写别人的资料是**平台级**权限:租户成员(含租户管理员)读别人 → 403、改别人 → 403(且不落库);
-/// 平台管理员可读、可替任何人建(201)/ 改(200)。资料全局一份,租户管理员不能改所有人的资料。
+/// 平台级的系统所有者可读、可替任何人建(201)/ 改(200)。资料全局一份,租户管理员不能改所有人的资料。
 #[tokio::test]
 async fn by_id_access_is_platform_only() {
     let server = TestServer::start().await;
@@ -365,7 +365,7 @@ async fn by_id_access_is_platform_only() {
     let tenant_admin = server.login(ADMIN, PASSWORD).await;
     let admin_id = my_id(&tenant_admin).await;
     let (fresh, fresh_id) = fresh_user(&server);
-    let platform_admin_client = platform_admin(&server);
+    let platform_admin_client = owner_session(&server);
 
     for client in [&user, &tenant_admin] {
         expect_error(
@@ -424,9 +424,10 @@ async fn by_id_access_is_platform_only() {
     assert_eq!(me["display_name"], "ByPlatformAgain");
 }
 
-/// 防接管:按 id 改**别人**的资料另要 `platform:roles`(只有 superadmin)。平台管理员(`platform_admin`,持
-/// `profiles:write:all` 但没有 `platform:roles`)改 superadmin / 普通账号的资料 → 403 且不落库;改自己(按 id)照常;
-/// 改普通账号走后台 `PUT /admin/auth/users/{id}/profile` 照常(那里按目标的平台角色判闸)。superadmin 改别人仍可。
+/// 防接管:按 id 改**别人**的资料另要 `platform:superadmins`(只有系统所有者;本端点查不到目标角色,按最高一级收紧)。
+/// 平台管理员(持 `profiles:write:all`)改 superadmin / 普通账号的资料 → 403 且不落库;改自己(按 id)照常;
+/// 改普通账号走后台 `PUT /admin/auth/users/{id}/profile` 照常(那里按目标的平台角色分级判闸)。
+/// 超管经本端点改别人也 403(走后台接口);系统所有者改别人仍可。
 #[tokio::test]
 async fn platform_admin_cannot_put_others_profile_by_id() {
     let server = TestServer::start().await;
@@ -502,26 +503,38 @@ async fn platform_admin_cannot_put_others_profile_by_id() {
     )
     .await;
 
-    // superadmin 改别人仍可
-    let profile = expect_json(
+    // 超管经本端点改别人:403(改别人走后台接口);系统所有者改别人仍可
+    expect_error(
         superadmin
             .put_json(
                 &profile_path(&user_id),
                 &json!({ "display_name": "BySuper" }),
             )
             .await,
+        StatusCode::FORBIDDEN,
+        "forbidden",
+    )
+    .await;
+    let owner = server.login(OWNER, PASSWORD).await;
+    let profile = expect_json(
+        owner
+            .put_json(
+                &profile_path(&user_id),
+                &json!({ "display_name": "ByOwner" }),
+            )
+            .await,
         StatusCode::OK,
     )
     .await;
-    assert_eq!(profile["display_name"], "BySuper");
+    assert_eq!(profile["display_name"], "ByOwner");
 }
 
-/// superadmin 的降权令牌:scope 里缺 `platform:roles` → 按 id 改别人 403(scope 只收窄不放大)。
+/// 系统所有者的降权令牌:scope 里缺 `platform:superadmins` → 按 id 改别人 403(scope 只收窄不放大)。
 #[tokio::test]
-async fn put_others_profile_needs_platform_roles_in_scope() {
+async fn put_others_profile_needs_platform_superadmins_in_scope() {
     let server = TestServer::start().await;
     let (_, target) = fresh_user(&server);
-    let narrowed = server.bearer(&superadmin_token(
+    let narrowed = server.bearer(&owner_token(
         Uuid::now_v7(),
         vec![Permission::ProfileWrite, Permission::ProfileWriteAll],
     ));
@@ -533,12 +546,12 @@ async fn put_others_profile_needs_platform_roles_in_scope() {
         "forbidden",
     )
     .await;
-    let full = server.bearer(&superadmin_token(
+    let full = server.bearer(&owner_token(
         Uuid::now_v7(),
         vec![
             Permission::ProfileWrite,
             Permission::ProfileWriteAll,
-            Permission::PlatformRoles,
+            Permission::PlatformSuperadmins,
         ],
     ));
     expect(
@@ -554,7 +567,7 @@ async fn put_others_profile_needs_platform_roles_in_scope() {
 async fn get_missing_profile_is_404() {
     let server = TestServer::start().await;
     expect_error(
-        platform_admin(&server)
+        owner_session(&server)
             .get(&profile_path(&Uuid::now_v7().to_string()))
             .await,
         StatusCode::NOT_FOUND,
@@ -614,7 +627,7 @@ async fn scoped_platform_tokens_gate_read_and_write() {
 #[tokio::test]
 async fn by_id_bad_path_is_400() {
     let server = TestServer::start().await;
-    let platform_admin_client = platform_admin(&server);
+    let platform_admin_client = owner_session(&server);
     expect_error(
         platform_admin_client.get(&profile_path("not-a-uuid")).await,
         StatusCode::BAD_REQUEST,
@@ -1035,11 +1048,11 @@ async fn avatar_dangling_after_content_delete_degrades() {
     .await;
 }
 
-/// 平台管理员(write:all)也不能把**自己的**头像绑成别人的头像(owner 必须是目标用户)。
+/// 持 write:all 的平台角色(系统所有者)也不能把**自己的**头像绑成别人的头像(content 的 owner 必须是目标用户)。
 #[tokio::test]
 async fn write_all_cannot_bind_foreign_content_to_others() {
     let server = TestServer::start().await;
-    let platform_admin_client = platform_admin(&server);
+    let platform_admin_client = owner_session(&server);
     let user_id = seed_id(&server, USER).await;
     let platform_admin_avatar = my_avatar_id(&platform_admin_client, "image/png").await;
     expect_error(

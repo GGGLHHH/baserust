@@ -1,8 +1,8 @@
-//! 平台管理员(`platform_admin`)与 superadmin 独占权限的**黑盒 HTTP 验收测试**(2026-11-26 角色补充):
-//! - superadmin 独占:运维(系统监控 `ops:read`)、认证审计(`audit:read`)、任命 / 撤销平台管理员(`platform:roles`);
+//! 平台角色分级的**黑盒 HTTP 验收测试**(2026-11-26 角色补充,2026-12-17 加系统所有者):
+//! - 系统所有者(owner)独占:运维(系统监控 `ops:read`)、任免超管(`platform:superadmins`);只由 seed 声明,接口授不出 / 撤不掉;
+//! - 超管(superadmin,可多个)才有:认证审计(`audit:read`)、任命 / 撤销平台管理员(`platform:roles`);超管之间不能互相管;
 //! - 平台管理员:组织管理 + 普通账号管理都能做,但碰不到持有平台角色的账号(superadmin / 其他平台管理员);
-//! - superadmin 只由 seed 声明:任何接口都授不出、也撤不掉;
-//! - 防接管:组织成员接口(平台 / 组织内)改角色 / 移出持平台角色的账号同样要 `platform:roles`。
+//! - 防接管:组织成员接口(平台 / 组织内)改角色 / 移出持平台角色的账号同样按分级要 `platform:roles` / `platform:superadmins`。
 //!
 //! 平台管理员都经真实接口产生:superadmin 后台登录 → 角色目录取 `platform_admin` → 建号授予 → 该账号后台登录。
 
@@ -11,11 +11,12 @@ use crate::http_support;
 use reqwest::Response;
 use reqwest::multipart::{Form, Part};
 use serde_json::Value;
+use std::slice;
 use std::sync::{Arc, Mutex};
 
 use baserust::features::users::UserAdminService;
 use http_support::{
-    ADMIN, Client, PASSWORD, SUPERADMIN, TestServer, USER, expect, expect_error, expect_json,
+    ADMIN, Client, OWNER, PASSWORD, SUPERADMIN, TestServer, USER, expect, expect_error, expect_json,
 };
 use reqwest::StatusCode;
 use serde_json::json;
@@ -309,10 +310,11 @@ async fn platform_admin_can_manage_orgs_and_plain_accounts() {
     assert!(catalog_names(&platform_admin).await.is_empty());
 }
 
-/// 系统监控与认证审计是 superadmin 独占:平台管理员 403,且 /permissions/me 里没有 ops:read / audit:read / platform:roles。
+/// 系统监控(所有者独占)与认证审计(超管与所有者):平台管理员都 403,且 /permissions/me 里没有 ops:read / audit:read / platform:roles。
 #[tokio::test]
 async fn platform_admin_cannot_see_monitoring_or_audit() {
     let (server, superadmin) = start().await;
+    let owner = server.login_admin(OWNER, PASSWORD).await;
     let (platform_admin_id, platform_admin) = appoint(&server, &superadmin, "pa1").await;
 
     for path in [
@@ -330,13 +332,17 @@ async fn platform_admin_cannot_see_monitoring_or_audit() {
             "forbidden",
         )
         .await;
-        // 对照:superadmin 能看(stream 是 SSE 长连接,只看状态码)
+        // 对照:系统所有者都能看;超管能看登录日志(audit:read),看不到系统监控(ops:read 归所有者独占)。
+        // stream 是 SSE 长连接,只看状态码。
+        let response = owner.get(&path).await;
+        assert_eq!(response.status(), StatusCode::OK, "系统所有者应能读 {path}");
+        let expected = if path.starts_with("/api/v1/admin/monitoring") {
+            StatusCode::FORBIDDEN
+        } else {
+            StatusCode::OK
+        };
         let response = superadmin.get(&path).await;
-        assert_eq!(
-            response.status(),
-            StatusCode::OK,
-            "superadmin 应能读 {path}"
-        );
+        assert_eq!(response.status(), expected, "超管读 {path}");
     }
 
     let permissions = list_permissions(&platform_admin).await;
@@ -354,7 +360,6 @@ async fn platform_admin_cannot_see_monitoring_or_audit() {
     }
     let permissions = list_permissions(&superadmin).await;
     for present in [
-        "ops:read",
         "audit:read",
         "platform:roles",
         "users:admin",
@@ -363,6 +368,24 @@ async fn platform_admin_cannot_see_monitoring_or_audit() {
         assert!(
             permissions.contains(&present.to_owned()),
             "superadmin 应有 {present}: {permissions:?}"
+        );
+    }
+    for absent in ["ops:read", "platform:superadmins"] {
+        assert!(
+            !permissions.contains(&absent.to_owned()),
+            "superadmin 不该有所有者独占的 {absent}: {permissions:?}"
+        );
+    }
+    let permissions = list_permissions(&owner).await;
+    for present in [
+        "ops:read",
+        "platform:superadmins",
+        "audit:read",
+        "platform:roles",
+    ] {
+        assert!(
+            permissions.contains(&present.to_owned()),
+            "系统所有者应有 {present}: {permissions:?}"
         );
     }
 }
@@ -405,7 +428,7 @@ async fn platform_admin_cannot_touch_superadmin() {
     assert_eq!(user["roles"], json!(["superadmin"]));
 }
 
-/// 平台管理员之间互相也碰不到(只有 superadmin 能管平台管理员)。
+/// 平台管理员之间互相也碰不到(只有超管 / 系统所有者能管平台管理员)。
 #[tokio::test]
 async fn platform_admin_cannot_touch_other_platform_admin() {
     let (server, superadmin) = start().await;
@@ -557,12 +580,12 @@ async fn superadmin_can_appoint_and_revoke_platform_admin() {
     .await;
 }
 
-/// superadmin 角色不经任何接口授出 / 撤销(只由 seed 声明):
-/// 目录里没有它;拿到它的 id 建号 / 改角色也 403(superadmin 本人去授给别人也一样);superadmin 去掉自己的也 403;
-/// 组织成员接口里它不是组织角色 → 422。superadmin 本人能改自己的资料 / 密码,不能删自己。
+/// 系统所有者角色不经任何接口授出 / 撤销(只由 seed 声明):
+/// 目录里没有它;拿到它的 id 建号 / 改角色也 403(所有者本人去授给别人也一样);所有者去掉自己的也 403;
+/// 组织成员接口里它不是组织角色 → 422。所有者本人能经后台改自己的资料 / 密码,不能删自己。
 #[tokio::test]
-async fn superadmin_role_never_grantable_via_api() {
-    // 从组合根拿到账号管理服务:目录接口不列 superadmin,只有服务层的平台角色目录里查得到它的 id
+async fn owner_role_never_grantable_via_api() {
+    // 从组合根拿到账号管理服务:目录接口不列 owner,只有服务层的平台角色目录里查得到它的 id
     let slot: Arc<Mutex<Option<UserAdminService>>> = Arc::default();
     let server = {
         let slot = slot.clone();
@@ -570,31 +593,33 @@ async fn superadmin_role_never_grantable_via_api() {
             .await
     };
     let service = slot.lock().unwrap().clone().unwrap();
-    let superadmin_role = service
+    let owner_role = service
         .list_roles()
         .await
         .unwrap()
         .items
         .into_iter()
-        .find(|r| r.name.as_str() == "superadmin")
-        .expect("服务层平台角色目录应有 superadmin")
+        .find(|r| r.name.as_str() == "owner")
+        .expect("服务层平台角色目录应有 owner")
         .id
         .to_string();
+    let owner = server.login_admin(OWNER, PASSWORD).await;
     let superadmin = server.login_admin(SUPERADMIN, PASSWORD).await;
-    let (_platform_admin, platform_admin) = appoint(&server, &superadmin, "pa1").await;
+    let (_platform_admin, platform_admin) = appoint(&server, &owner, "pa1").await;
 
+    let catalog = catalog_names(&owner).await;
+    assert!(!catalog.contains(&"owner".to_owned()), "{catalog:?}");
     assert!(
-        !catalog_names(&superadmin)
-            .await
-            .contains(&"superadmin".to_owned())
+        catalog.contains(&"superadmin".to_owned()),
+        "所有者能任免超管:{catalog:?}"
     );
 
-    // 建号带 superadmin:superadmin 本人、平台管理员都 403
-    for client in [&superadmin, &platform_admin] {
+    // 建号带 owner:所有者本人、超管、平台管理员都 403
+    for client in [&owner, &superadmin, &platform_admin] {
         expect_error(
             client.post_json(
                 USERS,
-                &json!({ "username": "second-root", "email": null, "password": "pwd123", "roles": [superadmin_role] }),
+                &json!({ "username": "second-owner", "email": null, "password": "pwd123", "roles": [owner_role] }),
             )
             .await,
             StatusCode::FORBIDDEN,
@@ -602,14 +627,14 @@ async fn superadmin_role_never_grantable_via_api() {
         )
         .await;
     }
-    // 改角色授 superadmin:403
-    let plain = create_account(&superadmin, "plain1", &[]).await;
-    for client in [&superadmin, &platform_admin] {
+    // 改角色授 owner:403
+    let plain = create_account(&owner, "plain1", &[]).await;
+    for client in [&owner, &superadmin, &platform_admin] {
         expect_error(
             client
                 .put_json(
                     &format!("{}/roles", user_url(&plain)),
-                    &json!({ "roles": [superadmin_role] }),
+                    &json!({ "roles": [owner_role] }),
                 )
                 .await,
             StatusCode::FORBIDDEN,
@@ -617,14 +642,14 @@ async fn superadmin_role_never_grantable_via_api() {
         )
         .await;
     }
-    // superadmin 去掉自己的 superadmin(清空 / 换成平台管理员都不行):403
-    let superadmin_id = find_id(&superadmin, SUPERADMIN).await;
-    let platform_admin_role = role_id(&superadmin, "platform_admin").await;
-    for roles in [json!([]), json!([platform_admin_role])] {
+    // 所有者去掉自己的 owner(清空 / 换成超管都不行):403
+    let owner_id = find_id(&owner, OWNER).await;
+    let superadmin_role = role_id(&owner, "superadmin").await;
+    for roles in [json!([]), json!([superadmin_role])] {
         expect_error(
-            superadmin
+            owner
                 .put_json(
-                    &format!("{}/roles", user_url(&superadmin_id)),
+                    &format!("{}/roles", user_url(&owner_id)),
                     &json!({ "roles": roles }),
                 )
                 .await,
@@ -633,22 +658,22 @@ async fn superadmin_role_never_grantable_via_api() {
         )
         .await;
     }
-    // 保留 superadmin 的改动(再加个平台管理员)不算授出 / 撤销
+    // 保留 owner 的改动(再兼个超管)不算授出 / 撤销
     expect_json(
-        superadmin
+        owner
             .put_json(
-                &format!("{}/roles", user_url(&superadmin_id)),
-                &json!({ "roles": [superadmin_role, platform_admin_role] }),
+                &format!("{}/roles", user_url(&owner_id)),
+                &json!({ "roles": [owner_role, superadmin_role] }),
             )
             .await,
         StatusCode::OK,
     )
     .await;
-    // superadmin 本人可以改自己的资料 / 密码,但不能删自己
+    // 所有者本人可以改自己的资料 / 密码,但不能删自己
     expect_json(
-        superadmin
+        owner
             .put_json(
-                &format!("{}/profile", user_url(&superadmin_id)),
+                &format!("{}/profile", user_url(&owner_id)),
                 &json!({ "display_name": "Root", "phone": null, "avatar_content_id": null }),
             )
             .await,
@@ -656,46 +681,129 @@ async fn superadmin_role_never_grantable_via_api() {
     )
     .await;
     expect(
-        superadmin
+        owner
             .post_json(
-                &format!("{}/password", user_url(&superadmin_id)),
+                &format!("{}/password", user_url(&owner_id)),
                 &json!({ "new_password": "newroot1" }),
             )
             .await,
         StatusCode::NO_CONTENT,
     )
     .await;
-    let superadmin = server.login_admin(SUPERADMIN, "newroot1").await;
+    let owner = server.login_admin(OWNER, "newroot1").await;
     expect_error(
-        superadmin.delete(&user_url(&superadmin_id)).await,
+        owner.delete(&user_url(&owner_id)).await,
         StatusCode::CONFLICT,
         "conflict",
     )
     .await;
+    // 超管、平台管理员对所有者的账号做任何账号管理写操作都 403
+    assert_account_writes_forbidden(&superadmin, &owner_id).await;
+    assert_account_writes_forbidden(&platform_admin, &owner_id).await;
 
-    // 组织成员接口:superadmin 不是组织角色 → 422(平台 PUT 与组织内加成员都一样)
-    expect_error(
-        superadmin
-            .put_json(
-                &format!("{TENANTS}/{DEFAULT_TENANT}/members/{plain}"),
-                &json!({ "roles": ["superadmin"] }),
-            )
-            .await,
-        StatusCode::UNPROCESSABLE_ENTITY,
-        "validation",
-    )
-    .await;
+    // 组织成员接口:owner / superadmin 都不是组织角色 → 422(平台 PUT 与组织内加成员都一样)
+    for role in ["owner", "superadmin"] {
+        expect_error(
+            owner
+                .put_json(
+                    &format!("{TENANTS}/{DEFAULT_TENANT}/members/{plain}"),
+                    &json!({ "roles": [role] }),
+                )
+                .await,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation",
+        )
+        .await;
+        expect_error(
+            owner
+                .post_json(MEMBERS, &json!({ "username": "plain1", "roles": [role] }))
+                .await,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation",
+        )
+        .await;
+    }
+}
+
+/// 系统所有者任免超管(可以有多个);超管之间不能互相管,也任免不了超管:
+/// 超管的目录里没有 superadmin,拿到 id 建号 / 授予也 403;对另一个超管的任何账号管理写操作都 403。
+#[tokio::test]
+async fn owner_appoints_and_revokes_superadmins() {
+    let server = TestServer::start().await;
+    let owner = server.login_admin(OWNER, PASSWORD).await;
+    let superadmin = server.login_admin(SUPERADMIN, PASSWORD).await;
+    let superadmin_role = role_id(&owner, "superadmin").await;
+
+    // 所有者任命第二个超管:建号即授予,对方能进后台、拿到超管的权限(不含所有者独占的)
+    let second = create_account(&owner, "sa2", slice::from_ref(&superadmin_role)).await;
+    let sa2 = server.login_admin("sa2", "pwd123").await;
+    let permissions = list_permissions(&sa2).await;
+    assert!(
+        permissions.contains(&"platform:roles".to_owned()),
+        "{permissions:?}"
+    );
+    assert!(
+        permissions.contains(&"audit:read".to_owned()),
+        "{permissions:?}"
+    );
+    for absent in ["platform:superadmins", "ops:read"] {
+        assert!(
+            !permissions.contains(&absent.to_owned()),
+            "超管不该有 {absent}:{permissions:?}"
+        );
+    }
+
+    // 超管任免不了超管:目录里没有,拿到 id 建号 / 授予也 403
+    assert!(
+        !catalog_names(&superadmin)
+            .await
+            .contains(&"superadmin".to_owned())
+    );
     expect_error(
         superadmin
             .post_json(
-                MEMBERS,
-                &json!({ "username": "plain1", "roles": ["superadmin"] }),
+                USERS,
+                &json!({ "username": "sa3", "email": null, "password": "pwd123", "roles": [superadmin_role] }),
             )
             .await,
-        StatusCode::UNPROCESSABLE_ENTITY,
-        "validation",
+        StatusCode::FORBIDDEN,
+        "forbidden",
     )
     .await;
+    let plain = create_account(&superadmin, "plain2", &[]).await;
+    expect_error(
+        superadmin
+            .put_json(
+                &format!("{}/roles", user_url(&plain)),
+                &json!({ "roles": [superadmin_role] }),
+            )
+            .await,
+        StatusCode::FORBIDDEN,
+        "forbidden",
+    )
+    .await;
+    // 超管之间不能互相管(改信息 / 资料 / 角色 / 密码 / 头像 / 删除都 403),两个方向都一样
+    assert_account_writes_forbidden(&superadmin, &second).await;
+    let first = find_id(&owner, SUPERADMIN).await;
+    assert_account_writes_forbidden(&sa2, &first).await;
+
+    // 所有者撤销超管:200,之后它的新令牌不再有超管权限
+    expect_json(
+        owner
+            .put_json(
+                &format!("{}/roles", user_url(&second)),
+                &json!({ "roles": [] }),
+            )
+            .await,
+        StatusCode::OK,
+    )
+    .await;
+    let demoted = server.login("sa2", "pwd123").await;
+    let permissions = list_permissions(&demoted).await;
+    assert!(
+        !permissions.contains(&"users:admin".to_owned()),
+        "{permissions:?}"
+    );
 }
 
 /// 组织成员接口防接管:组织管理员(默认组织 admin)不能把 superadmin 移出组织、也不能改他在组织里的角色
@@ -815,8 +923,8 @@ async fn tenant_admin_cannot_remove_superadmin_from_org() {
     );
 }
 
-/// 两个成员列表接口都标出「持平台角色」的成员(看原始平台角色名),前端据此隐藏改角色 / 移出;
-/// 写操作的成员响应同样带这个标记。
+/// 两个成员列表接口都标出「持平台角色」的成员(看原始平台角色名)和管他要的权限(`manage_permission`,按平台角色分级),
+/// 前端据此隐藏改角色 / 移出;写操作的成员响应同样带这两个字段。
 #[tokio::test]
 async fn member_lists_flag_platform_role_holders() {
     let (server, superadmin) = start().await;
@@ -833,9 +941,10 @@ async fn member_lists_flag_platform_role_holders() {
     )
     .await;
     assert_eq!(member["holds_platform_role"], true, "{member}");
+    assert_eq!(member["manage_permission"], "platform:roles", "{member}");
 
-    let flags = |list: &Value| -> Vec<(String, bool)> {
-        let mut out: Vec<(String, bool)> = list["items"]
+    let flags = |list: &Value| -> Vec<(String, bool, Value)> {
+        let mut out: Vec<(String, bool, Value)> = list["items"]
             .as_array()
             .unwrap_or_else(|| panic!("items 应是数组: {list}"))
             .iter()
@@ -845,17 +954,21 @@ async fn member_lists_flag_platform_role_holders() {
                     row["holds_platform_role"]
                         .as_bool()
                         .unwrap_or_else(|| panic!("缺 holds_platform_role: {row}")),
+                    row.get("manage_permission")
+                        .cloned()
+                        .unwrap_or_else(|| panic!("缺 manage_permission: {row}")),
                 )
             })
             .collect();
-        out.sort();
+        out.sort_by(|left, right| left.0.cmp(&right.0));
         out
     };
     let expected = vec![
-        (ADMIN.to_owned(), false),
-        ("pa1".to_owned(), true),
-        (SUPERADMIN.to_owned(), true),
-        (USER.to_owned(), false),
+        (ADMIN.to_owned(), false, Value::Null),
+        (OWNER.to_owned(), true, json!("platform:superadmins")),
+        ("pa1".to_owned(), true, json!("platform:roles")),
+        (SUPERADMIN.to_owned(), true, json!("platform:superadmins")),
+        (USER.to_owned(), false, Value::Null),
     ];
     // 平台接口
     let members = expect_json(

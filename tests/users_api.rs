@@ -37,8 +37,8 @@ use baserust::features::widget::{
 use baserust::kernel::authorization::{Permission, Policy};
 use idm::{FakeHasher, InMemoryRoleRepo, InMemorySessionRepo, InMemoryUserRepo, RoleRepo};
 
-/// 内存 app + 两个令牌:`superadmin`(有 users:admin,满权)与 `admin`(只有 admin:login)。
-/// idm user/role repo 共享并预置角色(superadmin/platform_admin/admin/user,即 RoleName 闭集;目录接口不列 superadmin,
+/// 内存 app + 两个令牌:`owner`(有 users:admin,满权)与 `admin`(只有 admin:login)。
+/// idm user/role repo 共享并预置角色(owner/platform_admin/admin/user,即 RoleName 闭集;目录接口不列 owner,
 /// 目标高权账号用 platform_admin —— 动持平台角色的账号要 platform:roles,中间管理员没有);profile repo 三方共享 →
 /// 富化可端到端断言。auth 服务用独立占位 repo(本套不测真实登录)。
 async fn test_app() -> TestApp {
@@ -49,6 +49,7 @@ async fn test_app() -> TestApp {
     let memory_users = InMemoryUserRepo::new();
     let memory_roles = InMemoryRoleRepo::new_shared_with(&memory_users);
     for (name, display) in [
+        ("owner", "Owner"),
         ("superadmin", "Super"),
         ("platform_admin", "Platform Admin"),
         ("admin", "Admin"),
@@ -81,14 +82,14 @@ async fn test_app() -> TestApp {
         None,
     );
 
-    // policy(归 app):superadmin 满权(含 users:admin + profiles:write:all);admin 仅后台准入。
+    // policy(归 app):owner 满权(含 users:admin + profiles:write:all);admin 仅后台准入。
     // `useradmin` = **中间管理员**:有 users:admin 但非满权 —— 提权闸真正要拦的那类主体
     // (见 users/adapters/http/routes.rs 头注)。线上 seed 里没有这个角色,但 role→perms 是运行期可改的
-    // (`role_permissions` 表),superadmin 随时能造出这类主体,故闸必须对它成立。
-    // 多租户:superadmin(平台角色)只取平台级权限(含 users:admin、profiles:write:all);超管令牌在默认租户里
+    // (`role_permissions` 表),owner 随时能造出这类主体,故闸必须对它成立。
+    // 多租户:owner(平台角色)只取平台级权限(含 users:admin、profiles:write:all);超管令牌在默认租户里
     // 兼任的 `tenant_all` 租户角色给全部租户级权限 —— 合起来仍是「满权」。
     let policy = Policy::new([
-        ("superadmin".to_owned(), Permission::ALL.to_vec()),
+        ("owner".to_owned(), Permission::ALL.to_vec()),
         (
             "tenant_all".to_owned(),
             Permission::ALL
@@ -139,11 +140,11 @@ async fn test_app() -> TestApp {
     };
     let app = build_router(state, &Config::default(), Mount::Both);
 
-    let superadmin = signer
+    let owner = signer
         .mint_scoped(
             Uuid::now_v7(),
-            "superadmin",
-            vec!["superadmin".to_owned()],
+            "owner",
+            vec!["owner".to_owned()],
             Some(ScopedTenant {
                 id: DEFAULT_TENANT_ID.as_uuid(),
                 roles: vec!["tenant_all".to_owned()],
@@ -165,18 +166,14 @@ async fn test_app() -> TestApp {
             900,
         )
         .unwrap();
-    TestApp {
-        app,
-        superadmin,
-        admin,
-    }
+    TestApp { app, owner, admin }
 }
 
 /// 内存 app 及其两枚令牌(见 [`test_app`])。
 struct TestApp {
     app: Router,
-    /// superadmin 的令牌(满权)。
-    superadmin: String,
+    /// owner 的令牌(满权)。
+    owner: String,
     /// admin 的令牌(只有 admin:login)。
     admin: String,
 }
@@ -278,7 +275,7 @@ async fn role_ids_json(app: &Router, token: &str, names: &[&str]) -> String {
     serde_json::to_string(&ids).unwrap()
 }
 
-/// 建号(superadmin),断言 201,返回新 id。`roles` 是角色**名**,内部解析成 id 提交。
+/// 建号(owner),断言 201,返回新 id。`roles` 是角色**名**,内部解析成 id 提交。
 async fn create_user(app: &Router, token: &str, username: &str, roles: &[&str]) -> String {
     let ids = role_ids_json(app, token, roles).await;
     let body = format!(
@@ -312,14 +309,10 @@ fn sorted_roles(user: &Value) -> Vec<String> {
 
 // ── 1. 授权矩阵 ──
 
-/// 无 token → 401;`admin`(admin:login 无 users:admin)→ 403;`superadmin` → 200。
+/// 无 token → 401;`admin`(admin:login 无 users:admin)→ 403;`owner` → 200。
 #[tokio::test]
 async fn authz_matrix() {
-    let TestApp {
-        app,
-        superadmin,
-        admin,
-    } = test_app().await;
+    let TestApp { app, owner, admin } = test_app().await;
 
     // 无 token → 组闸 require_admin_login 401
     let response = app
@@ -349,22 +342,20 @@ async fn authz_matrix() {
         "admin 无 users:admin 应 403"
     );
 
-    // superadmin → 200
+    // owner → 200
     let response = app
-        .oneshot(get("/api/v1/admin/auth/users", &superadmin))
+        .oneshot(get("/api/v1/admin/auth/users", &owner))
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::OK, "superadmin 应 200");
+    assert_eq!(response.status(), StatusCode::OK, "owner 应 200");
 }
 
 // ── 2. 建号 ──
 
 #[tokio::test]
 async fn create_user_cases() {
-    let TestApp {
-        app, superadmin, ..
-    } = test_app().await;
-    let user_ids = role_ids_json(&app, &superadmin, &["user"]).await;
+    let TestApp { app, owner, .. } = test_app().await;
+    let user_ids = role_ids_json(&app, &owner, &["user"]).await;
 
     // 合法建号 → 201 + roles 命中(响应 roles 仍是名字)
     let response = app
@@ -374,7 +365,7 @@ async fn create_user_cases() {
             &format!(
                 r#"{{"username":"neo","email":"neo@example.com","password":"password123","roles":{user_ids}}}"#
             ),
-            &superadmin,
+            &owner,
         ))
         .await
         .unwrap();
@@ -398,7 +389,7 @@ async fn create_user_cases() {
             &format!(
                 r#"{{"username":"neo","email":null,"password":"password123","roles":{user_ids}}}"#
             ),
-            &superadmin,
+            &owner,
         ))
         .await
         .unwrap();
@@ -410,7 +401,7 @@ async fn create_user_cases() {
         .oneshot(post_json(
             "/api/v1/admin/auth/users",
             r#"{"username":"ghosty","email":null,"password":"password123","roles":["00000000-0000-0000-0000-000000000000"]}"#,
-            &superadmin,
+            &owner,
         ))
         .await
         .unwrap();
@@ -425,7 +416,7 @@ async fn create_user_cases() {
         .oneshot(post_json(
             "/api/v1/admin/auth/users",
             r#"{"username":"","email":null,"password":"password123","roles":[]}"#,
-            &superadmin,
+            &owner,
         ))
         .await
         .unwrap();
@@ -440,20 +431,18 @@ async fn create_user_cases() {
 
 #[tokio::test]
 async fn list_filter_sort_page() {
-    let TestApp {
-        app, superadmin, ..
-    } = test_app().await;
+    let TestApp { app, owner, .. } = test_app().await;
     // alice/bob 带 user 角色,carol 带 admin 角色(令正反选有区分度)。
-    create_user(&app, &superadmin, "alice", &["user"]).await;
-    create_user(&app, &superadmin, "bob", &["user"]).await;
-    create_user(&app, &superadmin, "carol", &["admin"]).await;
+    create_user(&app, &owner, "alice", &["user"]).await;
+    create_user(&app, &owner, "bob", &["user"]).await;
+    create_user(&app, &owner, "carol", &["admin"]).await;
 
     // username=a(子串)+ 按 username 升序 + offset 首页 + total:命中 alice、carol(bob 无 'a')。
     let response = app
         .clone()
         .oneshot(get(
             "/api/v1/admin/auth/users?username=a&sort_by=username&order=asc&page=1&with_total=true",
-            &superadmin,
+            &owner,
         ))
         .await
         .unwrap();
@@ -475,7 +464,7 @@ async fn list_filter_sort_page() {
     // 正选 role=user → alice、bob 命中,carol(admin)不在。
     let response = app
         .clone()
-        .oneshot(get("/api/v1/admin/auth/users?role=user", &superadmin))
+        .oneshot(get("/api/v1/admin/auth/users?role=user", &owner))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
@@ -498,7 +487,7 @@ async fn list_filter_sort_page() {
     // 反选 role_not=user → 排除 alice/bob,仅 carol。
     let response = app
         .clone()
-        .oneshot(get("/api/v1/admin/auth/users?role_not=user", &superadmin))
+        .oneshot(get("/api/v1/admin/auth/users?role_not=user", &owner))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
@@ -522,7 +511,7 @@ async fn list_filter_sort_page() {
     let response = app
         .oneshot(get(
             "/api/v1/admin/auth/users?cursor=&sort_by=username",
-            &superadmin,
+            &owner,
         ))
         .await
         .unwrap();
@@ -540,14 +529,12 @@ async fn list_filter_sort_page() {
 /// (纯空白 q trim 后视为"未搜索",仍走回退且 200)。
 #[tokio::test]
 async fn list_memory_fallback_rejects_q_and_display_name_sort() {
-    let TestApp {
-        app, superadmin, ..
-    } = test_app().await;
+    let TestApp { app, owner, .. } = test_app().await;
 
     // q=alice → 422(无 search 后端无法提供跨字段搜索)
     let response = app
         .clone()
-        .oneshot(get("/api/v1/admin/auth/users?q=alice", &superadmin))
+        .oneshot(get("/api/v1/admin/auth/users?q=alice", &owner))
         .await
         .unwrap();
     assert_eq!(
@@ -559,10 +546,7 @@ async fn list_memory_fallback_rejects_q_and_display_name_sort() {
     // sort_by=display_name → 422(回退路无法排 display_name)
     let response = app
         .clone()
-        .oneshot(get(
-            "/api/v1/admin/auth/users?sort_by=display_name",
-            &superadmin,
-        ))
+        .oneshot(get("/api/v1/admin/auth/users?sort_by=display_name", &owner))
         .await
         .unwrap();
     assert_eq!(
@@ -574,7 +558,7 @@ async fn list_memory_fallback_rejects_q_and_display_name_sort() {
     // q=（纯空白,url-encoded）→ 200(trim 后为空,不算"要搜索",落回 idm 直查)
     let response = app
         .clone()
-        .oneshot(get("/api/v1/admin/auth/users?q=%20%20", &superadmin))
+        .oneshot(get("/api/v1/admin/auth/users?q=%20%20", &owner))
         .await
         .unwrap();
     assert_eq!(
@@ -585,7 +569,7 @@ async fn list_memory_fallback_rejects_q_and_display_name_sort() {
 
     // plain(无 q、默认 sort)→ 200,回退 idm 直查照常
     let response = app
-        .oneshot(get("/api/v1/admin/auth/users", &superadmin))
+        .oneshot(get("/api/v1/admin/auth/users", &owner))
         .await
         .unwrap();
     assert_eq!(
@@ -599,18 +583,16 @@ async fn list_memory_fallback_rejects_q_and_display_name_sort() {
 
 #[tokio::test]
 async fn list_enriches_display_name_from_profile() {
-    let TestApp {
-        app, superadmin, ..
-    } = test_app().await;
-    let id = create_user(&app, &superadmin, "erin", &["user"]).await;
+    let TestApp { app, owner, .. } = test_app().await;
+    let id = create_user(&app, &owner, "erin", &["user"]).await;
 
-    // superadmin(有 profiles:write:all)替 erin 建资料
+    // owner(有 profiles:write:all)替 erin 建资料
     let response = app
         .clone()
         .oneshot(put_json(
             &format!("/api/v1/frontend/profiles/{id}"),
             r#"{"display_name":"Alice A","phone":null,"avatar_content_id":null}"#,
-            &superadmin,
+            &owner,
         ))
         .await
         .unwrap();
@@ -622,7 +604,7 @@ async fn list_enriches_display_name_from_profile() {
 
     // list erin → display_name 富化命中(内存模式,富化端口读同一 profile repo)
     let response = app
-        .oneshot(get("/api/v1/admin/auth/users?username=erin", &superadmin))
+        .oneshot(get("/api/v1/admin/auth/users?username=erin", &owner))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
@@ -638,16 +620,14 @@ async fn list_enriches_display_name_from_profile() {
 
 #[tokio::test]
 async fn get_update_delete() {
-    let TestApp {
-        app, superadmin, ..
-    } = test_app().await;
-    let id = create_user(&app, &superadmin, "gina", &["user"]).await;
-    create_user(&app, &superadmin, "taken", &["user"]).await;
+    let TestApp { app, owner, .. } = test_app().await;
+    let id = create_user(&app, &owner, "gina", &["user"]).await;
+    create_user(&app, &owner, "taken", &["user"]).await;
 
     // GET 存在 → 200,created_at 可解析
     let response = app
         .clone()
-        .oneshot(get(&format!("/api/v1/admin/auth/users/{id}"), &superadmin))
+        .oneshot(get(&format!("/api/v1/admin/auth/users/{id}"), &owner))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
@@ -662,7 +642,7 @@ async fn get_update_delete() {
         .clone()
         .oneshot(get(
             &format!("/api/v1/admin/auth/users/{}", Uuid::now_v7()),
-            &superadmin,
+            &owner,
         ))
         .await
         .unwrap();
@@ -674,7 +654,7 @@ async fn get_update_delete() {
         .oneshot(put_json(
             &format!("/api/v1/admin/auth/users/{id}"),
             r#"{"username":"gina2","email":null}"#,
-            &superadmin,
+            &owner,
         ))
         .await
         .unwrap();
@@ -690,7 +670,7 @@ async fn get_update_delete() {
         .oneshot(put_json(
             &format!("/api/v1/admin/auth/users/{id}"),
             r#"{"username":"taken","email":null}"#,
-            &superadmin,
+            &owner,
         ))
         .await
         .unwrap();
@@ -701,7 +681,7 @@ async fn get_update_delete() {
         .clone()
         .oneshot(delete_req(
             &format!("/api/v1/admin/auth/users/{id}"),
-            &superadmin,
+            &owner,
         ))
         .await
         .unwrap();
@@ -709,7 +689,7 @@ async fn get_update_delete() {
     let response = app
         .oneshot(delete_req(
             &format!("/api/v1/admin/auth/users/{id}"),
-            &superadmin,
+            &owner,
         ))
         .await
         .unwrap();
@@ -720,11 +700,9 @@ async fn get_update_delete() {
 
 #[tokio::test]
 async fn set_roles_full_replace() {
-    let TestApp {
-        app, superadmin, ..
-    } = test_app().await;
-    let id = create_user(&app, &superadmin, "roleuser", &["user"]).await;
-    let admin_user = role_ids_json(&app, &superadmin, &["admin", "user"]).await;
+    let TestApp { app, owner, .. } = test_app().await;
+    let id = create_user(&app, &owner, "roleuser", &["user"]).await;
+    let admin_user = role_ids_json(&app, &owner, &["admin", "user"]).await;
 
     // 全量设 [admin, user] → 200 + roles 集 == {admin, user}(响应仍是名字,order-insensitive)
     let response = app
@@ -732,7 +710,7 @@ async fn set_roles_full_replace() {
         .oneshot(put_json(
             &format!("/api/v1/admin/auth/users/{id}/roles"),
             &format!(r#"{{"roles":{admin_user}}}"#),
-            &superadmin,
+            &owner,
         ))
         .await
         .unwrap();
@@ -747,7 +725,7 @@ async fn set_roles_full_replace() {
         .oneshot(put_json(
             &format!("/api/v1/admin/auth/users/{id}/roles"),
             r#"{"roles":["00000000-0000-0000-0000-000000000000"]}"#,
-            &superadmin,
+            &owner,
         ))
         .await
         .unwrap();
@@ -762,16 +740,14 @@ async fn set_roles_full_replace() {
 
 #[tokio::test]
 async fn reset_password_204() {
-    let TestApp {
-        app, superadmin, ..
-    } = test_app().await;
-    let id = create_user(&app, &superadmin, "pwuser", &["user"]).await;
+    let TestApp { app, owner, .. } = test_app().await;
+    let id = create_user(&app, &owner, "pwuser", &["user"]).await;
 
     let response = app
         .oneshot(post_json(
             &format!("/api/v1/admin/auth/users/{id}/password"),
             r#"{"new_password":"newpass123"}"#,
-            &superadmin,
+            &owner,
         ))
         .await
         .unwrap();
@@ -785,32 +761,28 @@ async fn reset_password_204() {
 /// openapi_authz 契约钉 gate;此处验 GET/PUT display_name/phone 的往返 + admin(无 users:admin)403。
 #[tokio::test]
 async fn admin_profile_get_put_under_users_admin() {
-    let TestApp {
-        app,
-        superadmin,
-        admin,
-    } = test_app().await;
-    let id = create_user(&app, &superadmin, "profiled", &["user"]).await;
+    let TestApp { app, owner, admin } = test_app().await;
+    let id = create_user(&app, &owner, "profiled", &["user"]).await;
 
-    // superadmin PUT 资料 → 200
+    // owner PUT 资料 → 200
     let response = app
         .clone()
         .oneshot(put_json(
             &format!("/api/v1/admin/auth/users/{id}/profile"),
             r#"{"display_name":"Ada Admin","phone":"123","avatar_content_id":null}"#,
-            &superadmin,
+            &owner,
         ))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK, "改资料应 200");
     assert_eq!(json_body(response).await["display_name"], "Ada Admin");
 
-    // superadmin GET 资料 → 200 命中
+    // owner GET 资料 → 200 命中
     let response = app
         .clone()
         .oneshot(get(
             &format!("/api/v1/admin/auth/users/{id}/profile"),
-            &superadmin,
+            &owner,
         ))
         .await
         .unwrap();
@@ -851,17 +823,15 @@ fn useradmin_token() -> String {
         .unwrap()
 }
 
-/// **改密码 = 能以对方身份登录**,所以必须闸目标现有角色:中间管理员改不动持平台角色账号(平台管理员 / superadmin)的密码。
-/// 没这道闸,本模块辛苦建的提权闸(set_roles 挡着授不出 superadmin)就被这个端点整个绕过 ——
-/// 把 superadmin 密码改成自己知道的,登进去就是 Permission::ALL。
+/// **改密码 = 能以对方身份登录**,所以必须闸目标现有角色:中间管理员改不动持平台角色账号(平台管理员 / owner)的密码。
+/// 没这道闸,本模块辛苦建的提权闸(set_roles 挡着授不出 owner)就被这个端点整个绕过 ——
+/// 把 owner 密码改成自己知道的,登进去就是 Permission::ALL。
 #[tokio::test]
 async fn intermediate_admin_cannot_reset_a_platform_admin_password() {
-    let TestApp {
-        app, superadmin, ..
-    } = test_app().await;
+    let TestApp { app, owner, .. } = test_app().await;
     let user_admin_token = useradmin_token();
-    let victim = create_user(&app, &superadmin, "target-sa", &["platform_admin"]).await;
-    let plain = create_user(&app, &superadmin, "target-user", &["user"]).await;
+    let victim = create_user(&app, &owner, "target-sa", &["platform_admin"]).await;
+    let plain = create_user(&app, &owner, "target-user", &["user"]).await;
 
     // 打更高权目标 → 403
     let response = app
@@ -895,31 +865,25 @@ async fn intermediate_admin_cannot_reset_a_platform_admin_password() {
         "改普通用户密码是 users:admin 的正常职权"
     );
 
-    // superadmin 自己打平台管理员 → 过(持 platform:roles + 目标全部权)
+    // owner 自己打平台管理员 → 过(持 platform:roles + 目标全部权)
     let response = app
         .oneshot(post_json(
             &format!("/api/v1/admin/auth/users/{victim}/password"),
             r#"{"new_password":"newpass123"}"#,
-            &superadmin,
+            &owner,
         ))
         .await
         .unwrap();
-    assert_eq!(
-        response.status(),
-        StatusCode::NO_CONTENT,
-        "superadmin 恒过闸"
-    );
+    assert_eq!(response.status(), StatusCode::NO_CONTENT, "owner 恒过闸");
 }
 
 /// 删号同理:中间管理员删不掉平台管理员(破坏而非接管,但同属"对更高权目标动手")。
 #[tokio::test]
 async fn intermediate_admin_cannot_delete_a_platform_admin() {
-    let TestApp {
-        app, superadmin, ..
-    } = test_app().await;
+    let TestApp { app, owner, .. } = test_app().await;
     let user_admin_token = useradmin_token();
-    let victim = create_user(&app, &superadmin, "del-target-sa", &["platform_admin"]).await;
-    let plain = create_user(&app, &superadmin, "del-target-user", &["user"]).await;
+    let victim = create_user(&app, &owner, "del-target-sa", &["platform_admin"]).await;
+    let plain = create_user(&app, &owner, "del-target-user", &["user"]).await;
 
     let response = app
         .clone()
@@ -951,16 +915,14 @@ async fn intermediate_admin_cannot_delete_a_platform_admin() {
 
 /// 全量替换角色也得闸**目标现有角色**:中间管理员不能把平台管理员降权/清空。
 /// 被授角色闸只管"授出去的",自锁闸只护 actor 自己 —— 少了这道,传一组"自己也有的角色"
-/// 就能剥掉 superadmin 的权;若那是唯一的 superadmin,系统再无人能改回来。
+/// 就能剥掉 owner 的权;若那是唯一的 owner,系统再无人能改回来。
 #[tokio::test]
 async fn intermediate_admin_cannot_strip_a_platform_admin_roles() {
-    let TestApp {
-        app, superadmin, ..
-    } = test_app().await;
+    let TestApp { app, owner, .. } = test_app().await;
     let user_admin_token = useradmin_token();
-    let victim = create_user(&app, &superadmin, "roles-target-sa", &["platform_admin"]).await;
-    let plain = create_user(&app, &superadmin, "roles-target-user", &["user"]).await;
-    let user_ids = role_ids_json(&app, &superadmin, &["user"]).await;
+    let victim = create_user(&app, &owner, "roles-target-sa", &["platform_admin"]).await;
+    let plain = create_user(&app, &owner, "roles-target-user", &["user"]).await;
+    let user_ids = role_ids_json(&app, &owner, &["user"]).await;
 
     // 把平台管理员降成 user(被授角色 `user` 中间管理员自己够得着 → 只能靠目标闸拦)
     let response = app
@@ -998,12 +960,10 @@ async fn intermediate_admin_cannot_strip_a_platform_admin_roles() {
 /// 本模块四个写端点(update/delete/reset_password/set_roles)口径必须一致。
 #[tokio::test]
 async fn intermediate_admin_cannot_rename_a_platform_admin() {
-    let TestApp {
-        app, superadmin, ..
-    } = test_app().await;
+    let TestApp { app, owner, .. } = test_app().await;
     let user_admin_token = useradmin_token();
-    let victim = create_user(&app, &superadmin, "rename-target-sa", &["platform_admin"]).await;
-    let plain = create_user(&app, &superadmin, "rename-target-user", &["user"]).await;
+    let victim = create_user(&app, &owner, "rename-target-sa", &["platform_admin"]).await;
+    let plain = create_user(&app, &owner, "rename-target-user", &["user"]).await;
 
     let response = app
         .clone()

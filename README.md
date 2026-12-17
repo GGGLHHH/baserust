@@ -129,7 +129,7 @@ crates/core/              核心 crate baserust-core:kernel(app_error · paginat
 
 ## 监控
 
-后台「系统监控」页(前端 `/admin/monitoring`,需 `ops:read`,superadmin 独占),两个标签页:
+后台「系统监控」页(前端 `/admin/monitoring`,需 `ops:read`,系统所有者独占),两个标签页:
 
 - **概览**:依赖健康、请求量 / 错误率 / 延迟(按接口)、数据库操作耗时、连接池、outbox / projector、SSE、进程内存与 CPU。趋势可切 1 小时(进程内实时,15 秒一点)/ 24 小时 / 7 天 / 30 天 / 90 天 / 1 年;点曲线上的点跳到那段时间的日志。
 - **日志**:WARN 及以上的日志 + 失败请求(5xx)+ 慢请求(≥1 秒)+ 前端错误,按时间段 / 级别 / 服务(app / idm / 前端)/ 关键字 / 请求 ID 筛选。敏感字段(密码、token、cookie…)入库前脱敏。

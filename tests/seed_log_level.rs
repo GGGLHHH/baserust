@@ -1,5 +1,5 @@
-//! seed 跳过补授那条日志的**级别**:声明的 superadmin 被跳过、库里 0 个 superadmin → ERROR(要人去看容器日志);
-//! 其余仍是 WARN。
+//! seed 跳过补授那条日志的**级别**:声明的 owner 被跳过、库里既没有所有者也没有超管 → ERROR(要人去看容器日志);
+//! 其余仍是 WARN。(superadmin 不会出现在跳过补授里:seed 根本不给已存在的账号补授超管。)
 //!
 //! 单独一个测试二进制、装**全局** subscriber:tracing 的 callsite interest 是进程级缓存,和并行跑的别的测试共用时,
 //! 线程局部的 `set_default` 会偶发漏采(同一个 callsite 先在没 subscriber 的线程上注册就被缓存成「不要」)。
@@ -67,7 +67,7 @@ fn parse(text: &str) -> SeedData {
 }
 
 #[tokio::test]
-async fn skip_log_is_error_only_when_no_superadmin_left() {
+async fn skip_log_is_error_only_when_no_owner_or_superadmin_left() {
     let grab = LogGrab::default();
     subscriber::set_global_default(tracing_subscriber::registry().with(grab.clone())).unwrap();
 
@@ -103,7 +103,7 @@ async fn skip_log_is_error_only_when_no_superadmin_left() {
             r#"[[users]]
 username = "root"
 password = "p"
-platform_roles = ["superadmin"]"#,
+platform_roles = ["owner"]"#,
         ),
         None,
     )
@@ -128,11 +128,11 @@ platform_roles = ["platform_admin"]"#,
     assert_eq!(
         grab.levels_of("seed 声明的账号 root 已存在"),
         vec![Level::ERROR],
-        "声明的 superadmin 被跳过、库里 0 个 superadmin → ERROR"
+        "声明的 owner 被跳过、库里既没有所有者也没有超管 → ERROR"
     );
     assert_eq!(
         grab.levels_of("seed 声明的账号 ops 已存在"),
         vec![Level::WARN],
-        "非 superadmin → 仍是 WARN"
+        "不是最高角色(platform_admin)→ 仍是 WARN"
     );
 }

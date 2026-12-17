@@ -1,4 +1,5 @@
-//! 角色名 [`RoleName`]:封闭枚举;以及 superadmin 独占的权限 [`SUPERADMIN_ONLY`]、平台角色判定 [`holds_platform_role`]。
+//! 角色名 [`RoleName`]:封闭枚举;以及 owner 独占 / superadmin 才有的权限 [`OWNER_ONLY`] / [`SUPERADMIN_ONLY`]、
+//! 平台角色判定 [`holds_platform_role`] 与防接管分级 [`platform_authority_required`]。
 //! 模块总览见上一级 [`crate::kernel::authorization`]。
 
 use std::collections::HashSet;
@@ -15,10 +16,13 @@ use super::permission::{Permission, PermissionScope};
 /// claim / `role_permissions.role_name` 同源。加角色 = 加变体 + 补 `ALL`/`display_name`/`scope`/`default_permissions`。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 pub enum RoleName {
-    /// 超级管理员(平台角色,**只有一个**,只由 seed 声明,不经任何接口授予 / 撤销)。
+    /// 系统所有者(平台角色,**最多一个**,只由 seed 声明,不经任何接口授予 / 撤销)。独占任免超级管理员。
+    #[serde(rename = "owner")]
+    Owner,
+    /// 超级管理员(平台角色,可以有多个:seed 声明或由系统所有者在后台任免)。
     #[serde(rename = "superadmin")]
     Superadmin,
-    /// 平台管理员(平台角色):superadmin 独占项(运维 / 认证审计 / 平台角色管理)以外的平台能力。
+    /// 平台管理员(平台角色):超管才有的(认证审计 / 平台角色管理)和所有者独占的(运维 / 任免超管)以外的平台能力。
     #[serde(rename = "platform_admin")]
     PlatformAdmin,
     #[serde(rename = "admin")]
@@ -31,7 +35,8 @@ impl RoleName {
     /// 全部变体(seed / 目录 / round-trip 测试用)。
     /// 加变体必补这里 —— 同 `Permission::ALL`,**漏了没有任何东西会发现**(数组字面量,不编译失败;
     /// round-trip 测试遍历的就是它)。`as_str()` 的穷尽 match 会逼你回到本 impl,但补 `ALL` 靠自觉。
-    pub const ALL: [RoleName; 4] = [
+    pub const ALL: [RoleName; 5] = [
+        RoleName::Owner,
         RoleName::Superadmin,
         RoleName::PlatformAdmin,
         RoleName::Admin,
@@ -42,6 +47,7 @@ impl RoleName {
     #[must_use]
     pub fn as_str(&self) -> &'static str {
         match self {
+            RoleName::Owner => "owner",
             RoleName::Superadmin => "superadmin",
             RoleName::PlatformAdmin => "platform_admin",
             RoleName::Admin => "admin",
@@ -49,12 +55,12 @@ impl RoleName {
         }
     }
 
-    /// 角色作用域(seed 写 idm `roles.scope`):superadmin / platform_admin 是**平台角色**(经 `user_roles`、进 JWT `roles`);
+    /// 角色作用域(seed 写 idm `roles.scope`):owner / superadmin / platform_admin 是**平台角色**(经 `user_roles`、进 JWT `roles`);
     /// admin / user 是**租户角色**(经 `member_roles` 按租户授予)。同一角色名只属于一类(spec §4.1)。
     #[must_use]
     pub fn scope(&self) -> RoleScope {
         match self {
-            RoleName::Superadmin | RoleName::PlatformAdmin => RoleScope::Platform,
+            RoleName::Owner | RoleName::Superadmin | RoleName::PlatformAdmin => RoleScope::Platform,
             RoleName::Admin | RoleName::User => RoleScope::Tenant,
         }
     }
@@ -63,6 +69,7 @@ impl RoleName {
     #[must_use]
     pub fn display_name(&self) -> &'static str {
         match self {
+            RoleName::Owner => "系统所有者",
             RoleName::Superadmin => "超级管理员",
             RoleName::PlatformAdmin => "平台管理员",
             RoleName::Admin => "管理员",
@@ -72,17 +79,21 @@ impl RoleName {
 
     /// **bootstrap 默认**权限(seed 写进 `role_permissions`,`ON CONFLICT DO NOTHING` 不覆盖运行期改动)。
     /// 每个角色只配**与自己作用域相同**的权限(跨作用域的行载入时会被忽略,见 [`Policy::new`](super::Policy::new))。
-    /// superadmin = 全部**平台级**权限(随闭集自动增长,消除"加平台权限忘补超管"漂移);它的租户级能力
-    /// 来自在租户里兼任的租户角色(默认租户的 admin)。platform_admin = 全部平台级权限**减去** superadmin 独占的
-    /// [`SUPERADMIN_ONLY`](运维 / 认证审计 / 平台角色管理)。运行期真值以库为准。
+    /// owner = 全部**平台级**权限(随闭集自动增长,消除"加平台权限忘补"漂移);superadmin = 全部平台级权限**减去**
+    /// owner 独占的 [`OWNER_ONLY`](任免超管、运维);platform_admin 再减去 superadmin 才有的 [`SUPERADMIN_ONLY`]
+    /// (认证审计 / 平台角色管理)。平台角色的租户级能力来自在租户里兼任的租户角色(默认租户的 admin)。
+    /// 运行期真值以库为准。
     #[must_use]
     pub fn default_permissions(&self) -> Vec<Permission> {
         let platform = Permission::ALL
             .into_iter()
             .filter(|p| p.scope() == PermissionScope::Platform);
         match self {
-            RoleName::Superadmin => platform.collect(),
-            RoleName::PlatformAdmin => platform.filter(|p| !SUPERADMIN_ONLY.contains(p)).collect(),
+            RoleName::Owner => platform.collect(),
+            RoleName::Superadmin => platform.filter(|p| !OWNER_ONLY.contains(p)).collect(),
+            RoleName::PlatformAdmin => platform
+                .filter(|p| !OWNER_ONLY.contains(p) && !SUPERADMIN_ONLY.contains(p))
+                .collect(),
             RoleName::Admin => vec![
                 Permission::WidgetRead,
                 Permission::WidgetReadAll,
@@ -107,12 +118,12 @@ impl RoleName {
     }
 }
 
-/// superadmin 独占的平台级权限:平台管理员默认不给(运维、认证审计、平台角色管理)。
-pub const SUPERADMIN_ONLY: [Permission; 3] = [
-    Permission::OpsRead,
-    Permission::AuditRead,
-    Permission::PlatformRoles,
-];
+/// 系统所有者独占的平台级权限:superadmin 与平台管理员默认都不给 —— 任免超管、管理持超管 / 所有者角色的账号,
+/// 以及运维(系统监控:实时 / 历史指标、日志查询)。
+pub const OWNER_ONLY: [Permission; 2] = [Permission::PlatformSuperadmins, Permission::OpsRead];
+
+/// superadmin(及 owner)才有的平台级权限:平台管理员默认不给(认证审计、平台角色管理)。
+pub const SUPERADMIN_ONLY: [Permission; 2] = [Permission::AuditRead, Permission::PlatformRoles];
 
 /// 这组**原始**平台角色名(`user_roles` 原样,未经闭集过滤)里有没有平台角色 —— 防接管闸用它判断目标账号。
 /// 闭集内按 [`RoleName::scope`];**闭集外的名字一律算平台角色**(fail-closed:`user_roles` 里本就只该有平台角色,
@@ -123,6 +134,27 @@ pub fn holds_platform_role(raw_role_names: &[String]) -> bool {
     raw_role_names
         .iter()
         .any(|n| RoleName::from_str(n).map_or(true, |r| r.scope() == RoleScope::Platform))
+}
+
+/// 防接管分级:对持有这组**原始**平台角色名(`user_roles` 原样)的账号动手、或把这些角色授出去,操作者**额外**要什么权限。
+/// 取最高一级:有 owner / superadmin → [`Permission::PlatformSuperadmins`](只有系统所有者;所有者最多一个,所以动所有者
+/// 账号 = 只有它本人,超管之间也不能互相管);有其他平台角色(含闭集外名字,口径同 [`holds_platform_role`],fail-closed)
+/// → [`Permission::PlatformRoles`];没有平台角色 → `None`(普通账号由各端点自己的闸管)。
+#[must_use]
+pub fn platform_authority_required(raw_role_names: &[String]) -> Option<Permission> {
+    let top_tier = raw_role_names.iter().any(|n| {
+        matches!(
+            RoleName::from_str(n),
+            Ok(RoleName::Owner | RoleName::Superadmin)
+        )
+    });
+    if top_tier {
+        Some(Permission::PlatformSuperadmins)
+    } else if holds_platform_role(raw_role_names) {
+        Some(Permission::PlatformRoles)
+    } else {
+        None
+    }
 }
 
 impl RoleName {

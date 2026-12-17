@@ -12,9 +12,9 @@
 //! name = "默认组织"
 //!
 //! [[users]]                        # 旧名 [[accounts]] 仍认
-//! username = "superadmin"
+//! username = "owner"
 //! password = "pwd"
-//! platform_roles = ["superadmin"]  # 平台角色(经 user_roles,进 JWT roles)
+//! platform_roles = ["owner"]       # 平台角色(经 user_roles,进 JWT roles):owner / superadmin / platform_admin
 //! tenants = [{ slug = "default", roles = ["admin"] }]  # 成员关系 + 租户角色
 //! ```
 //! 旧格式的 `roles = [...]` 仍认:按 `RoleName::scope()` 拆,平台角色进 `platform_roles`,
@@ -104,11 +104,11 @@ impl UserSeed {
         dedup(self.platform_roles.iter().chain(legacy))
     }
 
-    /// 是否声明了 superadmin(新旧格式都算)。
-    pub(crate) fn declares_superadmin(&self) -> bool {
+    /// 是否声明了某个平台角色(新旧格式都算)。
+    pub(crate) fn declares(&self, role: RoleName) -> bool {
         self.effective_platform_roles()
             .iter()
-            .any(|r| r == RoleName::Superadmin.as_str())
+            .any(|r| r == role.as_str())
     }
 
     /// 生效的成员关系:`tenants` + 旧格式 `roles` 里的租户角色(并进默认租户)。同 slug 合并、角色去重。
@@ -189,23 +189,23 @@ impl SeedData {
         Ok(data)
     }
 
-    /// 校验租户 id、superadmin 唯一、角色引用与作用域(见 [`check_role`])。
+    /// 校验租户 id、系统所有者唯一、角色引用与作用域(见 [`check_role`])。
     pub(crate) fn validate(&self) -> anyhow::Result<()> {
         for tenant in &self.tenants {
             tenant_seed_id(tenant)?;
         }
-        // superadmin 只有一个(2026-11-26):只能由 seed 声明,且只能声明给一个账号。
-        let roots: Vec<&str> = self
+        // 系统所有者最多一个(2026-12-17):只能由 seed 声明,且只能声明给一个账号。superadmin 不限个数。
+        let owners: Vec<&str> = self
             .users
             .iter()
-            .filter(|u| u.declares_superadmin())
+            .filter(|u| u.declares(RoleName::Owner))
             .map(|u| u.username.as_str())
             .collect();
         anyhow::ensure!(
-            roots.len() <= 1,
-            "superadmin 只能有一个,seed 却声明给了 {} 个账号:{}(平台管理员用 platform_admin)",
-            roots.len(),
-            roots.join(", ")
+            owners.len() <= 1,
+            "owner(系统所有者)只能有一个,seed 却声明给了 {} 个账号:{}(超管用 superadmin,可以有多个)",
+            owners.len(),
+            owners.join(", ")
         );
         for user in &self.users {
             for role in user.effective_platform_roles() {
@@ -376,6 +376,39 @@ async fn ensure_roles_with_event(
     Ok(())
 }
 
+/// 已存在的账号、库里又不是全新部署时(见 [`apply`]):当前不持 superadmin 就从这次要补授的平台角色里去掉它并警告
+/// —— 超管的任免归系统所有者,运行期撤掉的超管不能因为写在 seed 里(密码还对得上)就在重启时被加回去。
+/// 其余声明照常(平台管理员沿用「只补不删」)。
+async fn without_superadmin_regrant(
+    roles: &dyn RoleRepo,
+    user_id: Uuid,
+    username: &str,
+    declared: &[String],
+) -> anyhow::Result<Vec<String>> {
+    let superadmin = RoleName::Superadmin.as_str();
+    if !declared.iter().any(|r| r == superadmin) {
+        return Ok(declared.to_vec());
+    }
+    if roles
+        .roles_for_user(user_id)
+        .await?
+        .iter()
+        .any(|r| r == superadmin)
+    {
+        return Ok(declared.to_vec());
+    }
+    tracing::warn!(
+        username = %username,
+        "seed 给已存在的账号 {username} 声明了 superadmin,但它现在不是超管:不补授(超管只在 seed 首次建号时授出,\
+         之后由系统所有者在后台任免;可能是被撤销了)。要让它当超管,由系统所有者在后台任命;否则从 seed 去掉这个角色即可消掉这条警告"
+    );
+    Ok(declared
+        .iter()
+        .filter(|r| *r != superadmin)
+        .cloned()
+        .collect())
+}
+
 /// 角色名 → id(去重保序)。走 `list()`(**不是**闭集):现有授予可能含闭集外的历史 / 手工角色,
 /// 映射不到就会被并集漏掉 —— 那等于把它清掉。存活角色恒在 `list()` 里;真映射不到说明目录与授予
 /// 不一致,宁可报错也不静默丢角色。
@@ -447,14 +480,14 @@ pub(crate) async fn ensure_membership(
     Ok(())
 }
 
-/// superadmin 只有一个:库里已经有**别的**账号持有 superadmin 时,拒绝再把它授给 `username`(seed 换了 superadmin 的
-/// 用户名、或两份 seed 各声明一个都会撞到这里)。要换人先在库里处理掉旧的 —— seed 不替你剥夺谁的 superadmin。
-async fn ensure_sole_superadmin(
+/// 系统所有者最多一个:库里已经有**别的**账号持有 owner 时,拒绝再把它授给 `username`(seed 换了所有者的
+/// 用户名、或两份 seed 各声明一个都会撞到这里)。要换人先在库里处理掉旧的 —— seed 不替你剥夺谁的 owner。
+async fn ensure_sole_owner(
     repos: IdmSeedRepos<'_>,
     declared_user: Option<Uuid>,
     username: &str,
 ) -> anyhow::Result<()> {
-    let holders = superadmin_holders(repos.users).await?;
+    let holders = role_holders(repos.users, RoleName::Owner).await?;
     let others: Vec<&str> = holders
         .iter()
         .filter(|h| Some(h.user_id) != declared_user)
@@ -462,24 +495,38 @@ async fn ensure_sole_superadmin(
         .collect();
     anyhow::ensure!(
         others.is_empty(),
-        "superadmin 只能有一个:库里已有账号 {} 持有 superadmin,seed 不能再授给 {username}(要换人先处理掉旧的)",
+        "owner(系统所有者)只能有一个:库里已有账号 {} 持有 owner,seed 不能再授给 {username}(要换人先处理掉旧的)",
         others.join(", ")
     );
     Ok(())
 }
 
-/// 声明的 superadmin 条目**已过时**:库里恰好有一个存活的 superadmin,且不是声明的那个账号(`declared` = 按声明的
-/// 用户名查到的账号,查不到为 `None`)→ 返回现有 superadmin 的用户名。零个(首次 seed)/ 就是它 / 多于一个
-/// (启动期检查 [`ensure_single_superadmin`] 已拒)→ `None`。
-async fn stale_superadmin_declaration(
+/// 一条**已过时**的 seed 声明:声明了 `role`,但库里现有的持有者(`holders`,逗号分隔的用户名)说明这条声明不该再执行。
+#[derive(Debug, PartialEq, Eq)]
+struct StaleDeclaration {
+    role: RoleName,
+    holders: String,
+}
+
+/// 这个账号的 owner 声明是否**已过时**(`declared` = 按声明的用户名查到的账号,查不到为 `None`):库里恰好有一个存活的
+/// owner,且不是声明的那个账号(多半是所有者经 `PUT /frontend/auth/me` 改了用户名)。零个(首次 seed)/ 就是它 /
+/// 多于一个(启动期检查 [`ensure_single_owner`] 已拒)→ 不算。superadmin 的声明不在这里判,见 [`apply`] 里的
+/// 「只在全新部署时授超管」。
+async fn stale_declaration(
     users: &dyn UserRepo,
+    user_seed: &UserSeed,
     declared: Option<Uuid>,
-) -> anyhow::Result<Option<String>> {
-    let holders = superadmin_holders(users).await?;
-    Ok(match holders.as_slice() {
-        [only] if Some(only.user_id) != declared => Some(only.username.clone()),
-        _ => None,
-    })
+) -> anyhow::Result<Option<StaleDeclaration>> {
+    if user_seed.declares(RoleName::Owner)
+        && let [only] = role_holders(users, RoleName::Owner).await?.as_slice()
+        && Some(only.user_id) != declared
+    {
+        return Ok(Some(StaleDeclaration {
+            role: RoleName::Owner,
+            holders: only.username.clone(),
+        }));
+    }
+    Ok(None)
 }
 
 /// [`apply`] 的结果:哪些已存在的账号因为**确认不了是运维建的**(密码和 seed 对不上)被跳过了补授。
@@ -561,22 +608,28 @@ async fn verify_seed_owner(
 }
 
 /// 确认不了是运维建的账号([`verify_seed_owner`] 返回了缺的项):**不授任何东西**、记进报告、打一条警告说清
-/// 账号名 / 缺什么 / 为什么跳过 / 怎么处理,然后照常启动。声明的是 superadmin 且库里一个 superadmin 都没有时,
-/// 日志里另说明后果,并升为 **ERROR**(0 个 superadmin 不拦启动,同 [`ensure_single_superadmin`] 的「最多一个」;
+/// 账号名 / 缺什么 / 为什么跳过 / 怎么处理,然后照常启动。声明的是 owner / superadmin、而库里一个都没有时,
+/// 日志里另说明后果,并升为 **ERROR**(0 个不拦启动,同 [`ensure_single_owner`] 的「最多一个」;
 /// 所以只能靠这条 ERROR 让人去看容器日志)。
 async fn skip_unverified(
     users: &dyn UserRepo,
     report: &mut SeedReport,
     skip: SkippedGrants,
-    declares_superadmin: bool,
+    user_seed: &UserSeed,
 ) -> anyhow::Result<()> {
-    let no_superadmin = declares_superadmin && superadmin_holders(users).await?.is_empty();
-    let consequence = if no_superadmin {
-        "库里现在没有 superadmin:系统监控、登录日志、任命平台管理员暂时没人能用。"
+    let no_owner = user_seed.declares(RoleName::Owner)
+        && role_holders(users, RoleName::Owner).await?.is_empty();
+    let no_root = (user_seed.declares(RoleName::Owner) || user_seed.declares(RoleName::Superadmin))
+        && role_holders(users, RoleName::Owner).await?.is_empty()
+        && role_holders(users, RoleName::Superadmin).await?.is_empty();
+    let consequence = if no_root {
+        "库里现在既没有系统所有者也没有超管:系统监控、登录日志、任命平台管理员、任免超管暂时都没人能用。"
+    } else if no_owner {
+        "库里现在没有系统所有者:任免超管暂时没人能用。"
     } else {
         ""
     };
-    // 同一条日志,级别按后果分:库里 0 个 superadmin(系统监控 / 登录日志 / 任命平台管理员没人能用)→ ERROR,
+    // 同一条日志,级别按后果分:库里缺了声明的最高角色(有能力没人能用)→ ERROR,
     // 要运维去看容器日志;其余 → WARN。tracing 的级别必须是常量,所以用宏展开两份。
     macro_rules! log_skip {
         ($level:ident) => {
@@ -593,7 +646,7 @@ async fn skip_unverified(
             )
         };
     }
-    if no_superadmin {
+    if no_owner || no_root {
         log_skip!(error);
     } else {
         log_skip!(warn);
@@ -602,17 +655,17 @@ async fn skip_unverified(
     Ok(())
 }
 
-/// 一个持 superadmin 的存活账号。
+/// 一个持某平台角色的存活账号。
 #[derive(Debug, PartialEq, Eq)]
-struct SuperadminHolder {
+struct RoleHolder {
     user_id: Uuid,
     username: String,
 }
 
-/// 持 superadmin 的存活账号,按建号先后。最多取 50 个(只用来判「多于一个」并列名字)。
-async fn superadmin_holders(users: &dyn UserRepo) -> anyhow::Result<Vec<SuperadminHolder>> {
+/// 持 `role` 的存活账号,按建号先后。最多取 50 个(只用来判「有没有 / 多于一个」并列名字)。
+async fn role_holders(users: &dyn UserRepo, role: RoleName) -> anyhow::Result<Vec<RoleHolder>> {
     let filter = UserListFilter {
-        roles_any: vec![RoleName::Superadmin.as_str().to_owned()],
+        roles_any: vec![role.as_str().to_owned()],
         ..Default::default()
     };
     let page = users
@@ -627,10 +680,10 @@ async fn superadmin_holders(users: &dyn UserRepo) -> anyhow::Result<Vec<Superadm
             },
         )
         .await?;
-    let holders: Vec<SuperadminHolder> = page
+    let holders: Vec<RoleHolder> = page
         .rows
         .into_iter()
-        .map(|user| SuperadminHolder {
+        .map(|user| RoleHolder {
             user_id: user.id,
             username: user.username,
         })
@@ -638,20 +691,33 @@ async fn superadmin_holders(users: &dyn UserRepo) -> anyhow::Result<Vec<Superadm
     Ok(holders)
 }
 
-/// **启动期不变量**(装配了 idm 的进程每次启动都查,不受 `seed_on_start` 控制):持 superadmin 的存活账号最多一个。
-/// 改动之前 superadmin 能经账号接口授给别人,存量库里可能已有第二个;而现在任何接口都撤不掉它 ——
-/// 所以这里**拒绝启动**,列出这些账号,指向清理办法(`scripts/prod/README.md`「清理多余的 superadmin」)。
-pub async fn ensure_single_superadmin(users: &dyn UserRepo) -> anyhow::Result<()> {
-    let holders = superadmin_holders(users).await?;
+/// **启动期不变量**(装配了 idm 的进程每次启动都查,不受 `seed_on_start` 控制):持 owner(系统所有者)的存活账号最多一个。
+/// 任何接口都授不出 owner,但运维可能直接改库 / 两份 seed 各声明一个 —— 这里**拒绝启动**,列出这些账号,指向清理办法
+/// (`scripts/prod/README.md`「升级到系统所有者」)。superadmin 不限个数。
+pub async fn ensure_single_owner(users: &dyn UserRepo) -> anyhow::Result<()> {
+    let holders = role_holders(users, RoleName::Owner).await?;
     let names: Vec<&str> = holders.iter().map(|h| h.username.as_str()).collect();
     anyhow::ensure!(
         holders.len() <= 1,
-        "superadmin 只能有一个,库里却有 {} 个账号持有:{}。接口撤不掉 superadmin —— 先决定保留哪一个,\
-         按 scripts/prod/README.md「清理多余的 superadmin」在 idm 库删掉其余账号的 superadmin 授予(idm.user_roles),再启动",
+        "owner(系统所有者)只能有一个,库里却有 {} 个账号持有:{}。接口撤不掉 owner —— 先决定保留哪一个,\
+         按 scripts/prod/README.md「升级到系统所有者」在 idm 库删掉其余账号的 owner 授予(idm.user_roles),再启动",
         holders.len(),
         names.join(", ")
     );
     Ok(())
+}
+
+/// 启动后(seed 之后)检查有没有系统所有者:没有 → WARN 说明后果(没人能任免超管),**不拦启动** ——
+/// 已有部署不改 seed 也能升级。返回是否有所有者(测试用)。
+pub async fn warn_if_no_owner(users: &dyn UserRepo) -> anyhow::Result<bool> {
+    let present = !role_holders(users, RoleName::Owner).await?.is_empty();
+    if !present {
+        tracing::warn!(
+            "库里没有系统所有者(owner):超管照常可用,但没人能任免超管。要设一个,在 seed 里给某个账号的 \
+             platform_roles 加上 \"owner\" 再启动(见 scripts/prod/README.md「升级到系统所有者」)"
+        );
+    }
+    Ok(present)
 }
 
 /// 按 slug 解析租户 id:先看本次声明的,再去库里找(引用了别处建好的租户)。
@@ -710,13 +776,66 @@ pub async fn apply(
         tenant_ids.insert(tenant.slug.clone(), id);
     }
 
+    // 超管**只在全新部署时**由 seed 授出:库里既没有系统所有者、也没有超管(在处理任何账号之前判一次)。
+    // 之后超管的任免归所有者 —— 被撤销、被删号、或者自己注销的超管,都不会因为还写在 seed 里就在重启时被加回 / 重建,
+    // 老 seed 里留着超管改名前的用户名也不会凭空多建一个。
+    let bootstrap_superadmins = role_holders(repos.users, RoleName::Owner).await?.is_empty()
+        && role_holders(repos.users, RoleName::Superadmin)
+            .await?
+            .is_empty();
+
     // 3. 账号(幂等:已存在则取,否则建)。新建走 **create_with_roles** —— 让 `user.created`
     //    事件**带上平台角色**,CQRS 投影据此落 `account_index.roles`。
     let mut memberships = 0usize;
     for user_seed in &data.users {
         let username = user_seed.username.trim().to_lowercase();
         let email = user_seed.email.as_deref().map(|e| e.trim().to_lowercase());
-        let platform_roles = user_seed.effective_platform_roles();
+        let memberships_declared = user_seed.effective_memberships();
+        let existing = repos.users.find_by_identifier(&username).await?;
+        let declared = existing.as_ref().map(|u| u.user.id);
+        // 过时的 owner 声明(见 [`stale_declaration`]:多半是所有者经 PUT /frontend/auth/me 改了用户名,
+        // 或旧用户名被人注册了)—— 跳过(不建第二个所有者、也不把角色授给占了旧名的账号),
+        // 不报错:prod 每次启动都跑 seed,报错 = idm 起不来。
+        if let Some(stale) = stale_declaration(repos.users, user_seed, declared).await? {
+            let role = stale.role.as_str();
+            let holders = stale.holders;
+            tracing::warn!(
+                declared = %username,
+                role = %role,
+                holders = %holders,
+                "seed 声明的 {role} 账号 {username} 在库里不是现有的 {role}(现有:{holders};可能改过用户名):\
+                 跳过这条声明(不新建账号、不授角色,也不动它的成员关系)。把 seed 里这一条的 username 改成库里的真名 \
+                 可消掉这条警告;真要换所有者,先按 scripts/prod/README.md 处理掉旧的"
+            );
+            continue;
+        }
+        // 不是全新部署:seed 不再授超管(见上面的 bootstrap_superadmins)。
+        let mut platform_roles = user_seed.effective_platform_roles();
+        if !bootstrap_superadmins && user_seed.declares(RoleName::Superadmin) {
+            match &existing {
+                // 带着 superadmin、库里却没有这个账号:多半是超管改过用户名 / 被删 / 已注销的过时声明。即使同时声明了 owner
+                // 也整条跳过 —— 否则会按旧用户名、用 seed 里的密码新建一个所有者账号,而不是把所有者给到真正在用的那个超管。
+                None => {
+                    tracing::warn!(
+                        declared = %username,
+                        "seed 声明的超管账号 {username} 在库里不存在,而库里已经有系统所有者或超管:跳过这条声明\
+                         (不新建账号、不授任何角色)。超管只在全新部署时由 seed 建出,之后由系统所有者在后台任命;\
+                         这个账号可能改过用户名、被删除或已注销 —— 要把所有者给现有的超管,把这一条的 username 改成库里的真名;\
+                         要另建一个所有者账号,写一条只有 platform_roles = [\"owner\"] 的新账号"
+                    );
+                    continue;
+                }
+                Some(existing_user) => {
+                    platform_roles = without_superadmin_regrant(
+                        repos.roles,
+                        existing_user.user.id,
+                        &username,
+                        &platform_roles,
+                    )
+                    .await?;
+                }
+            }
+        }
         let resolved: anyhow::Result<Vec<Uuid>> = platform_roles
             .iter()
             .map(|name| {
@@ -727,25 +846,8 @@ pub async fn apply(
             })
             .collect();
         let platform_role_ids = resolved?;
-
-        let memberships_declared = user_seed.effective_memberships();
-        let existing = repos.users.find_by_identifier(&username).await?;
-        if user_seed.declares_superadmin() {
-            let declared = existing.as_ref().map(|u| u.user.id);
-            // 库里已有唯一的 superadmin、却不是这个声明的账号:多半是 superadmin 经 PUT /frontend/auth/me 改了用户名
-            // (或旧用户名被人注册了)。这条声明已过时 —— 跳过(不建第二个、也不把 superadmin 授给占了旧名的账号),
-            // 不报错:prod 每次启动都跑 seed,报错 = idm 起不来。
-            if let Some(holder) = stale_superadmin_declaration(repos.users, declared).await? {
-                tracing::warn!(
-                    declared = %username,
-                    holder = %holder,
-                    "seed 声明的 superadmin 账号 {username} 不是库里现有的 superadmin({holder},可能改过用户名):\
-                     跳过这条声明(不建第二个 superadmin,也不动它的成员关系)。把 seed 里 superadmin 的 username 改成 {holder} \
-                     可消掉这条警告;真要换人,先按 scripts/prod/README.md 处理掉旧的"
-                );
-                continue;
-            }
-            ensure_sole_superadmin(repos, declared, &username).await?;
+        if user_seed.declares(RoleName::Owner) {
+            ensure_sole_owner(repos, declared, &username).await?;
         }
         let user_id = match existing {
             // 已存在(幂等再跑):补齐平台角色 —— 走 set_roles(并集)而非 grant(见 ensure_roles_with_event)。
@@ -763,13 +865,7 @@ pub async fn apply(
                 )
                 .await?
                 {
-                    skip_unverified(
-                        repos.users,
-                        &mut report,
-                        skip,
-                        user_seed.declares_superadmin(),
-                    )
-                    .await?;
+                    skip_unverified(repos.users, &mut report, skip, user_seed).await?;
                     continue;
                 }
                 ensure_roles_with_event(repos.roles, existing_user.user.id, &platform_roles, by)
@@ -812,13 +908,7 @@ pub async fn apply(
                         )
                         .await?
                         {
-                            skip_unverified(
-                                repos.users,
-                                &mut report,
-                                skip,
-                                user_seed.declares_superadmin(),
-                            )
-                            .await?;
+                            skip_unverified(repos.users, &mut report, skip, user_seed).await?;
                             continue;
                         }
                         let user = existing_user.user;
@@ -889,10 +979,10 @@ pub async fn apply_profiles(
     for user_seed in &data.users {
         let username = user_seed.username.trim().to_lowercase();
         let found = users.find_by_identifier(&username).await?;
-        // 过时的 superadmin 声明(superadmin 改过用户名):`apply` 已跳过它,这里同样跳过 —— 不报错,
-        // 也不给占了旧名的别人建资料。
-        if user_seed.declares_superadmin()
-            && stale_superadmin_declaration(users, found.as_ref().map(|u| u.user.id))
+        // 过时的 owner 声明 / 不是全新部署时声明的、库里不存在的超管账号:`apply` 已跳过它,这里同样跳过 ——
+        // 不报错,也不给占了旧名的别人建资料。
+        if (found.is_none() && user_seed.declares(RoleName::Superadmin))
+            || stale_declaration(users, user_seed, found.as_ref().map(|u| u.user.id))
                 .await?
                 .is_some()
         {

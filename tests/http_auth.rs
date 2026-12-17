@@ -16,7 +16,7 @@
 use crate::http_support;
 
 use http_support::{
-    ADMIN, PASSWORD, SUPERADMIN, TestServer, USER, expect, expect_error, expect_json,
+    ADMIN, OWNER, PASSWORD, SUPERADMIN, TestServer, USER, expect, expect_error, expect_json,
 };
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -306,11 +306,11 @@ async fn change_password_then_relogin() {
     .await;
 }
 
-/// superadmin 不能注销自己(不经任何接口撤销):密码对也 403,账号照旧能登录。
+/// 系统所有者不能注销自己(不经任何接口撤销):密码对也 403,账号照旧能登录。超管(可以有多个、可任免)能注销自己。
 #[tokio::test]
-async fn superadmin_cannot_delete_self() {
+async fn owner_cannot_delete_self_but_superadmin_can() {
     let server = TestServer::start().await;
-    let client = server.login(SUPERADMIN, PASSWORD).await;
+    let client = server.login(OWNER, PASSWORD).await;
     expect_error(
         client
             .delete_json(ME, &json!({ "password": PASSWORD }))
@@ -324,10 +324,19 @@ async fn superadmin_cannot_delete_self() {
             .anonymous()
             .post_json(
                 "/api/v1/public/auth/login",
-                &json!({ "identifier": SUPERADMIN, "password": PASSWORD }),
+                &json!({ "identifier": OWNER, "password": PASSWORD }),
             )
             .await,
         StatusCode::OK,
+    )
+    .await;
+
+    let superadmin = server.login(SUPERADMIN, PASSWORD).await;
+    expect(
+        superadmin
+            .delete_json(ME, &json!({ "password": PASSWORD }))
+            .await,
+        StatusCode::NO_CONTENT,
     )
     .await;
 }

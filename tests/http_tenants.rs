@@ -278,7 +278,10 @@ async fn platform_admin_manages_any_tenant_members() {
         StatusCode::OK,
     )
     .await;
-    assert_eq!(member_names(&members), vec!["admin", "superadmin", "user"]);
+    assert_eq!(
+        member_names(&members),
+        vec!["admin", "owner", "superadmin", "user"]
+    );
 
     // 移出;再移 → 404
     expect(
@@ -444,7 +447,10 @@ async fn tenant_admin_adds_member_by_username() {
 
     let admin = server.login_admin(ADMIN, PASSWORD).await;
     let before = expect_json(admin.get(MEMBERS).await, StatusCode::OK).await;
-    assert_eq!(member_names(&before), vec!["admin", "superadmin", "user"]);
+    assert_eq!(
+        member_names(&before),
+        vec!["admin", "owner", "superadmin", "user"]
+    );
     assert_eq!(member_row(&before, "user")["roles"], json!(["user"]));
 
     // 邮箱不算用户名:精确匹配用户名才行
@@ -498,7 +504,7 @@ async fn tenant_admin_adds_member_by_username() {
     let after = expect_json(admin.get(MEMBERS).await, StatusCode::OK).await;
     assert_eq!(
         member_names(&after),
-        vec!["admin", "carol", "superadmin", "user"]
+        vec!["admin", "carol", "owner", "superadmin", "user"]
     );
 
     // carol 登录直接进默认租户,角色 user
@@ -575,7 +581,10 @@ async fn unknown_username_is_404() {
     .await;
     // 没有因此多出账号 / 成员
     let members = expect_json(admin.get(MEMBERS).await, StatusCode::OK).await;
-    assert_eq!(member_names(&members), vec!["admin", "superadmin", "user"]);
+    assert_eq!(
+        member_names(&members),
+        vec!["admin", "owner", "superadmin", "user"]
+    );
     let superadmin = server.login_admin(SUPERADMIN, PASSWORD).await;
     let users = expect_json(
         superadmin.get(&format!("{USERS}?username=nobody")).await,

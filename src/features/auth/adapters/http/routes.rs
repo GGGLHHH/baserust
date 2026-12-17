@@ -323,7 +323,7 @@ pub async fn update_me(
     responses(
         (status = 204, description = "已注销"),
         (status = 401, description = "密码错", body = ErrorBody),
-        (status = 403, description = "superadmin 不能注销自己(superadmin 不经任何接口撤销)", body = ErrorBody),
+        (status = 403, description = "系统所有者不能注销自己(系统所有者不经任何接口撤销)", body = ErrorBody),
         (status = 422, description = "校验失败", body = ErrorBody),
     )
 )]
@@ -336,14 +336,10 @@ pub async fn delete_me(
     Json(request): Json<DeleteMeRequest>,
 ) -> Result<(StatusCode, CookieJar), ApiError> {
     request.validate()?;
-    // superadmin 只有一个、只由 seed 声明,任何接口都撤不掉 —— 注销自己也不行(删了之后同名注册 / 下次 seed 都会出事)。
+    // 系统所有者最多一个、只由 seed 声明,任何接口都撤不掉 —— 注销自己也不行(删了之后同名注册 / 下次 seed 都会出事)。
     // 看库里的原始平台角色(不信 token 里的 roles:降权令牌 / 闭集过滤都不该让它溜过去)。账号已不在 → 交给 delete_me 照旧回 401。
     match state.user_admin.raw_role_names(user.0.id).await {
-        Ok(roles)
-            if roles
-                .iter()
-                .any(|role| role == RoleName::Superadmin.as_str()) =>
-        {
+        Ok(roles) if roles.iter().any(|role| role == RoleName::Owner.as_str()) => {
             return Err(AppError::Forbidden.into());
         }
         Ok(_) | Err(AppError::NotFound) => {}

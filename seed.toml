@@ -6,10 +6,14 @@
 #
 # 角色分两类(`RoleName::scope()`):
 #   - 平台角色:写 `platform_roles`,跨租户。
-#       superadmin     —— 超级管理员,**只能有一个**、只能在这里声明(任何接口都授不出 / 撤不掉;声明给多个账号、
-#                         或库里已有别的账号是 superadmin → 启动 / seed 报错)。独占:系统监控、登录日志、任命 / 撤销平台管理员,
-#                         它自己的账号也只有它本人能改。
-#       platform_admin —— 平台管理员,可以有多个(这里声明,或由 superadmin 在后台「账号」页任命)。能管组织
+#       owner          —— 系统所有者,**最多一个**、只能在这里声明(任何接口都授不出 / 撤不掉 / 注销不了;声明给多个账号、
+#                         或库里已有别的账号是 owner → 启动 / seed 报错)。独占:任免超管、管理持超管 / 所有者角色的账号,
+#                         所以它自己的账号也只有它本人能改。没有 owner 也能启动(只警告),只是没人能任免超管。
+#       superadmin     —— 超级管理员,可以有多个(这里声明,或由系统所有者在后台「账号」页任免)。能用系统监控、登录日志,
+#                         任命 / 撤销平台管理员、管理持平台管理员角色的账号;超管之间不能互相管。seed 只在**全新部署**
+#                         (库里既没有所有者也没有超管)时授超管;之后已有账号不补授、库里不存在的超管账号也不新建
+#                         (所有者撤掉 / 删掉的超管,重启时不会被加回来;新超管由所有者在后台任命)。
+#       platform_admin —— 平台管理员,可以有多个(这里声明,或由超管 / 系统所有者在后台「账号」页任命)。能管组织
 #                         (开、停、改名、指定成员与组织管理员)和普通账号(建号、重置密码、删除),看不到监控 / 登录日志,
 #                         碰不到持平台角色的账号;看组织业务数据仍要先成为该组织成员。
 #   - 租户角色(admin / user):写 `tenants = [{ slug, roles }]`,只在那个租户里生效。
@@ -25,11 +29,20 @@ slug = "default"
 name = "默认组织"
 
 [[users]]
+username = "owner"
+email = "owner@local"
+password = "pwd"
+platform_roles = ["owner"]
+# 平台角色不自动获得租户里的权限:所有者在默认租户兼任 admin,才能用后台和业务页面。
+tenants = [{ slug = "default", roles = ["admin"] }]
+display_name = "System Owner"
+
+[[users]]
 username = "superadmin"
 email = "superadmin@local" # 可选;登录用 username 或 email 都行
 password = "pwd"
 platform_roles = ["superadmin"]
-# 平台角色不自动获得租户里的权限:超管在默认租户兼任 admin,才能用后台和业务页面。
+# 超管同样在默认租户兼任 admin。
 tenants = [{ slug = "default", roles = ["admin"] }]
 display_name = "Super Admin"
 

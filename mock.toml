@@ -34,7 +34,7 @@ display_name = "Uma User"
 phone = "13800000002"
 
 # 演示平台管理员(2026-11-26 角色补充;非 prod 才有):能管组织和普通账号,看不到「系统监控」「登录日志」,
-# 也碰不到 superadmin / 别的平台管理员。格式同 seed.toml 的 [[users]];superadmin 不许写在这里(只能有一个)。
+# 也碰不到超管 / 系统所有者 / 别的平台管理员。格式同 seed.toml 的 [[users]];owner / superadmin 不许写在这里(系统所有者只能有一个;超管由所有者在后台任命)。
 [[users]]
 username = "platform_admin"
 password = "pwd"

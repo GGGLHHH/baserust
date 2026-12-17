@@ -45,13 +45,14 @@ fn perm_scopes_cover_all_variants() {
             Permission::OpsRead,
             Permission::AuditRead,
             Permission::PlatformRoles,
+            Permission::PlatformSuperadmins,
             Permission::ProfileRead,
             Permission::ProfileWrite,
             Permission::ProfileWriteAll,
         ]
     );
-    // superadmin 独占三项都是平台级
-    for permission in SUPERADMIN_ONLY {
+    // superadmin 独占三项、owner 独占项都是平台级
+    for permission in SUPERADMIN_ONLY.into_iter().chain(OWNER_ONLY) {
         assert_eq!(
             permission.scope(),
             PermissionScope::Platform,
@@ -367,7 +368,10 @@ fn parse_lossy_skips_unknown_roles_without_panic() {
 #[test]
 fn role_scope_platform_for_platform_roles() {
     for role in RoleName::ALL {
-        let expect = if matches!(role, RoleName::Superadmin | RoleName::PlatformAdmin) {
+        let expect = if matches!(
+            role,
+            RoleName::Owner | RoleName::Superadmin | RoleName::PlatformAdmin
+        ) {
             RoleScope::Platform
         } else {
             RoleScope::Tenant
@@ -380,6 +384,80 @@ fn role_scope_platform_for_platform_roles() {
         Ok(RoleName::PlatformAdmin)
     );
     assert_eq!(RoleName::PlatformAdmin.display_name(), "平台管理员");
+    assert_eq!(RoleName::Owner.as_str(), "owner");
+    assert_eq!("owner".parse::<RoleName>(), Ok(RoleName::Owner));
+    assert_eq!(RoleName::Owner.display_name(), "系统所有者");
+}
+
+/// 系统所有者默认 = 全部平台级权限(含独占的 platform:superadmins);superadmin = 平台级 − owner 独占;
+/// 平台管理员两种独占都没有。三者都不带租户级权限。
+#[test]
+fn owner_superadmin_platform_admin_defaults_are_nested() {
+    let set = |role: RoleName| -> HashSet<Permission> {
+        role.default_permissions().into_iter().collect()
+    };
+    let all_platform: HashSet<Permission> = Permission::ALL
+        .into_iter()
+        .filter(|p| p.scope() == PermissionScope::Platform)
+        .collect();
+    let owner = set(RoleName::Owner);
+    let superadmin = set(RoleName::Superadmin);
+    let platform_admin = set(RoleName::PlatformAdmin);
+    assert_eq!(owner, all_platform, "owner = 全部平台级权限");
+    assert_eq!(
+        OWNER_ONLY,
+        [Permission::PlatformSuperadmins, Permission::OpsRead]
+    );
+    assert_eq!(
+        SUPERADMIN_ONLY,
+        [Permission::AuditRead, Permission::PlatformRoles]
+    );
+    for permission in OWNER_ONLY {
+        assert!(owner.contains(&permission));
+        assert!(
+            !superadmin.contains(&permission),
+            "superadmin 不该有 {permission:?}"
+        );
+        assert!(
+            !platform_admin.contains(&permission),
+            "平台管理员不该有 {permission:?}"
+        );
+    }
+    assert_eq!(superadmin.len() + OWNER_ONLY.len(), owner.len());
+    assert!(superadmin.is_subset(&owner) && platform_admin.is_subset(&superadmin));
+    assert_eq!(
+        Permission::PlatformSuperadmins.wire(),
+        "platform:superadmins"
+    );
+}
+
+/// 动一个持平台角色的账号要什么:owner / superadmin → platform:superadmins;其余平台角色(含闭集外名字)→ platform:roles;
+/// 没有平台角色 → 不额外要求。取的是最高的那一级。
+#[test]
+fn platform_authority_required_is_tiered() {
+    let to_strings = |names: &[&str]| names.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let required = |names: &[&str]| platform_authority_required(&to_strings(names));
+    assert_eq!(required(&["owner"]), Some(Permission::PlatformSuperadmins));
+    assert_eq!(
+        required(&["superadmin"]),
+        Some(Permission::PlatformSuperadmins)
+    );
+    assert_eq!(
+        required(&["platform_admin", "superadmin"]),
+        Some(Permission::PlatformSuperadmins),
+        "取最高一级"
+    );
+    assert_eq!(
+        required(&["platform_admin"]),
+        Some(Permission::PlatformRoles)
+    );
+    assert_eq!(
+        required(&["legacy"]),
+        Some(Permission::PlatformRoles),
+        "闭集外 → fail-closed"
+    );
+    assert_eq!(required(&["admin", "user"]), None, "遗留租户角色行不算");
+    assert_eq!(required(&[]), None);
 }
 
 /// 平台管理员默认 = 全部平台级权限减去 superadmin 独占三项;superadmin 仍是全部平台级(含新权限)。
@@ -432,6 +510,7 @@ fn platform_admin_defaults_exclude_superadmin_only() {
 #[test]
 fn holds_platform_role_is_fail_closed() {
     let to_strings = |names: &[&str]| names.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    assert!(holds_platform_role(&to_strings(&["owner"])));
     assert!(holds_platform_role(&to_strings(&["superadmin"])));
     assert!(holds_platform_role(&to_strings(&["platform_admin"])));
     assert!(
@@ -445,31 +524,50 @@ fn holds_platform_role_is_fail_closed() {
     assert!(!holds_platform_role(&[]));
 }
 
-/// 平台角色闸:目标 / 授出的角色里有平台角色 → 要 platform:roles(superadmin 有,平台管理员没有;scope 收窄掉也不行)。
+/// 平台角色闸分级:目标 / 授出的角色里有 owner / superadmin → 只有 owner(platform:superadmins);
+/// 有平台管理员或闭集外名字 → owner / superadmin(platform:roles);平台管理员都不行;scope 收窄掉也不行。
 #[test]
-fn platform_role_authority_requires_platform_roles() {
+fn platform_role_authority_is_tiered() {
     let policy = default_policy();
     let to_strings = |names: &[&str]| names.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let owner = user(&["owner"]);
     let superadmin = user(&["superadmin"]);
     let platform_admin = user(&["platform_admin"]);
-    for target in [
-        to_strings(&["superadmin"]),
-        to_strings(&["platform_admin"]),
-        to_strings(&["legacy"]),
-    ] {
+    let forbidden = |actor: &AuthUser, scope: &[Permission], target: &[String]| {
+        matches!(
+            policy.require_platform_role_authority(actor, scope, target),
+            Err(AppError::Forbidden)
+        )
+    };
+    for target in [to_strings(&["owner"]), to_strings(&["superadmin"])] {
+        assert!(
+            policy
+                .require_platform_role_authority(&owner, &[], &target)
+                .is_ok()
+        );
+        assert!(
+            forbidden(&superadmin, &[], &target),
+            "超管之间不能互相管:{target:?}"
+        );
+        assert!(forbidden(&platform_admin, &[], &target));
+        assert!(
+            forbidden(&owner, &[Permission::PlatformRoles], &target),
+            "scope 收窄"
+        );
+    }
+    for target in [to_strings(&["platform_admin"]), to_strings(&["legacy"])] {
+        assert!(
+            policy
+                .require_platform_role_authority(&owner, &[], &target)
+                .is_ok()
+        );
         assert!(
             policy
                 .require_platform_role_authority(&superadmin, &[], &target)
                 .is_ok()
         );
-        assert!(matches!(
-            policy.require_platform_role_authority(&platform_admin, &[], &target),
-            Err(AppError::Forbidden)
-        ));
-        assert!(matches!(
-            policy.require_platform_role_authority(&superadmin, &[Permission::UsersAdmin], &target),
-            Err(AppError::Forbidden)
-        ));
+        assert!(forbidden(&platform_admin, &[], &target));
+        assert!(forbidden(&superadmin, &[Permission::UsersAdmin], &target));
     }
     // 普通账号 → 不设这道闸
     assert!(
@@ -495,12 +593,12 @@ fn role_name_wire_matches() {
         );
     }
     assert_eq!(
-        RoleName::Superadmin.default_permissions().len(),
+        RoleName::Owner.default_permissions().len(),
         Permission::ALL
             .iter()
             .filter(|p| p.scope() == PermissionScope::Platform)
             .count(),
-        "superadmin 默认应持全部平台级权限"
+        "系统所有者默认应持全部平台级权限"
     );
 }
 

@@ -41,7 +41,8 @@ pub struct MockData {
     #[serde(default)]
     members: Vec<MemberSeed>,
     /// 演示账号(格式同 seed 的 `[[users]]`,如一个平台管理员)。经 [`super::seed::apply`] 幂等建号 / 补角色;
-    /// superadmin 不许在这里声明(seed 已有那一个,第二个会被拒)。
+    /// owner / superadmin 不许在这里声明:系统所有者只能有一个(seed 里那个);超管由所有者在后台任命
+    /// (库里已有 seed 声明的超管时,mock 里新声明的超管会被当成过时声明跳过,写了也建不出来)。
     #[serde(default)]
     users: Vec<UserSeed>,
 }
@@ -107,11 +108,14 @@ impl MockData {
         Ok(data)
     }
 
-    /// 演示账号载入即校验(同 seed:角色存在、作用域放对位置),且**不许声明 superadmin**(seed 里那一个是唯一的)。
+    /// 演示账号载入即校验(同 seed:角色存在、作用域放对位置),且**不许声明 owner / superadmin**。
     fn validate_users(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
-            !self.users.iter().any(UserSeed::declares_superadmin),
-            "mock 的演示账号不许声明 superadmin(只能有一个,由 seed 声明);平台管理员用 platform_admin"
+            !self
+                .users
+                .iter()
+                .any(|user| user.declares(RoleName::Owner) || user.declares(RoleName::Superadmin)),
+            "mock 的演示账号不许声明 owner / superadmin(系统所有者只能有一个,由 seed 声明;超管由所有者在后台任命);平台管理员用 platform_admin"
         );
         SeedData::new_with_users(self.users.clone()).validate()
     }
@@ -306,7 +310,7 @@ mod tests {
         MemberRepo, NewRole, NewTenant, NewUser, RoleRepo, TenantRepo, UserRepo,
     };
 
-    /// 嵌入的 mock.toml 能载入(演示账号过 seed 校验);声明 superadmin / 角色写错位置的演示账号载入即报错。
+    /// 嵌入的 mock.toml 能载入(演示账号过 seed 校验);声明 owner / superadmin、角色写错位置的演示账号载入即报错。
     #[test]
     fn mock_users_are_validated_on_load() {
         MockData::try_new(None).expect("嵌入的 mock.toml 应能载入");
@@ -316,6 +320,11 @@ mod tests {
         };
         let error = bad(r#"[[users]]
 username = "root2"
+password = "p"
+platform_roles = ["owner"]"#);
+        assert!(error.contains("owner"), "{error}");
+        let error = bad(r#"[[users]]
+username = "root3"
 password = "p"
 platform_roles = ["superadmin"]"#);
         assert!(error.contains("superadmin"), "{error}");

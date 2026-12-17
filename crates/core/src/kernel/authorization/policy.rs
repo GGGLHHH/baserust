@@ -166,9 +166,10 @@ impl Policy {
         }
     }
 
-    /// **平台角色闸(防接管)**:`roles` = 要授出的平台角色名,或目标账号**现有**的原始平台角色名(`user_roles` 原样)。
-    /// 里面有平台角色(见 [`holds_platform_role`](role_name::holds_platform_role),闭集外名字算平台角色)→ 操作者须持 `platform:roles`
-    /// (经 [`Self::require_scoped`],role ∩ scope),否则 403;没有 → 放行(普通账号由各端点自己的闸管)。
+    /// **平台角色闸(防接管,分级)**:`roles` = 要授出的平台角色名,或目标账号**现有**的原始平台角色名(`user_roles` 原样)。
+    /// 要什么权限由 [`platform_authority_required`](role_name::platform_authority_required) 按最高一级定:有 owner / superadmin →
+    /// `platform:superadmins`(只有系统所有者);有其他平台角色(闭集外名字也算)→ `platform:roles`;都经
+    /// [`Self::require_scoped`](role ∩ scope),不够 → 403;没有平台角色 → 放行(普通账号由各端点自己的闸管)。
     /// 账号管理(改信息 / 改资料 / 重置密码 / 删号 / 改角色)与组织成员接口(改角色 / 移出)共用这一道。
     pub fn require_platform_role_authority(
         &self,
@@ -176,10 +177,9 @@ impl Policy {
         scope: &[Permission],
         roles: &[String],
     ) -> Result<(), AppError> {
-        if role_name::holds_platform_role(roles) {
-            self.require_scoped(user, scope, Permission::PlatformRoles)
-        } else {
-            Ok(())
+        match role_name::platform_authority_required(roles) {
+            Some(permission) => self.require_scoped(user, scope, permission),
+            None => Ok(()),
         }
     }
 

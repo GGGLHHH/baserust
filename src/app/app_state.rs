@@ -393,14 +393,14 @@ impl AppState {
             members: idm_members.as_ref(),
         };
 
-        // 启动期不变量(不受 seed_on_start 控制):持 superadmin 的存活账号最多一个。改动前能经接口授出,存量库里
-        // 可能已有多个,而现在接口撤不掉 —— 拒绝启动并指向清理办法。先于 seed:报错信息直接说清理,不被 seed 的冲突掩盖。
+        // 启动期不变量(不受 seed_on_start 控制):持 owner(系统所有者)的存活账号最多一个。接口授不出、撤不掉它,
+        // 多出来的只能是直接改库 —— 拒绝启动并指向清理办法。先于 seed:报错信息直接说清理,不被 seed 的冲突掩盖。
         if needs_idm {
-            seed::ensure_single_superadmin(idm_users.as_ref()).await?;
+            seed::ensure_single_owner(idm_users.as_ref()).await?;
         }
 
         // 进程内 seed:idm-mounting 进程 + 开启时,幂等写默认 role/账号(复用 &seed)。
-        // memory 与 PG 都生效 —— dev 内存模式也有 superadmin/admin/user 登录。
+        // memory 与 PG 都生效 —— dev 内存模式也有 owner/superadmin/admin/user 登录。
         // 门控见 `Config::seed_on_start`:非 prod 默认开(嵌入弱默认账号);prod 仅当挂了 `SEED_FILE`
         // (真密码)才开 —— 容器无 `just`/`cargo`,靠此在启动幂等建号,不再依赖外部 seed bin。
         if needs_idm && config.seed_on_start() {
@@ -419,6 +419,10 @@ impl AppState {
                 )
                 .await?;
             }
+        }
+        // 没有系统所有者只警告(不拦启动):已有部署不改 seed 也能升级,只是没人能任免超管。
+        if needs_idm {
+            seed::warn_if_no_owner(idm_users.as_ref()).await?;
         }
 
         // mock 样本数据(dev/demo 专用):owner(username)经 idm 解析 → 幂等写 app widget/profile 仓储。

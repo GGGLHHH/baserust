@@ -67,7 +67,7 @@ pub const OPERATION_PERMISSIONS: &[OperationAuthorization] = &[
         operation_id: "admin_list_widgets",
         permission: PermissionRequirement::All(&[Permission::WidgetRead]),
     },
-    // 系统监控:运维 ops:read(superadmin 独占;进程 / 依赖 / 流量的全局视图)
+    // 系统监控:运维 ops:read(系统所有者独占;进程 / 依赖 / 流量的全局视图)
     OperationAuthorization {
         operation_id: "get_monitoring",
         permission: PermissionRequirement::All(&[Permission::OpsRead]),
@@ -161,7 +161,7 @@ pub const OPERATION_PERMISSIONS: &[OperationAuthorization] = &[
         operation_id: "get_my_permissions",
         permission: PermissionRequirement::LoginOnly,
     },
-    // 改别人另要 profiles:write:all + platform:roles:那是看请求数据(路径 user_id 是不是本人)的条件闸,
+    // 改别人另要 profiles:write:all + platform:superadmins:那是看请求数据(路径 user_id 是不是本人)的条件闸,
     // security 表达不了 → 登记在下面的 CONDITIONAL_PERMISSIONS(文档进 x-conditional-scopes)
     OperationAuthorization {
         operation_id: "put_profile",
@@ -215,8 +215,8 @@ pub const OPERATION_PERMISSIONS: &[OperationAuthorization] = &[
         operation_id: "widget_overview",
         permission: PermissionRequirement::Any(&[Permission::WidgetRead, Permission::MembersAdmin]),
     },
-    // ── users(后台账号管理):平台级 users:admin(平台管理员 + superadmin);对持平台角色的账号动手另要
-    //    platform:roles —— 那是看目标数据的条件闸(handler 内),不进文档 security;admin 组准入由组注入 ──
+    // ── users(后台账号管理):平台级 users:admin(平台管理员 + 超管 + 系统所有者);对持平台角色的账号动手另要
+    //    分级的 platform:roles / platform:superadmins —— 那是看目标数据的条件闸(handler 内),不进文档 security;admin 组准入由组注入 ──
     OperationAuthorization {
         operation_id: "list_users",
         permission: PermissionRequirement::All(&[Permission::UsersAdmin]),
@@ -261,7 +261,7 @@ pub const OPERATION_PERMISSIONS: &[OperationAuthorization] = &[
         operation_id: "set_user_avatar",
         permission: PermissionRequirement::All(&[Permission::UsersAdmin]),
     },
-    // ── tenants(平台租户管理):平台级 tenants:admin(平台管理员 + superadmin);admin 组准入由组注入 ──
+    // ── tenants(平台租户管理):平台级 tenants:admin(平台管理员 + 超管 + 系统所有者);admin 组准入由组注入 ──
     OperationAuthorization {
         operation_id: "list_tenants",
         permission: PermissionRequirement::All(&[Permission::TenantsAdmin]),
@@ -307,7 +307,7 @@ pub const OPERATION_PERMISSIONS: &[OperationAuthorization] = &[
         operation_id: "remove_member",
         permission: PermissionRequirement::All(&[Permission::MembersAdmin]),
     },
-    // ── auth_audit(认证审计查询):audit:read(superadmin 独占)。 ──
+    // ── auth_audit(认证审计查询):audit:read(超管与系统所有者)。 ──
     OperationAuthorization {
         operation_id: "list_user_auth_events",
         permission: PermissionRequirement::All(&[Permission::AuditRead]),
@@ -367,15 +367,15 @@ pub struct ConditionalPermission {
 /// operation 的 `x-conditional-scopes` 扩展(`[{when, scopes}]`)并在 description 追加一句;与 handler 的一致性由
 /// `tests/openapi_authz_test.rs` 行为钉死(条件成立时逐个缺 → 403、全给 → 过;条件不成立只要 security 的)。
 ///
-/// 只登记**看请求本身**就能判的条件。后台账号管理「目标持平台角色另要 `platform:roles`」要看目标账号的数据,
+/// 只登记**看请求本身**就能判的条件。后台账号管理「目标持平台角色另要分级的 `platform:roles` / `platform:superadmins`」要看目标账号的数据,
 /// 不在这里表达(见上表 users 段的注释)。
 pub const CONDITIONAL_PERMISSIONS: &[ConditionalPermission] = &[
-    // 按 id 改别人的资料:越权的 ownership(write:all)+ 防接管(platform:roles,只有 superadmin;
-    // 平台管理员改普通账号的资料走后台 PUT /admin/auth/users/{id}/profile)
+    // 按 id 改别人的资料:越权的 ownership(write:all)+ 防接管(platform:superadmins,只有系统所有者 —— 本端点查不到
+    // 目标角色,按最高一级收紧;平台管理员 / 超管改别人的资料走后台 PUT /admin/auth/users/{id}/profile,那里按目标分级)
     ConditionalPermission {
         operation_id: "put_profile",
         when: Condition::OtherUser,
-        permissions: &[Permission::ProfileWriteAll, Permission::PlatformRoles],
+        permissions: &[Permission::ProfileWriteAll, Permission::PlatformSuperadmins],
     },
 ];
 

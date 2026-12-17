@@ -1,12 +1,13 @@
 //! 后台用户管理的 **HTTP 适配器**(admin 组,归 idm 进程)。线格式 ↔ 领域互转见 `dto`。每 handler 首行 `require_scoped(UsersAdmin)`
-//! (组闸之上再 gate 平台级 users:admin:平台管理员 + superadmin)。写操作 `by = ctx.audit_id().as_deref()`。
+//! (组闸之上再 gate 平台级 users:admin:平台管理员 + 超管 + 系统所有者)。写操作 `by = ctx.audit_id().as_deref()`。
 //! `#[utoipa::path]` **不手写 security** —— operation_permissions 经 `inject_operation_security` 注入。
 //! path 相对 admin 组(nest 加 `/api/v1/admin/auth`)→ 实际 `/api/v1/admin/auth/users*`。
 //!
-//! 2026-11-26 角色补充的两道闸(都在 handler,判断抽纯函数 / `Policy` 方法):
-//! - **superadmin 不经任何接口授予 / 撤销**(`assert_superadmin_untouched`):建号带它、改角色加上 / 去掉它 → 403;
-//! - **防接管**(`Policy::require_platform_role_authority`):授出平台角色、或目标账号**现有**平台角色(未过滤原始名)
-//!   → 操作者要 `platform:roles`(只有 superadmin)。平台管理员因此碰不到 superadmin 和别的平台管理员。
+//! 平台角色的两道闸(都在 handler,判断抽纯函数 / `Policy` 方法):
+//! - **系统所有者不经任何接口授予 / 撤销**(`assert_owner_untouched`):建号带它、改角色加上 / 去掉它 → 403;
+//! - **防接管(分级)**(`Policy::require_platform_role_authority`):授出平台角色、或目标账号**现有**平台角色(未过滤原始名)
+//!   → 有 owner / superadmin 要 `platform:superadmins`(只有系统所有者),有平台管理员要 `platform:roles`(超管与所有者)。
+//!   所以平台管理员碰不到任何持平台角色的账号,超管之间也不能互相管。
 
 use std::slice;
 
@@ -27,7 +28,9 @@ use crate::infra::http::error::{ApiError, ErrorBody};
 use crate::infra::http::extract::{Json, Path, Query};
 use crate::infra::http::pagination::{Page, PageQuery};
 use crate::kernel::app_error::AppError;
-use crate::kernel::authorization::{Permission, Policy, RoleName, RoleNames};
+use crate::kernel::authorization::{
+    Permission, Policy, RoleName, RoleNames, platform_authority_required,
+};
 use crate::kernel::pagination::{Page as CorePage, PageParams};
 
 // ── 授权守卫(自锁 / 提权):放 handler(授权边界),judgment 抽纯函数便于单测 ──
@@ -45,7 +48,7 @@ fn assert_not_self(actor: Uuid, target: Uuid) -> Result<(), AppError> {
 
 /// 提权闸:被授的每个角色的权限,授予者(role∩scope)自己都必须持有 —— 不能授出自己没有的权。
 /// 这里授的是**平台角色**(落 `user_roles`),故只算该角色给的平台级权限(租户角色写进来不生效,也不给权)。
-/// superadmin 持全部平台级权限,恒过;仅当出现"有 users:admin 但非满权"的中间管理员才真正拦。
+/// 系统所有者持全部平台级权限,恒过;仅当出现"有 users:admin 但非满权"的中间管理员才真正拦。
 fn assert_no_escalation(
     policy: &Policy,
     granter: &AuthUser,
@@ -63,13 +66,13 @@ fn assert_no_escalation(
     Ok(())
 }
 
-/// superadmin 只由 seed 声明(只有一个):任何接口都**不能授出、也不能撤掉**它 —— `current`(目标现有的原始角色名,
-/// 建号时为空)与 `new`(要写入的)里有没有 superadmin 必须一致,否则 403。保留它的改动(如再加个平台管理员)放行。
-/// 持 `platform:roles` 也不行:那条权限管的是平台管理员,不是 superadmin。
-fn assert_superadmin_untouched(current: &[String], new: &[String]) -> Result<(), AppError> {
-    let superadmin = RoleName::Superadmin.as_str();
-    let had = current.iter().any(|r| r == superadmin);
-    let has = new.iter().any(|r| r == superadmin);
+/// 系统所有者只由 seed 声明(最多一个):任何接口都**不能授出、也不能撤掉**它 —— `current`(目标现有的原始角色名,
+/// 建号时为空)与 `new`(要写入的)里有没有 owner 必须一致,否则 403。保留它的改动(如所有者再兼个超管)放行。
+/// 持 `platform:superadmins` 也不行:那条权限管的是超管,不是所有者。
+fn assert_owner_untouched(current: &[String], new: &[String]) -> Result<(), AppError> {
+    let owner = RoleName::Owner.as_str();
+    let had = current.iter().any(|r| r == owner);
+    let has = new.iter().any(|r| r == owner);
     if had == has {
         Ok(())
     } else {
@@ -77,9 +80,16 @@ fn assert_superadmin_untouched(current: &[String], new: &[String]) -> Result<(),
     }
 }
 
-/// 目录里留不留这个(平台)角色:superadmin 永不;其余平台角色只给持 `platform:roles` 的调用者。
-fn grantable_in_catalog(role: RoleName, can_grant_platform: bool) -> bool {
-    role != RoleName::Superadmin && can_grant_platform
+/// 目录里留不留这个(平台)角色:owner 永不;其余按防接管分级 —— 调用者持有授出它所需的权限才列:superadmin 要
+/// `platform:superadmins`,其余平台角色**至少**要 `platform:roles`(目录里出现的都是平台作用域的角色;
+/// 万一有闭集内的租户角色被存成了平台作用域,也按 `platform:roles` 收着,fail-closed)。
+/// `caller_holds` = 调用者(role ∩ scope)有没有某条权限。
+fn grantable_in_catalog(role: RoleName, caller_holds: impl Fn(Permission) -> bool) -> bool {
+    role != RoleName::Owner
+        && caller_holds(
+            platform_authority_required(&[role.as_str().to_owned()])
+                .unwrap_or(Permission::PlatformRoles),
+        )
 }
 
 /// 自锁:改**自己**的角色不能把 `users:admin` 弄没(否则自我降权、锁死后台)。
@@ -118,7 +128,7 @@ fn assert_self_keeps_admin(
     responses(
         (status = 200, description = "用户分页列表(display_name/avatar 富化,缺则 null)", body = Page<AdminUserView>),
         (status = 401, description = "未认证", body = ErrorBody),
-        (status = 403, description = "无 users:admin 权限(仅 superadmin)", body = ErrorBody),
+        (status = 403, description = "无 users:admin 权限(平台管理员、超管与系统所有者才有)", body = ErrorBody),
         (status = 422, description = "cursor 分页 + 非默认 sort_by;或 q/sort_by=display_name 但无 search 投影后端", body = ErrorBody)
     )
 )]
@@ -141,7 +151,7 @@ pub async fn list_users(
     Ok(Json(Page::from(page)))
 }
 
-/// 建号(原子含角色)。`by` = 当前 superadmin。
+/// 建号(原子含角色)。`by` = 当前操作者(平台管理员 / 超管 / 系统所有者)。
 #[utoipa::path(
     post,
     path = "/users",
@@ -168,8 +178,8 @@ pub async fn create_user(
     // 提权闸:不能建带"超出自己权限"角色的号。名字经 service 的未过滤目录解析
     // (与落库校验同一实现,未知 id 此处即 422)—— 守卫失明/落库分裂从结构上不可能。
     let role_names = state.user_admin.role_names_by_ids(&request.roles).await?;
-    // superadmin 授不出;授任何平台角色(任命平台管理员)要 platform:roles
-    assert_superadmin_untouched(&[], &role_names)?;
+    // 系统所有者授不出;授平台角色按分级:超管要 platform:superadmins,平台管理员要 platform:roles
+    assert_owner_untouched(&[], &role_names)?;
     state
         .policy
         .require_platform_role_authority(&user.0, &scope.0, &role_names)?;
@@ -181,7 +191,7 @@ pub async fn create_user(
     Ok((StatusCode::CREATED, Json(view.into())))
 }
 
-/// 详情。不存在/软删 → 404(superadmin 看全部,不 404-隐藏 ownership)。
+/// 详情。不存在/软删 → 404(持 users:admin 的看全部,不 404-隐藏 ownership)。
 #[utoipa::path(
     get,
     path = "/users/{id}",
@@ -234,8 +244,8 @@ pub async fn update_user(
         .policy
         .require_scoped(&user.0, &scope.0, Permission::UsersAdmin)?;
     // 目标现有角色闸(同 delete / reset_password / set_roles):改身份字段也是对目标动手 ——
-    // 改掉 superadmin 的 username 就等于把它锁在门外(登录靠 username/email)。
-    // 本模块四个写端点口径统一:够得着目标的全部权,才动得了它;目标持平台角色还要 platform:roles(防接管)。
+    // 改掉系统所有者 / 超管的 username 就等于把它锁在门外(登录靠 username/email)。
+    // 本模块四个写端点口径统一:够得着目标的全部权,才动得了它;目标持平台角色还要按分级的权限(防接管)。
     guard_target(
         &state,
         &user.0,
@@ -278,7 +288,7 @@ pub async fn delete_user(
     // 自锁:不能删自己的账号。
     assert_not_self(user.0.id, id)?;
     // 提权闸(同 reset_password,闸目标现有角色):中间管理员不该能删掉比自己权大的账号。
-    // 这条是破坏而非接管,但同属"对更高权目标动手",与本模块的闸口径一致;目标持平台角色还要 platform:roles。
+    // 这条是破坏而非接管,但同属"对更高权目标动手",与本模块的闸口径一致;目标持平台角色还要分级的权限。
     guard_target(
         &state,
         &user.0,
@@ -323,16 +333,16 @@ pub async fn set_user_roles(
     // 名字经未过滤目录解析(未知 id 此处即 422,先于自锁 409,错误码不串台)。
     let role_names = state.user_admin.role_names_by_ids(&request.roles).await?;
     let current = target_role_names(&state, id).await?;
-    // superadmin 授不出、撤不掉(含 superadmin 去掉自己的);授出平台角色要 platform:roles。
-    assert_superadmin_untouched(&current, &role_names)?;
+    // 系统所有者授不出、撤不掉(含所有者去掉自己的);授出平台角色按分级(超管要 platform:superadmins)。
+    assert_owner_untouched(&current, &role_names)?;
     state
         .policy
         .require_platform_role_authority(&user.0, &scope.0, &role_names)?;
     assert_no_escalation(&state.policy, &user.0, &scope.0, &role_names)?;
     // 目标现有角色闸(同 delete_user / reset_user_password 口径):全量替换角色是对目标的破坏性
-    // 操作 —— 少了这道闸,中间管理员传一组"自己也有的角色"就能把 superadmin 整个降权/清空
-    // (被授角色闸放行、自锁闸只护 actor 自己),唯一的 superadmin 被剥权后系统再无人能改回。
-    // 本模块三个 destructive 端点里,这条曾是唯一没上闸的。目标持平台角色(撤销平台管理员)还要 platform:roles。
+    // 操作 —— 少了这道闸,中间管理员传一组"自己也有的角色"就能把超管整个降权/清空
+    // (被授角色闸放行、自锁闸只护 actor 自己)。
+    // 本模块三个 destructive 端点里,这条曾是唯一没上闸的。目标持平台角色还要按分级的权限(撤销超管只有所有者能做)。
     guard_target(&state, &user.0, &scope.0, &current)?;
     assert_self_keeps_admin(&state.policy, user.0.id, id, &role_names)?;
     Ok(Json(
@@ -346,14 +356,15 @@ pub async fn set_user_roles(
 
 /// 角色目录(分配角色的候选集 = **调用者能授出的平台角色**),单页游标包络(has_more=false)。
 /// 供前端 role-select 拉候选;`name`=机器码,`display_name`=展示名。
-/// superadmin 永不出现(不经接口授予);授平台角色要 `platform:roles`,没有它的调用者(平台管理员)拿到空目录。
+/// 系统所有者永不出现(不经接口授予);superadmin 只列给持 `platform:superadmins` 的调用者(系统所有者),
+/// 平台管理员角色只列给持 `platform:roles` 的(超管、所有者);平台管理员拿到空目录。
 #[utoipa::path(
     get,
     path = "/roles",
     tag = "users",
     params(PageQuery),
     responses(
-        (status = 200, description = "角色目录(单页;调用者能授出的平台角色:不含 superadmin,无 platform:roles 时为空)", body = Page<RoleView>),
+        (status = 200, description = "角色目录(单页;调用者能授出的平台角色:不含系统所有者,superadmin 要 platform:superadmins,平台管理员要 platform:roles)", body = Page<RoleView>),
         (status = 401, description = "未认证", body = ErrorBody),
         (status = 403, description = "无 users:admin 权限", body = ErrorBody)
     )
@@ -367,17 +378,19 @@ pub async fn list_roles(
     state
         .policy
         .require_scoped(&user.0, &scope.0, Permission::UsersAdmin)?;
-    let can_grant_platform = state
-        .policy
-        .require_scoped(&user.0, &scope.0, Permission::PlatformRoles)
-        .is_ok();
+    let caller_holds = |permission: Permission| {
+        state
+            .policy
+            .require_scoped(&user.0, &scope.0, permission)
+            .is_ok()
+    };
     let items: Vec<model::Role> = state
         .user_admin
         .list_roles()
         .await?
         .items
         .into_iter()
-        .filter(|r| grantable_in_catalog(r.name, can_grant_platform))
+        .filter(|r| grantable_in_catalog(r.name, caller_holds))
         .collect();
     // 单页包络:limit 跟过滤后的条数走(同 service 的口径)
     let limit = items.len().max(1) as u64;
@@ -414,9 +427,9 @@ pub async fn reset_user_password(
         .require_scoped(&user.0, &scope.0, Permission::UsersAdmin)?;
     // 提权闸,闸的是**目标现有的角色**(不是被授的角色):改谁的密码 = 能以谁的身份登录,
     // 所以必须"自己已持有目标的全部权"才准改。少了这道闸,"有 users:admin 但非满权"的中间
-    // 管理员(role→权限运行期可改,见 `kernel::authorization`)虽被 set_roles 挡着授不出 superadmin,却能直接
-    // 把 superadmin 的密码改成自己知道的再登进去 —— 本模块辛苦建的提权闸从这个端点整个绕过。
-    // 平台管理员与 superadmin 的差只在 superadmin 独占权限上,所以目标持平台角色还要 platform:roles(防接管)。
+    // 管理员(role→权限运行期可改,见 `kernel::authorization`)虽被 set_roles 挡着授不出超管,却能直接
+    // 把超管的密码改成自己知道的再登进去 —— 本模块辛苦建的提权闸从这个端点整个绕过。
+    // 同级之间权限相同,提权闸拦不住,所以目标持平台角色还要按分级的权限(防接管:超管之间不能互改密码)。
     guard_target(
         &state,
         &user.0,
@@ -434,7 +447,8 @@ async fn target_role_names(state: &AppState, id: Uuid) -> Result<Vec<String>, Ap
     state.user_admin.raw_role_names(id).await
 }
 
-/// 对**目标账号**动手的两道闸(写端点共用):防接管(目标持平台角色 → 要 `platform:roles`)+ 提权闸(够得着目标的全部权)。
+/// 对**目标账号**动手的两道闸(写端点共用):防接管(目标持平台角色 → 按分级要 `platform:roles` / `platform:superadmins`)
+/// + 提权闸(够得着目标的全部权)。
 fn guard_target(
     state: &AppState,
     actor: &AuthUser,
@@ -500,48 +514,55 @@ mod tests {
         assert!(assert_no_escalation(&policy, &god, &[], &["tenancy".to_owned()]).is_ok());
     }
 
-    /// superadmin 不经接口授出 / 撤掉:建号带它、加上、去掉都 403;保留它的改动、与它无关的改动放行。
+    /// 系统所有者不经接口授出 / 撤掉:建号带它、加上、去掉都 403;保留它的改动、与它无关的改动放行。
+    /// superadmin 不在这道闸里(它归分级的防接管闸管,所有者可以任免)。
     #[test]
-    fn superadmin_is_never_granted_or_revoked() {
+    fn owner_is_never_granted_or_revoked() {
         let to_strings =
             |values: &[&str]| -> Vec<String> { values.iter().map(|x| x.to_string()).collect() };
         let forbidden = |current: &[&str], new: &[&str]| {
             matches!(
-                assert_superadmin_untouched(&to_strings(current), &to_strings(new)),
+                assert_owner_untouched(&to_strings(current), &to_strings(new)),
                 Err(AppError::Forbidden)
             )
         };
-        assert!(forbidden(&[], &["superadmin"]), "授出");
-        assert!(forbidden(&["superadmin"], &[]), "撤掉");
-        assert!(forbidden(&["superadmin"], &["platform_admin"]), "换掉");
+        assert!(forbidden(&[], &["owner"]), "授出");
+        assert!(forbidden(&["owner"], &[]), "撤掉");
+        assert!(forbidden(&["owner"], &["superadmin"]), "换掉");
         assert!(
-            assert_superadmin_untouched(
-                &to_strings(&["superadmin"]),
-                &to_strings(&["superadmin", "platform_admin"])
+            assert_owner_untouched(
+                &to_strings(&["owner"]),
+                &to_strings(&["owner", "superadmin"])
             )
             .is_ok()
         );
-        assert!(
-            assert_superadmin_untouched(&to_strings(&[]), &to_strings(&["platform_admin"])).is_ok()
-        );
-        assert!(
-            assert_superadmin_untouched(&to_strings(&["platform_admin"]), &to_strings(&[])).is_ok()
-        );
+        assert!(assert_owner_untouched(&to_strings(&[]), &to_strings(&["superadmin"])).is_ok());
+        assert!(assert_owner_untouched(&to_strings(&["superadmin"]), &to_strings(&[])).is_ok());
     }
 
+    /// 目录:owner 永不;superadmin 只给持 platform:superadmins 的;平台管理员只给持 platform:roles 的。
     #[test]
-    fn catalog_hides_superadmin_and_needs_platform_roles() {
-        assert!(!grantable_in_catalog(
-            RoleName::Superadmin,
-            /* can_grant_platform= */ true
-        ));
+    fn catalog_hides_owner_and_tiers_the_rest() {
+        let holds =
+            |held: &'static [Permission]| move |permission: Permission| held.contains(&permission);
+        let everything = holds(&[Permission::PlatformSuperadmins, Permission::PlatformRoles]);
+        let superadmin_like = holds(&[Permission::PlatformRoles]);
+        let platform_admin_like = holds(&[]);
+        assert!(!grantable_in_catalog(RoleName::Owner, everything));
+        assert!(grantable_in_catalog(RoleName::Superadmin, everything));
+        assert!(grantable_in_catalog(RoleName::PlatformAdmin, everything));
+        assert!(!grantable_in_catalog(RoleName::Superadmin, superadmin_like));
         assert!(grantable_in_catalog(
             RoleName::PlatformAdmin,
-            /* can_grant_platform= */ true
+            superadmin_like
+        ));
+        assert!(!grantable_in_catalog(
+            RoleName::Superadmin,
+            platform_admin_like
         ));
         assert!(!grantable_in_catalog(
             RoleName::PlatformAdmin,
-            /* can_grant_platform= */ false
+            platform_admin_like
         ));
     }
 

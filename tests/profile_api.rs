@@ -2,7 +2,7 @@
 //! 头像用**真适配器**(ContentAvatarProbe 包同一个内存 ContentService):
 //! 校验/富化走的是真跨模块链路,不打桩。
 //!
-//! 资料全局一份:`profiles:*` 是平台级(测试策略里只给平台角色 superadmin),本人走 `/profiles/me`。
+//! 资料全局一份:`profiles:*` 是平台级(测试策略里只给平台角色 owner),本人走 `/profiles/me`。
 //! 头像只认**个人内容**(`ContentScope::Personal`):各种形状的个人内容(未 confirm / 非栅格 / SVG)直接经
 //! content 服务铺,不走 HTTP(HTTP 的头像上传入口在上传前就拒掉了这些)。
 
@@ -39,14 +39,14 @@ const ADMIN_ID: Uuid = Uuid::from_u128(1);
 const ALICE_ID: Uuid = Uuid::from_u128(2);
 const BOB_ID: Uuid = Uuid::from_u128(3);
 
-/// admin(平台 superadmin:profiles:* + 默认租户 admin)+ alice/bob(默认租户 user)三枚令牌;
+/// admin(平台 owner:profiles:* + 默认租户 admin)+ alice/bob(默认租户 user)三枚令牌;
 /// 返回同一个 ContentService 句柄,供测试直接铺个人 / 租户内容。
 fn test_app() -> TestApp {
     let signer = Arc::new(AppTokenSigner::new_with_development_key());
     let verifier = Arc::new(AppTokenVerifier::new_with_development_key());
     let mint = |id: Uuid, name: &str, role: &str| {
         let platform = if role == "admin" {
-            vec!["superadmin".to_owned()]
+            vec!["owner".to_owned()]
         } else {
             vec![]
         };
@@ -124,13 +124,13 @@ fn test_app() -> TestApp {
         cookie_secure: false,
         policy: Arc::new(Policy::new([
             (
-                "superadmin".to_owned(),
-                // platform:roles:按 id 改**别人**的资料另要它(防接管,只有 superadmin 有)
+                "owner".to_owned(),
+                // platform:superadmins:按 id 改**别人**的资料另要它(防接管,只有系统所有者有)
                 vec![
                     Permission::ProfileRead,
                     Permission::ProfileWrite,
                     Permission::ProfileWriteAll,
-                    Permission::PlatformRoles,
+                    Permission::PlatformSuperadmins,
                 ],
             ),
             (
@@ -172,7 +172,7 @@ struct TestApp {
     app: Router,
     /// 与 app 共用的 content 服务,测试直接铺内容。
     contents: AppContentService,
-    /// admin 的令牌(平台 superadmin + 默认租户 admin)。
+    /// admin 的令牌(平台 owner + 默认租户 admin)。
     admin: String,
     /// alice 的令牌(默认租户 user)。
     alice: String,
@@ -303,7 +303,7 @@ async fn put_me_upsert_then_platform_admin_can_read() {
     assert_eq!(body_json(response).await["phone"], "999");
 }
 
-/// 按 id 改别人:租户成员 → 403;superadmin(write:all + platform:roles)→ 可建可改任何人。
+/// 按 id 改别人:租户成员 → 403;系统所有者(write:all + platform:superadmins)→ 可建可改任何人。
 #[tokio::test]
 async fn ownership_gate_and_write_all() {
     let TestApp {

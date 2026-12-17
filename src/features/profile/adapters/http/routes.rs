@@ -6,9 +6,9 @@
 //! - 按 id 读 / 改任意人的资料用 `profiles:*`,它们是**平台级**权限(只有平台管理员有):租户管理员不能改
 //!   所有人的全局资料,租户成员也读不到别的租户的人的资料(含 phone)。PUT 的 ownership 用
 //!   `data_access(ProfileWriteAll)`,越权给 **403 而非 404**(持 `profiles:read` 的人本就可读,存在性不敏感)。
-//!   **按 id 改别人**另要 `platform:roles`(只有 superadmin):这个端点在 app 进程,app 里的 idm 仓储是内存占位,
-//!   查不到目标的平台角色,没法像后台那样按目标判防接管闸 —— 只好一律收紧。平台管理员改普通账号的资料走后台
-//!   `PUT /admin/auth/users/{id}/profile`(idm 进程,有 `guard_platform_account`)。
+//!   **按 id 改别人**另要 `platform:superadmins`(只有系统所有者):这个端点在 app 进程,app 里的 idm 仓储是内存占位,
+//!   查不到目标的平台角色,没法像后台那样按目标分级判防接管闸 —— 只好按最高一级一律收紧。平台管理员 / 超管改别人的资料
+//!   走后台 `PUT /admin/auth/users/{id}/profile`(idm 进程,有分级的 `guard_platform_account`)。
 //!
 //! **头像是个人内容**(`ContentScope::Personal`,spec §4.4):不属于任何租户,只有本人(或后台 `users:admin`)
 //! 能上传 / 替换;头像端点对所有已登录用户可读、跨租户可见。租户作用域的内容不能当头像(绑定 422)。
@@ -83,8 +83,8 @@ pub async fn get_my_profile(
     Ok(Json(state.profiles.get_or_empty(user.0.id).await?.into()))
 }
 
-/// 按 id 全量替换 upsert 资料(`profiles:write`,**平台级**);改别人还要 `profiles:write:all` **和** `platform:roles`
-/// (只有 superadmin —— 防平台管理员改 superadmin 的资料;平台管理员改普通账号走后台 `PUT /admin/auth/users/{id}/profile`)。
+/// 按 id 全量替换 upsert 资料(`profiles:write`,**平台级**);改别人还要 `profiles:write:all` **和** `platform:superadmins`
+/// (只有系统所有者 —— 本端点查不到目标角色,按最高一级收紧;平台管理员 / 超管改别人走后台 `PUT /admin/auth/users/{id}/profile`)。
 /// 未建 → 201,已有 → 200(PUT 即建即替,RFC 7231 本义;profile 无独立 POST)。本人改自己走 `PUT /profiles/me`。
 #[utoipa::path(
     put,
@@ -96,7 +96,7 @@ pub async fn get_my_profile(
         (status = 200, description = "已替换", body = ProfileResponse),
         (status = 201, description = "首次建立", body = ProfileResponse),
         (status = 401, description = "未认证", body = ErrorBody),
-        (status = 403, description = "无 profiles:write / 改别人缺 profiles:write:all 或 platform:roles(平台级;平台管理员改别人走后台资料接口)", body = ErrorBody),
+        (status = 403, description = "无 profiles:write / 改别人缺 profiles:write:all 或 platform:superadmins(平台级;平台管理员 / 超管改别人走后台资料接口)", body = ErrorBody),
         (status = 422, description = "校验失败(超长 / 头像不是目标本人的个人内容 / 未 confirm / 非栅格图)", body = ErrorBody)
     )
 )]
@@ -119,12 +119,12 @@ pub async fn put_profile(
     {
         return Err(AppError::Forbidden.into());
     }
-    // 防接管:改别人的资料另要 platform:roles(只有 superadmin)。不按目标的平台角色判(后台那套
-    // guard_platform_account):本端点归 app 进程,app 里的 idm 仓储是内存占位,查不到目标 → 闸会放行。
+    // 防接管:改别人的资料另要 platform:superadmins(只有系统所有者)。不按目标的平台角色分级(后台那套
+    // guard_platform_account):本端点归 app 进程,app 里的 idm 仓储是内存占位,查不到目标 → 按最高一级收紧。
     if user_id != user.0.id {
         state
             .policy
-            .require_scoped(&user.0, &scope.0, Permission::PlatformRoles)?;
+            .require_scoped(&user.0, &scope.0, Permission::PlatformSuperadmins)?;
     }
     let PutProfileOutcome {
         created,
@@ -269,7 +269,7 @@ pub async fn get_user_avatar(
 
 // ── 后台资料管理(admin 组,路径仍在 /users/{id} 下、归 users:admin 授权面;
 //    handler 归 profile 模块:只编排 state.profiles/state.contents,与 users 模块零耦合;
-//    写操作对持平台角色的账号另要 platform:roles —— 防接管闸经组合根 `AppState::guard_platform_account`)──
+//    写操作对持平台角色的账号另要分级的 platform:roles / platform:superadmins —— 防接管闸经组合根 `AppState::guard_platform_account`)──
 
 /// 后台读某用户资料(display_name/phone/avatar)。归 `users:admin`。资料未建 → 404。
 #[utoipa::path(
@@ -306,7 +306,7 @@ pub async fn get_user_profile(
     responses(
         (status = 200, description = "已更新", body = ProfileResponse),
         (status = 401, description = "未认证", body = ErrorBody),
-        (status = 403, description = "无 users:admin 权限 / 目标持平台角色而无 platform:roles", body = ErrorBody),
+        (status = 403, description = "无 users:admin 权限 / 目标持平台角色而无对应的 platform:roles / platform:superadmins", body = ErrorBody),
         (status = 422, description = "校验失败 / 头像非法", body = ErrorBody)
     )
 )]
@@ -321,7 +321,7 @@ pub async fn set_user_profile(
     state
         .policy
         .require_scoped(&user.0, &scope.0, Permission::UsersAdmin)?;
-    // 防接管:改 superadmin / 平台管理员的资料要 platform:roles(superadmin 改自己的照常)
+    // 防接管(分级):改平台管理员的资料要 platform:roles,改超管 / 系统所有者的要 platform:superadmins
     state.guard_platform_account(&user.0, &scope.0, id).await?;
     let PutProfileOutcome { profile: view, .. } =
         state.profiles.put(id, input.into(), &ctx).await?;
@@ -340,7 +340,7 @@ pub async fn set_user_profile(
         (status = 200, description = "头像已更新并绑定", body = ProfileResponse),
         (status = 400, description = "multipart 解析失败", body = ErrorBody),
         (status = 401, description = "未认证", body = ErrorBody),
-        (status = 403, description = "无 users:admin 权限 / 目标持平台角色而无 platform:roles", body = ErrorBody),
+        (status = 403, description = "无 users:admin 权限 / 目标持平台角色而无对应的 platform:roles / platform:superadmins", body = ErrorBody),
         (status = 413, description = "文件超过 10 MiB(payload_too_large)", body = ErrorBody),
         (status = 422, description = "缺 file 部分 / 非 image", body = ErrorBody)
     )

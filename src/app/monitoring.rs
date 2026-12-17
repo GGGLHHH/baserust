@@ -164,7 +164,7 @@ impl RemoteInstance {
     }
 }
 
-/// admin 组(组闸 + 端点内 `ops:read`,superadmin 独占)。只在挂了 app 的进程上(App / Both)。
+/// admin 组(组闸 + 端点内 `ops:read`,系统所有者独占)。只在挂了 app 的进程上(App / Both)。
 pub fn admin_router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(get_monitoring))
@@ -186,7 +186,7 @@ pub fn internal_router() -> Router<AppState> {
     responses(
         (status = 200, description = "各进程的监控数据(生产分进程时含 app 与 idm)", body = MonitoringReport),
         (status = 401, description = "未认证", body = ErrorBody),
-        (status = 403, description = "无 ops:read 权限(superadmin 独占)", body = ErrorBody)
+        (status = 403, description = "无 ops:read 权限(系统所有者独占)", body = ErrorBody)
     )
 )]
 pub async fn get_monitoring(
@@ -279,7 +279,7 @@ pub async fn run_sampler(
     responses(
         (status = 200, description = "历史趋势(各进程的曲线、范围合计,以及接口 / 数据库操作的明细)", body = HistoryReport),
         (status = 401, description = "未认证", body = ErrorBody),
-        (status = 403, description = "无 ops:read 权限(superadmin 独占)", body = ErrorBody)
+        (status = 403, description = "无 ops:read 权限(系统所有者独占)", body = ErrorBody)
     )
 )]
 pub async fn get_monitoring_history(
@@ -313,7 +313,7 @@ pub async fn get_monitoring_history(
     responses(
         (status = 200, description = "日志分页列表", body = Page<LogRecordView>),
         (status = 401, description = "未认证", body = ErrorBody),
-        (status = 403, description = "无 ops:read 权限(superadmin 独占)", body = ErrorBody),
+        (status = 403, description = "无 ops:read 权限(系统所有者独占)", body = ErrorBody),
         (status = 422, description = "参数不合法(size 超出 1~200 / from 晚于 to)", body = ErrorBody)
     )
 )]

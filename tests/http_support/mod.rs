@@ -34,8 +34,10 @@ use reqwest::{Method, RequestBuilder, Response, StatusCode};
 use serde_json::Value;
 use uuid::Uuid;
 
-/// seed.toml 里的默认账号(密码都是 `pwd`)。都是默认租户的成员:superadmin(平台角色 superadmin +
-/// 默认租户 admin)、admin(默认租户 admin)、user(默认租户 user)—— 登录即进默认租户。
+/// seed.toml 里的默认账号(密码都是 `pwd`)。都是默认租户的成员:owner(平台角色 owner + 默认租户 admin)、
+/// superadmin(平台角色 superadmin + 默认租户 admin)、admin(默认租户 admin)、user(默认租户 user)—— 登录即进默认租户。
+pub const OWNER: &str = "owner";
+/// 超管的账号名。
 pub const SUPERADMIN: &str = "superadmin";
 /// 默认租户 admin 的账号名。
 pub const ADMIN: &str = "admin";
@@ -396,7 +398,12 @@ pub fn member_token(
     mint(id, username, &[], Some(DEFAULT_TENANT), tenant_roles, scope)
 }
 
-/// 平台管理员令牌:平台角色 superadmin + 默认租户 admin(= seed 里 superadmin 登录后的样子)。
+/// 系统所有者令牌:平台角色 owner + 默认租户 admin(= seed 里 owner 登录后的样子)。`scope` 空 = 不收窄。
+pub fn owner_token(id: Uuid, scope: Vec<Permission>) -> String {
+    mint(id, OWNER, &[OWNER], Some(DEFAULT_TENANT), &[ADMIN], scope)
+}
+
+/// 一个超管主体的令牌(平台角色 superadmin + 默认租户 admin)。`scope` 空 = 不收窄。
 pub fn superadmin_token(id: Uuid, scope: Vec<Permission>) -> String {
     mint(
         id,

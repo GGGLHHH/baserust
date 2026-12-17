@@ -12,7 +12,7 @@
 //! `/permissions/me` 端点、`Permission`/`RoleName` 的 OpenAPI schema 归 HTTP 适配 `infra::authorization`。
 //!
 //! 一个文件一个主要条目:`permission.rs`([`Permission`] + 作用域 [`PermissionScope`])、`role_name.rs`([`RoleName`] +
-//! 平台角色判定)、`policy.rs`([`Policy`] 判定 + 入参结构体)、`access.rs`([`Access`] 数据可见域)。本文件只放声明与
+//! 独占权限与平台角色判定 / 防接管分级)、`policy.rs`([`Policy`] 判定 + 入参结构体)、`access.rs`([`Access`] 数据可见域)。本文件只放声明与
 //! 按名重新导出,`crate::kernel::authorization::…` 路径不变;单元测试(跨这几个类型)在 `tests.rs`。
 
 mod access;
@@ -23,7 +23,9 @@ mod role_name;
 pub use self::access::Access;
 pub use self::permission::{Permission, PermissionScope};
 pub use self::policy::{PermissionCheck, Policy, RoleNames, admin_entry_permissions};
-pub use self::role_name::{RoleName, SUPERADMIN_ONLY, holds_platform_role};
+pub use self::role_name::{
+    OWNER_ONLY, RoleName, SUPERADMIN_ONLY, holds_platform_role, platform_authority_required,
+};
 
 #[cfg(test)]
 mod tests;

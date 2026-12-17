@@ -55,23 +55,28 @@ pub enum Permission {
     #[serde(rename = "contents:delete")]
     ContentDelete,
     /// 账号管理(平台级):建号 / 改账号信息 / 重置密码 / 删号 / 授平台角色、后台改任意人的资料。
-    /// 平台管理员与 superadmin 都持;对**持有平台角色的账号**动手另要 [`Permission::PlatformRoles`](只有 superadmin)。
+    /// 平台管理员与 superadmin 都持;对**持有平台角色的账号**动手另要 [`Permission::PlatformRoles`](superadmin)或
+    /// [`Permission::PlatformSuperadmins`](目标持 superadmin / owner,只有系统所有者),见 `platform_authority_required`。
     #[serde(rename = "users:admin")]
     UsersAdmin,
     /// 租户管理(平台级):建 / 改名 / 停用租户、管理任意租户的成员。平台管理员与 superadmin 都持。
     #[serde(rename = "tenants:admin")]
     TenantsAdmin,
-    /// 运维(平台级,superadmin 独占):后台「系统监控」(实时 / 历史指标 / 日志查询)。
+    /// 运维(平台级,系统所有者独占):后台「系统监控」(实时 / 历史指标 / 日志查询)。
     #[serde(rename = "ops:read")]
     OpsRead,
-    /// 认证审计(平台级,superadmin 独占):登录日志查询 / 统计 / 实时流、某账号的认证事件。
+    /// 认证审计(平台级,超管与系统所有者才有):登录日志查询 / 统计 / 实时流、某账号的认证事件。
     #[serde(rename = "audit:read")]
     AuditRead,
-    /// 平台角色管理(平台级,superadmin 独占):授予 / 撤销平台角色(任命平台管理员),
-    /// 以及对**持有任一平台角色的账号**做账号管理写操作、在组织里改角色 / 移出(防接管)。
-    /// superadmin 角色本身不经任何接口授予 / 撤销(只由 seed 声明),这条权限也授不出它。
+    /// 平台角色管理(平台级,superadmin 与系统所有者持有,平台管理员没有):授予 / 撤销平台管理员,
+    /// 以及对**持平台管理员角色的账号**做账号管理写操作、在组织里改角色 / 移出(防接管)。
+    /// 超管与系统所有者不归它管(要 [`Permission::PlatformSuperadmins`])。
     #[serde(rename = "platform:roles")]
     PlatformRoles,
+    /// 任免超级管理员(平台级,系统所有者独占):授予 / 撤销 superadmin,以及对**持 superadmin 或 owner 的账号**做账号管理
+    /// 写操作、在组织里改角色 / 移出、按 id 改资料(防接管)。owner 角色本身不经任何接口授予 / 撤销(只由 seed 声明)。
+    #[serde(rename = "platform:superadmins")]
+    PlatformSuperadmins,
     /// 本租户成员列表(租户级):租户管理员看「成员」页。
     #[serde(rename = "members:read")]
     MembersRead,
@@ -105,7 +110,7 @@ impl Permission {
     /// seed 权限词表都从它派生 —— 漏一个变体 = superadmin 静默缺权 + 该 scope 不进文档 + 不入库,
     /// 且两个看似能拦住的测试都拦不住(它们两边都从 `ALL` 派生,自洽通过)。
     /// 要根治:用声明宏单源展开 enum + `ALL` + 各投影,让"漏项"不可表达。
-    pub const ALL: [Permission; 21] = [
+    pub const ALL: [Permission; 22] = [
         Permission::WidgetRead,
         Permission::WidgetReadAll,
         Permission::WidgetWrite,
@@ -121,6 +126,7 @@ impl Permission {
         Permission::OpsRead,
         Permission::AuditRead,
         Permission::PlatformRoles,
+        Permission::PlatformSuperadmins,
         Permission::MembersRead,
         Permission::MembersAdmin,
         Permission::AdminLogin,
@@ -148,7 +154,7 @@ impl Permission {
             Permission::TenantsAdmin => "tenants",
             Permission::OpsRead => "ops",
             Permission::AuditRead => "audit",
-            Permission::PlatformRoles => "platform",
+            Permission::PlatformRoles | Permission::PlatformSuperadmins => "platform",
             Permission::MembersRead | Permission::MembersAdmin => "members",
             Permission::AdminLogin => "admin",
             Permission::ProfileRead | Permission::ProfileWrite | Permission::ProfileWriteAll => {
@@ -171,6 +177,7 @@ impl Permission {
             Permission::MembersRead | Permission::OpsRead | Permission::AuditRead => "read",
             // 「平台角色」:动作即管理平台角色(`platform:roles`,用户 2026-11-26 定名,不硬凑动词)
             Permission::PlatformRoles => "roles",
+            Permission::PlatformSuperadmins => "superadmins",
             Permission::AdminLogin => "login",
             Permission::ProfileRead => "read",
             Permission::ProfileWrite | Permission::ProfileWriteAll => "write",
@@ -232,6 +239,7 @@ impl Permission {
             | Permission::OpsRead
             | Permission::AuditRead
             | Permission::PlatformRoles
+            | Permission::PlatformSuperadmins
             | Permission::ProfileRead
             | Permission::ProfileWrite
             | Permission::ProfileWriteAll => PermissionScope::Platform,
@@ -272,10 +280,15 @@ impl Permission {
             Permission::TenantsAdmin => {
                 "租户管理:建 / 改名 / 停用租户、管理任意租户的成员(平台级;平台管理员 + superadmin)"
             }
-            Permission::OpsRead => "运维:系统监控、历史指标、日志查询(superadmin 独占)",
-            Permission::AuditRead => "认证审计:登录日志查询 / 统计 / 实时流(superadmin 独占)",
+            Permission::OpsRead => "运维:系统监控、历史指标、日志查询(系统所有者独占)",
+            Permission::AuditRead => {
+                "认证审计:登录日志查询 / 统计 / 实时流(superadmin 与系统所有者)"
+            }
             Permission::PlatformRoles => {
-                "平台角色管理:任命 / 撤销平台管理员,管理持有平台角色的账号(superadmin 独占)"
+                "平台角色管理:任命 / 撤销平台管理员,管理持平台管理员角色的账号(superadmin 与系统所有者)"
+            }
+            Permission::PlatformSuperadmins => {
+                "任免超级管理员:任命 / 撤销超管,管理持超管或系统所有者角色的账号(系统所有者独占)"
             }
             Permission::MembersRead => "查看本租户的成员列表(租户级)",
             Permission::MembersAdmin => {

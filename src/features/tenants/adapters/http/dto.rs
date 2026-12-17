@@ -8,7 +8,8 @@ use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
 use crate::features::tenants::model::{self, MemberStatus, TenantStatus};
-use crate::kernel::authorization::RoleName;
+use crate::infra::authorization::PermissionSchema;
+use crate::kernel::authorization::{Permission, RoleName};
 
 crate::closed_enum_to_schema!(TenantStatusSchema => TenantStatus, TenantStatus::ALL, "租户状态闭集");
 crate::closed_enum_to_schema!(MemberStatusSchema => MemberStatus, MemberStatus::ALL, "成员状态闭集");
@@ -108,9 +109,12 @@ pub struct MemberView {
     pub roles: Vec<RoleName>,
     #[schema(value_type = MemberStatusSchema)]
     pub status: MemberStatus,
-    /// 该账号持有任一平台角色(superadmin / 平台管理员)。这样的成员只有持 `platform:roles` 的人能改角色 / 移出
-    /// (防接管,否则 403);前端据此隐藏按钮。
+    /// 该账号持有任一平台角色(系统所有者 / 超管 / 平台管理员)。兼容字段:判断能不能管他请看 `manage_permission`。
     pub holds_platform_role: bool,
+    /// 改这个成员的组织角色 / 移出他**额外**要的权限(防接管,按他持有的平台角色分级:所有者 / 超管 →
+    /// `platform:superadmins`,平台管理员 → `platform:roles`);不持平台角色 → null。调用者没有它 → 403;前端据此隐藏按钮。
+    #[schema(value_type = Option<PermissionSchema>)]
+    pub manage_permission: Option<Permission>,
 }
 
 impl From<model::MemberView> for MemberView {
@@ -124,6 +128,7 @@ impl From<model::MemberView> for MemberView {
             roles: member.roles,
             status: member.status,
             holds_platform_role: member.holds_platform_role,
+            manage_permission: member.manage_permission,
         }
     }
 }

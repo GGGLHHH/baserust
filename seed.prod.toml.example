@@ -12,7 +12,9 @@
 #
 # 角色集 / 权限集是代码闭集(crates/core/src/kernel/authorization/ 的 RoleName / Permission),不在此;
 # role→权限默认由启动时 seed_authorization 幂等灌 app 表(prod+dev 都跑)。
-# 平台角色写 platform_roles:superadmin(只能有一个,只能在这里声明;多于一个启动即挂)、
+# 平台角色写 platform_roles:owner(系统所有者,最多一个,只能在这里声明;多于一个启动即挂;独占系统监控、任免超管)、
+# superadmin(超管,可多个:由系统所有者在后台任免;能看登录日志、任命平台管理员。seed 只在**全新部署**(库里既没有所有者
+# 也没有超管)时授超管;之后已有账号不补授、库里不存在的超管账号也不新建 —— 撤掉 / 删掉的超管不会在重启时被加回来)、
 # platform_admin(平台管理员,可多个:管组织和普通账号,看不到监控 / 登录日志、碰不到持平台角色的账号);
 # 租户角色(admin / user)写 tenants = [{ slug, roles }]。
 # 写错位置 / 拼错角色名启动即挂。旧格式([[accounts]] + roles = [...])仍认,按角色作用域自动拆。
@@ -28,15 +30,20 @@ slug = "default"
 name = "默认组织"
 
 [[users]]
-username = "superadmin"
-email = "superadmin@your-domain.example"
+username = "owner"
+email = "owner@your-domain.example"
 password = "CHANGE_ME_strong_random_password" # ← 换成强随机密码
-platform_roles = ["superadmin"]
-# 超管在默认租户兼任 admin(平台角色不自动获得租户内权限;不想让它进租户后台就删掉这行)。
+platform_roles = ["owner"]
+# 系统所有者在默认租户兼任 admin(平台角色不自动获得租户内权限;不想让它进租户后台就删掉这行)。
 tenants = [{ slug = "default", roles = ["admin"] }]
 
-# 按需增删下面的默认账号;prod 通常只保留一个引导超管,其余经后台创建、再加进租户。
-# 平台管理员也可以在这里声明(或由 superadmin 在后台任命):
+# 按需增删下面的默认账号;prod 通常只保留一个引导账号(系统所有者),超管 / 平台管理员经后台任命、再加进租户。
+# 超管也可以在这里声明(只在首次部署时生效;之后由系统所有者在后台任免):
+# [[users]]
+# username = "root"
+# password = "CHANGE_ME"
+# platform_roles = ["superadmin"]
+# 平台管理员也可以在这里声明(或由超管 / 系统所有者在后台任命):
 # [[users]]
 # username = "ops-lead"
 # password = "CHANGE_ME"

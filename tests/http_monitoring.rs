@@ -20,7 +20,7 @@ use baserust::infra::monitor::store::{
     LogEntry, MemoryOpsStore, MinuteRecord, OpsStore, PeriodTotals, RouteTotals, Service, Severity,
     minute_start,
 };
-use http_support::{ADMIN, PASSWORD, SUPERADMIN, TestServer, expect, expect_json, mint};
+use http_support::{ADMIN, OWNER, PASSWORD, SUPERADMIN, TestServer, expect, expect_json, mint};
 use reqwest::StatusCode;
 use serde_json::Value;
 use time::{Duration, OffsetDateTime};
@@ -48,7 +48,7 @@ fn routes(instance: &Value) -> Vec<RouteStat> {
         .collect()
 }
 
-/// 只有 `ops:read`(superadmin 独占)能看:未登录 401、租户 admin 403、平台管理员(有 users:admin)也 403。
+/// 只有 `ops:read`(系统所有者独占)能看:未登录 401、租户 admin 403、平台管理员(有 users:admin)403、超管也 403。
 #[tokio::test]
 async fn monitoring_requires_ops_read() {
     let server = TestServer::start().await;
@@ -64,6 +64,10 @@ async fn monitoring_requires_ops_read() {
         StatusCode::FORBIDDEN,
     )
     .await;
+    let superadmin = server.login(SUPERADMIN, PASSWORD).await;
+    expect(superadmin.get(MONITORING).await, StatusCode::FORBIDDEN).await;
+    let owner = server.login(OWNER, PASSWORD).await;
+    expect(owner.get(MONITORING).await, StatusCode::OK).await;
 }
 
 /// 平台管理员令牌(平台上下文,平台角色 platform_admin)。
@@ -83,18 +87,18 @@ fn platform_admin(server: &TestServer) -> http_support::Client {
 #[tokio::test]
 async fn single_process_report_counts_requests_by_route() {
     let server = TestServer::start().await;
-    let superadmin = server.login(SUPERADMIN, PASSWORD).await;
+    let owner = server.login(OWNER, PASSWORD).await;
     for _ in 0..3 {
         expect(
-            superadmin.get("/api/v1/frontend/widgets/stats").await,
+            owner.get("/api/v1/frontend/widgets/stats").await,
             StatusCode::OK,
         )
         .await;
     }
-    expect(superadmin.get("/no/such/path").await, StatusCode::NOT_FOUND).await;
-    expect(superadmin.get(MONITORING).await, StatusCode::OK).await;
+    expect(owner.get("/no/such/path").await, StatusCode::NOT_FOUND).await;
+    expect(owner.get(MONITORING).await, StatusCode::OK).await;
 
-    let report = expect_json(superadmin.get(MONITORING).await, StatusCode::OK).await;
+    let report = expect_json(owner.get(MONITORING).await, StatusCode::OK).await;
     let instances = report["instances"].as_array().unwrap();
     assert_eq!(instances.len(), 1, "{report}");
     let me = &instances[0];
@@ -146,8 +150,8 @@ async fn app_aggregates_idm_instance() {
         state.monitoring = MonitoringSetup::new(&config, Mount::App)
     })
     .await;
-    let superadmin = app.login(SUPERADMIN, PASSWORD).await;
-    let report = expect_json(superadmin.get(MONITORING).await, StatusCode::OK).await;
+    let owner = app.login(OWNER, PASSWORD).await;
+    let report = expect_json(owner.get(MONITORING).await, StatusCode::OK).await;
     let roles: Vec<&str> = report["instances"]
         .as_array()
         .unwrap()
@@ -170,8 +174,8 @@ async fn unreachable_idm_is_reported_not_fatal() {
         state.monitoring = MonitoringSetup::new(&config, Mount::App)
     })
     .await;
-    let superadmin = app.login(SUPERADMIN, PASSWORD).await;
-    let report = expect_json(superadmin.get(MONITORING).await, StatusCode::OK).await;
+    let owner = app.login(OWNER, PASSWORD).await;
+    let report = expect_json(owner.get(MONITORING).await, StatusCode::OK).await;
     let idm = &report["instances"][1];
     assert_eq!(idm["role"], "idm", "{report}");
     assert_eq!(idm["reachable"], false, "{report}");
@@ -269,9 +273,9 @@ async fn history_aggregates_stored_minutes() {
             .unwrap();
     }
     let server = server_with(store).await;
-    let superadmin = server.login(SUPERADMIN, PASSWORD).await;
+    let owner = server.login(OWNER, PASSWORD).await;
 
-    let history = expect_json(superadmin.get(HISTORY).await, StatusCode::OK).await;
+    let history = expect_json(owner.get(HISTORY).await, StatusCode::OK).await;
     assert_eq!(history["range"], "24h", "默认 24 小时");
     assert_eq!(history["step_secs"], 300);
     assert_eq!(history["persistent"], false);
@@ -289,13 +293,13 @@ async fn history_aggregates_stored_minutes() {
     assert_eq!(me["routes"][0]["requests"], 30);
 
     let history = expect_json(
-        superadmin.get(&format!("{HISTORY}?range=7d")).await,
+        owner.get(&format!("{HISTORY}?range=7d")).await,
         StatusCode::OK,
     )
     .await;
     assert_eq!(history["step_secs"], 1800);
     expect(
-        superadmin.get(&format!("{HISTORY}?range=2d")).await,
+        owner.get(&format!("{HISTORY}?range=2d")).await,
         StatusCode::BAD_REQUEST,
     )
     .await;
@@ -324,9 +328,9 @@ async fn logs_filter_and_paginate() {
         .await
         .unwrap();
     let server = server_with(store).await;
-    let superadmin = server.login(SUPERADMIN, PASSWORD).await;
+    let owner = server.login(OWNER, PASSWORD).await;
 
-    let logs = expect_json(superadmin.get(LOGS).await, StatusCode::OK).await;
+    let logs = expect_json(owner.get(LOGS).await, StatusCode::OK).await;
     assert_eq!(logs["page_info"]["total"], 3);
     let bodies: Vec<&str> = logs["items"]
         .as_array()
@@ -341,7 +345,7 @@ async fn logs_filter_and_paginate() {
     );
 
     let logs = expect_json(
-        superadmin.get(&format!("{LOGS}?level=ERROR")).await,
+        owner.get(&format!("{LOGS}?level=ERROR")).await,
         StatusCode::OK,
     )
     .await;
@@ -349,35 +353,35 @@ async fn logs_filter_and_paginate() {
     assert_eq!(logs["items"][0]["severity"], "ERROR");
 
     let logs = expect_json(
-        superadmin.get(&format!("{LOGS}?request_id=req-1")).await,
+        owner.get(&format!("{LOGS}?request_id=req-1")).await,
         StatusCode::OK,
     )
     .await;
     assert_eq!(logs["items"][0]["request_id"], "req-1");
 
     let logs = expect_json(
-        superadmin.get(&format!("{LOGS}?q=PROJECTOR")).await,
+        owner.get(&format!("{LOGS}?q=PROJECTOR")).await,
         StatusCode::OK,
     )
     .await;
     assert_eq!(logs["page_info"]["total"], 1, "关键字不区分大小写");
 
     let logs = expect_json(
-        superadmin.get(&format!("{LOGS}?service=idm")).await,
+        owner.get(&format!("{LOGS}?service=idm")).await,
         StatusCode::OK,
     )
     .await;
     assert_eq!(logs["page_info"]["total"], 1);
     assert_eq!(logs["items"][0]["service"], "idm");
     let logs = expect_json(
-        superadmin.get(&format!("{LOGS}?service=app")).await,
+        owner.get(&format!("{LOGS}?service=app")).await,
         StatusCode::OK,
     )
     .await;
     assert_eq!(logs["page_info"]["total"], 2);
 
     let logs = expect_json(
-        superadmin.get(&format!("{LOGS}?page=2&size=2")).await,
+        owner.get(&format!("{LOGS}?page=2&size=2")).await,
         StatusCode::OK,
     )
     .await;
@@ -385,12 +389,12 @@ async fn logs_filter_and_paginate() {
     assert_eq!(logs["page_info"]["total_pages"], 2);
 
     expect(
-        superadmin.get(&format!("{LOGS}?size=0")).await,
+        owner.get(&format!("{LOGS}?size=0")).await,
         StatusCode::UNPROCESSABLE_ENTITY,
     )
     .await;
     expect(
-        superadmin.get(&format!("{LOGS}?size=500")).await,
+        owner.get(&format!("{LOGS}?size=500")).await,
         StatusCode::UNPROCESSABLE_ENTITY,
     )
     .await;
@@ -418,9 +422,9 @@ async fn client_errors_land_in_logs_as_web() {
     )
     .await;
 
-    let superadmin = server.login(SUPERADMIN, PASSWORD).await;
+    let owner = server.login(OWNER, PASSWORD).await;
     let logs = expect_json(
-        superadmin.get(&format!("{LOGS}?service=web")).await,
+        owner.get(&format!("{LOGS}?service=web")).await,
         StatusCode::OK,
     )
     .await;
@@ -433,7 +437,7 @@ async fn client_errors_land_in_logs_as_web() {
     assert_eq!(item["attributes"]["release"], "test-build");
     assert!(item["body"].as_str().unwrap().contains("reading 'name'"));
     let logs = expect_json(
-        superadmin.get(&format!("{LOGS}?service=app")).await,
+        owner.get(&format!("{LOGS}?service=app")).await,
         StatusCode::OK,
     )
     .await;

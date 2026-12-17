@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::kernel::authorization::RoleName;
+use crate::kernel::authorization::{Permission, RoleName};
 
 /// 租户状态(闭集)。`Suspended` = 停用:成员登录 / 切换 / refresh 都进不去(idm 判定)。
 /// wire 串与 idm 库里存的文本一致(`active` / `suspended`)。
@@ -182,9 +182,12 @@ pub struct MemberView {
     /// 该租户里的**租户角色**(闭集;闭集外的存量角色名被 `RoleName::parse_lossy` 跳过)。
     pub roles: Vec<RoleName>,
     pub status: MemberStatus,
-    /// 该账号持有任一**平台角色**(superadmin / 平台管理员 / 闭集外的平台角色名,fail-closed,看未过滤原始名)。
-    /// 持平台角色的成员只有 `platform:roles` 能改角色 / 移出(防接管);前端据此隐藏按钮。
+    /// 该账号持有任一**平台角色**(系统所有者 / 超管 / 平台管理员 / 闭集外的平台角色名,fail-closed,看未过滤原始名)。
+    /// 兼容字段:新代码看 `manage_permission`。
     pub holds_platform_role: bool,
+    /// 改这个成员的组织角色 / 移出他**额外**要的权限(防接管,按他持有的平台角色分级:所有者 / 超管 →
+    /// `platform:superadmins`,平台管理员 / 闭集外 → `platform:roles`;不持平台角色 → `None`)。前端据此隐藏按钮。
+    pub manage_permission: Option<Permission>,
 }
 
 /// 按用户名把**已有账号**加进租户。用户名精确匹配(不做模糊、邮箱不算),查不到 → `AccountNotFound`。

@@ -24,7 +24,9 @@ use super::model::{
 };
 use super::ports::{MemberProfiles, MemberSearchIndex};
 use crate::kernel::app_error::AppError;
-use crate::kernel::authorization::{RoleName, holds_platform_role};
+use crate::kernel::authorization::{
+    Permission, RoleName, holds_platform_role, platform_authority_required,
+};
 use crate::kernel::pagination::{OffsetPosition, Page, PageParams};
 use crate::kernel::tenant_id::TenantId;
 
@@ -173,7 +175,7 @@ impl TenantAdminService {
                 let listing = search.query(tenant, query, &page).await?;
                 let ids: Vec<Uuid> = listing.rows.iter().map(|row| row.user_id).collect();
                 let profiles = self.profiles.batch(&ids).await?;
-                let platform = self.platform_role_holders(&ids).await?;
+                let platform = self.platform_roles_of(&ids).await?;
                 let items: Vec<MemberView> = listing
                     .rows
                     .into_iter()
@@ -188,7 +190,8 @@ impl TenantAdminService {
                                 .and_then(|p| p.avatar_url.clone()),
                             roles: RoleName::parse_lossy(row.roles),
                             status: parse_member_status(row.status.as_deref())?,
-                            holds_platform_role: platform.contains(&row.user_id),
+                            holds_platform_role: platform.contains_key(&row.user_id),
+                            manage_permission: manage_permission(&platform, row.user_id),
                         })
                     })
                     .collect::<Result<_, AppError>>()?;
@@ -213,7 +216,7 @@ impl TenantAdminService {
                     .map(|u| (u.id, u))
                     .collect();
                 let profiles = self.profiles.batch(&ids).await?;
-                let platform = self.platform_role_holders(&ids).await?;
+                let platform = self.platform_roles_of(&ids).await?;
                 let items = listing
                     .rows
                     .into_iter()
@@ -229,7 +232,8 @@ impl TenantAdminService {
                             avatar_url: profile.and_then(|p| p.avatar_url.clone()),
                             roles: RoleName::parse_lossy(member.roles),
                             status: member.status.into(),
-                            holds_platform_role: platform.contains(&member.user_id),
+                            holds_platform_role: platform.contains_key(&member.user_id),
+                            manage_permission: manage_permission(&platform, member.user_id),
                         })
                     })
                     .collect();
@@ -375,15 +379,21 @@ impl TenantAdminService {
             roles: RoleName::parse_lossy(membership.roles),
             status: membership.status.into(),
             holds_platform_role: holds_platform_role(&platform_roles),
+            manage_permission: platform_authority_required(&platform_roles),
         })
     }
 
-    /// 这批账号里哪些持平台角色(口径同 [`holds_platform_role`]:看原始角色名,闭集外的名字算 —— fail-closed)。
-    /// 不逐个查(防 N+1):先从角色目录挑出「算平台角色」的名字,再按这些名字列出持有者(通常只有 superadmin +
-    /// 几个平台管理员),与本页 id 求交。`roles_any` 只匹配平台角色授予(`user_roles`),组织角色不算。
-    async fn platform_role_holders(&self, ids: &[Uuid]) -> Result<HashSet<Uuid>, AppError> {
+    /// 这批账号各自持有的**平台角色名**(只列持有的;口径同 [`holds_platform_role`]:看原始角色名,闭集外的名字算 ——
+    /// fail-closed)。不逐个账号查(防 N+1):先从角色目录挑出「算平台角色」的名字,再**按名**列出持有者(通常只有几个
+    /// 所有者 / 超管 / 平台管理员),与本页 id 求交 —— 查询次数只随平台角色名的个数增长,与本页人数无关。
+    /// `roles_any` 只匹配平台角色授予(`user_roles`),组织角色不算。
+    async fn platform_roles_of(
+        &self,
+        ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, Vec<String>>, AppError> {
+        let mut found: HashMap<Uuid, Vec<String>> = HashMap::new();
         if ids.is_empty() {
-            return Ok(HashSet::new());
+            return Ok(found);
         }
         let names: Vec<String> = self
             .roles
@@ -393,43 +403,41 @@ impl TenantAdminService {
             .map(|r| r.name)
             .filter(|n| holds_platform_role(slice::from_ref(n)))
             .collect();
-        if names.is_empty() {
-            return Ok(HashSet::new());
-        }
         let wanted: HashSet<Uuid> = ids.iter().copied().collect();
-        let filter = UserListFilter {
-            roles_any: names,
-            ..Default::default()
-        };
         const BATCH: u64 = 200;
-        let mut holders = HashSet::new();
-        let mut offset = 0;
-        loop {
-            let page = self
-                .users
-                .list(
-                    &filter,
-                    UserSortBy::CreatedAt,
-                    SortDirection::Ascending,
-                    &ListPage::Offset {
-                        offset,
-                        limit: BATCH,
-                        with_total: false,
-                    },
-                )
-                .await?;
-            let fetched = page.rows.len() as u64;
-            let wanted_holders = page
-                .rows
-                .into_iter()
-                .map(|u| u.id)
-                .filter(|id| wanted.contains(id));
-            holders.extend(wanted_holders);
-            if fetched < BATCH {
-                return Ok(holders);
+        for name in names {
+            let filter = UserListFilter {
+                roles_any: vec![name.clone()],
+                ..Default::default()
+            };
+            let mut offset = 0;
+            loop {
+                let page = self
+                    .users
+                    .list(
+                        &filter,
+                        UserSortBy::CreatedAt,
+                        SortDirection::Ascending,
+                        &ListPage::Offset {
+                            offset,
+                            limit: BATCH,
+                            with_total: false,
+                        },
+                    )
+                    .await?;
+                let fetched = page.rows.len() as u64;
+                for user in page.rows {
+                    if wanted.contains(&user.id) {
+                        found.entry(user.id).or_default().push(name.clone());
+                    }
+                }
+                if fetched < BATCH {
+                    break;
+                }
+                offset += BATCH;
             }
-            offset += BATCH;
         }
+        Ok(found)
     }
 
     /// 租户角色名 → 角色 id(去重保序)。平台角色 → 422(成员关系上授平台角色不生效);
@@ -486,6 +494,14 @@ fn parse_member_status(status: Option<&str>) -> Result<MemberStatus, AppError> {
 
 // 单元测试在同目录的 `tenant_admin_service_tests.rs`(比产品代码还长)。用 `#[path]` 挂进来而不是建
 // `tenant_admin_service/` 目录:本文件保持叶子模块。
+/// 管这个成员(改组织角色 / 移出)**额外**要的权限:按他持有的平台角色分级(见 [`platform_authority_required`]);
+/// 不持平台角色 → `None`。
+fn manage_permission(platform: &HashMap<Uuid, Vec<String>>, user_id: Uuid) -> Option<Permission> {
+    platform
+        .get(&user_id)
+        .and_then(|roles| platform_authority_required(roles))
+}
+
 #[cfg(test)]
 #[path = "tenant_admin_service_tests.rs"]
 mod tests;

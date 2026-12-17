@@ -3,7 +3,7 @@
 //!
 //! **纯 spec 驱动**:method+path 与广告的 scope 都从 `api_spec()` 取(utoipa 从 `#[utoipa::path]` + nest 派生,
 //! 是路由的唯一真相)—— **不从 OPERATION_PERMISSIONS 取 method/path**,故不引第二个路由来源/漂移。
-//! 用 superadmin(平台角色 superadmin 给全部平台级权限 + 默认租户 admin 给全部租户级权限 = 持全 Permission,
+//! 用 owner(平台角色 owner 给全部平台级权限 + 默认租户 admin 给全部租户级权限 = 持全 Permission,
 //! 隔离 role 因素让"只有 scope 把门")签**降权令牌**打真实路由:
 //! - 广告 scope 非空:`scope=[广告的]` → 穿过授权闸(非 401/403);`scope=[不蕴含它的 perm]` → 403。
 //! - 广告 scope 空(仅登录):**零权限**令牌 → 非 403(无暗藏 `require_scoped`)。
@@ -87,10 +87,10 @@ async fn spec_security_matches_real_enforcement() {
     let config = Config::default();
     let state = AppState::try_new(&config, Mount::Both).await.unwrap().state;
     let app = build_router(state.clone(), &config, Mount::Both);
-    let superadmin = state
+    let owner = state
         .auth
         .login(LoginInput {
-            identifier: "superadmin".to_owned(),
+            identifier: "owner".to_owned(),
             password: "pwd".to_owned(),
         })
         .await
@@ -100,12 +100,12 @@ async fn spec_security_matches_real_enforcement() {
     let mint = |scope: Vec<Permission>| {
         signer
             .mint_scoped(
-                superadmin.user.id,
-                &superadmin.user.username,
-                superadmin.user.roles.clone(),
+                owner.user.id,
+                &owner.user.username,
+                owner.user.roles.clone(),
                 Some(ScopedTenant {
-                    id: superadmin.tenant_id.expect("superadmin 登录应进默认租户"),
-                    roles: superadmin.tenant_roles.clone(),
+                    id: owner.tenant_id.expect("owner 登录应进默认租户"),
+                    roles: owner.tenant_roles.clone(),
                 }),
                 scope,
                 900,
@@ -129,7 +129,7 @@ async fn spec_security_matches_real_enforcement() {
             // 授权闸才是唯一变量(打别人的会被 ownership 403 污染正向断言)。
             let uri = path
                 .replace("{id}", &Uuid::nil().to_string())
-                .replace("{user_id}", &superadmin.user.id.to_string());
+                .replace("{user_id}", &owner.user.id.to_string());
             // 结构化读取:每个 requirement 一支(单支多 scope = AND;多支 = OR)
             let branches: Vec<Vec<Permission>> = security
                 .iter()
@@ -149,7 +149,7 @@ async fn spec_security_matches_real_enforcement() {
                 // 仅登录:零权限令牌(在默认租户、但平台 / 租户角色与 scope 皆空)→ 非 403(无暗藏 require_scoped)
                 let zero = signer
                     .mint_scoped(
-                        superadmin.user.id,
+                        owner.user.id,
                         "probe",
                         vec![],
                         Some(ScopedTenant {
@@ -231,7 +231,7 @@ async fn spec_security_matches_real_enforcement() {
 
 /// **条件权限**(`operation_permissions::CONDITIONAL_PERMISSIONS` → spec 的 `x-conditional-scopes` 扩展):OpenAPI 的 security 是逐
 /// operation 静态的,表达不了「改别人才要」这种看请求数据的闸(如 `put_profile` 改别人另要 `profiles:write:all` +
-/// `platform:roles`)。这类闸写进扩展,这里行为钉死文档 ⟷ handler:
+/// `platform:superadmins`)。这类闸写进扩展,这里行为钉死文档 ⟷ handler:
 /// - 条件成立(路径 `{user_id}` 是**别人**):security 广告的 + 条件 scope 全给 → 穿过;逐个去掉条件 scope → 403。
 /// - 条件不成立(打自己):只给 security 广告的就能过(条件闸没有被无条件化)。
 /// - 403 的响应描述写明了每个条件 scope(读文档的人在 403 那里就能看到为什么)。
@@ -240,10 +240,10 @@ async fn conditional_scopes_documented_and_enforced() {
     let config = Config::default();
     let state = AppState::try_new(&config, Mount::Both).await.unwrap().state;
     let app = build_router(state.clone(), &config, Mount::Both);
-    let superadmin = state
+    let owner = state
         .auth
         .login(LoginInput {
-            identifier: "superadmin".to_owned(),
+            identifier: "owner".to_owned(),
             password: "pwd".to_owned(),
         })
         .await
@@ -252,12 +252,12 @@ async fn conditional_scopes_documented_and_enforced() {
     let mint = |scope: Vec<Permission>| {
         signer
             .mint_scoped(
-                superadmin.user.id,
-                &superadmin.user.username,
-                superadmin.user.roles.clone(),
+                owner.user.id,
+                &owner.user.username,
+                owner.user.roles.clone(),
                 Some(ScopedTenant {
-                    id: superadmin.tenant_id.expect("superadmin 登录应进默认租户"),
-                    roles: superadmin.tenant_roles.clone(),
+                    id: owner.tenant_id.expect("owner 登录应进默认租户"),
+                    roles: owner.tenant_roles.clone(),
                 }),
                 scope,
                 900,
@@ -306,7 +306,7 @@ async fn conditional_scopes_documented_and_enforced() {
                     );
                 }
                 let other = path.replace("{user_id}", &Uuid::now_v7().to_string());
-                let mine = path.replace("{user_id}", &superadmin.user.id.to_string());
+                let mine = path.replace("{user_id}", &owner.user.id.to_string());
                 let full: Vec<Permission> = base.iter().chain(extra.iter()).copied().collect();
                 let status = hit(&app, method, &other, operation_id, &mint(full.clone())).await;
                 assert!(
@@ -337,7 +337,7 @@ async fn conditional_scopes_documented_and_enforced() {
     }
     assert!(
         checked.iter().any(|o| o == "put_profile"),
-        "put_profile 改别人要 platform:roles,应在 x-conditional-scopes 里文档化,实际查到:{checked:?}"
+        "put_profile 改别人要 platform:superadmins,应在 x-conditional-scopes 里文档化,实际查到:{checked:?}"
     );
 }
 

@@ -5,8 +5,8 @@
 //! 租户从哪来:租户级接口**只**用 token 的当前租户(`CurrentTenant`,不收 query / body 里的 tenant_id),别的租户的
 //! 成员 id → 404;平台接口用路径里的租户 id(先确认租户存在,不存在 → 404)。
 //!
-//! 防接管(2026-11-26):改角色 / 移出一个**持平台角色**的成员(superadmin / 平台管理员)要 `platform:roles`
-//! (只有 superadmin)—— 组织角色比较拦不住(superadmin 在默认组织里也只是 admin)。经 `AppState::guard_platform_account`
+//! 防接管(2026-11-26):改角色 / 移出一个**持平台角色**的成员,按分级要 `platform:roles`(成员是平台管理员;超管与系统所有者有)
+//! 或 `platform:superadmins`(成员是超管 / 系统所有者;只有系统所有者有)—— 组织角色比较拦不住(超管在默认组织里也只是 admin)。经 `AppState::guard_platform_account`
 //! 看目标的原始平台角色名;组织内接口先确认是本租户成员再判(别的租户的人仍 404,不借 403 泄露他是谁)。
 
 use std::slice;
@@ -258,7 +258,7 @@ pub async fn list_tenant_members(
     responses(
         (status = 200, description = "已加入 / 已更新", body = MemberView),
         (status = 401, description = "未认证", body = ErrorBody),
-        (status = 403, description = "无 tenants:admin 权限 / 改持平台角色的成员而无 platform:roles", body = ErrorBody),
+        (status = 403, description = "无 tenants:admin 权限 / 改持平台角色的成员而无对应的 platform:roles / platform:superadmins", body = ErrorBody),
         (status = 404, description = "租户或账号不存在", body = ErrorBody),
         (status = 422, description = "校验失败 / 平台角色", body = ErrorBody)
     )
@@ -275,7 +275,7 @@ pub async fn put_tenant_member(
         .policy
         .require_scoped(&user.0, &scope.0, Permission::TenantsAdmin)?;
     let tenant = state.tenant_admin.tenant_scope(id).await?;
-    // 防接管:已是成员时这是「改角色」,目标持平台角色要 platform:roles(把他加进新组织不算动他,放行)
+    // 防接管:已是成员时这是「改角色」,目标持平台角色要分级的权限(把他加进新组织不算动他,放行)
     match state.tenant_admin.member_role_names(tenant, user_id).await {
         Ok(_) => {
             state
@@ -306,7 +306,7 @@ pub async fn put_tenant_member(
     responses(
         (status = 204, description = "已移出,该租户里的会话已吊销"),
         (status = 401, description = "未认证", body = ErrorBody),
-        (status = 403, description = "无 tenants:admin 权限 / 移出持平台角色的账号而无 platform:roles", body = ErrorBody),
+        (status = 403, description = "无 tenants:admin 权限 / 移出持平台角色的账号而无对应的 platform:roles / platform:superadmins", body = ErrorBody),
         (status = 404, description = "租户不存在 / 不是该租户的成员", body = ErrorBody)
     )
 )]
@@ -321,7 +321,7 @@ pub async fn remove_tenant_member(
         .policy
         .require_scoped(&user.0, &scope.0, Permission::TenantsAdmin)?;
     let tenant = state.tenant_admin.tenant_scope(id).await?;
-    // 防接管:移出持平台角色的账号要 platform:roles
+    // 防接管:移出持平台角色的账号要分级的权限
     state
         .guard_platform_account(&user.0, &scope.0, user_id)
         .await?;
@@ -368,7 +368,7 @@ pub async fn list_members(
 
 /// 按**完整用户名**把已有账号加进本租户(spec §4.5)。精确匹配(邮箱、大小写不同都不算),查不到 → 404
 /// `account_not_found`(不建账号:账号由平台管理员建)。只能授租户角色,且不能授出自己没有的权限。
-/// 对方持平台角色(superadmin / 平台管理员)→ 要 `platform:roles`(与「移出」同一口径:组织管理员加进来就移不走)。
+/// 对方持平台角色 → 按分级要 `platform:roles` / `platform:superadmins`(与「移出」同一口径:组织管理员加进来就移不走)。
 #[utoipa::path(
     post,
     path = "/members",
@@ -377,7 +377,7 @@ pub async fn list_members(
     responses(
         (status = 201, description = "已加入本租户", body = MemberView),
         (status = 401, description = "未认证", body = ErrorBody),
-        (status = 403, description = "无 members:admin 权限 / 授出的角色超出自己的权限 / 对方持平台角色(要 platform:roles)/ 没有当前租户", body = ErrorBody),
+        (status = 403, description = "无 members:admin 权限 / 授出的角色超出自己的权限 / 对方持平台角色(要分级的 platform:roles / platform:superadmins)/ 没有当前租户", body = ErrorBody),
         (status = 404, description = "account_not_found:没有这个用户名的账号", body = ErrorBody),
         (status = 409, description = "已是本租户成员", body = ErrorBody),
         (status = 422, description = "校验失败 / 平台角色", body = ErrorBody)
@@ -401,7 +401,7 @@ pub async fn add_member(
         &role_names(&request.roles),
     )?;
     let request: model::AddMember = request.into();
-    // 防接管:先找到目标账号(422 / 404 口径不变),对方持平台角色 → 要 platform:roles
+    // 防接管:先找到目标账号(422 / 404 口径不变),对方持平台角色 → 要分级的权限
     let target = state
         .tenant_admin
         .resolve_add_member(&request)
@@ -428,7 +428,7 @@ pub async fn add_member(
     responses(
         (status = 200, description = "已更新", body = MemberView),
         (status = 401, description = "未认证", body = ErrorBody),
-        (status = 403, description = "无 members:admin 权限 / 越权 / 目标持平台角色(要 platform:roles)/ 没有当前租户", body = ErrorBody),
+        (status = 403, description = "无 members:admin 权限 / 越权 / 目标持平台角色(要分级的 platform:roles / platform:superadmins)/ 没有当前租户", body = ErrorBody),
         (status = 404, description = "不是本租户的成员", body = ErrorBody),
         (status = 409, description = "改自己的角色会丢掉成员管理权", body = ErrorBody),
         (status = 422, description = "校验失败 / 平台角色", body = ErrorBody)
@@ -455,7 +455,7 @@ pub async fn set_member_roles(
         .member_role_names(tenant, user_id)
         .await?;
     assert_can_grant(&state.policy, &user.0, &scope.0, &current)?;
-    // 防接管:本租户成员里持平台角色的(superadmin / 平台管理员)只有 platform:roles 能改
+    // 防接管:本租户成员里持平台角色的按分级:平台管理员要 platform:roles,超管 / 系统所有者要 platform:superadmins
     state
         .guard_platform_account(&user.0, &scope.0, user_id)
         .await?;
@@ -478,7 +478,7 @@ pub async fn set_member_roles(
     responses(
         (status = 204, description = "已移出,本租户里的会话已吊销"),
         (status = 401, description = "未认证", body = ErrorBody),
-        (status = 403, description = "无 members:admin 权限 / 越权 / 目标持平台角色(要 platform:roles)/ 没有当前租户", body = ErrorBody),
+        (status = 403, description = "无 members:admin 权限 / 越权 / 目标持平台角色(要分级的 platform:roles / platform:superadmins)/ 没有当前租户", body = ErrorBody),
         (status = 404, description = "不是本租户的成员", body = ErrorBody),
         (status = 409, description = "不能移出自己", body = ErrorBody)
     )

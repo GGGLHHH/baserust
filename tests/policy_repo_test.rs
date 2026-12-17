@@ -8,7 +8,7 @@ use crate::support;
 
 use baserust::app::policy_repo;
 use baserust::app::seed::SeedData;
-use baserust::kernel::authorization::{Permission, RoleNames};
+use baserust::kernel::authorization::{Permission, Policy, RoleNames};
 use sqlx::PgPool;
 
 #[sqlx::test(migrations = false)]
@@ -66,7 +66,7 @@ async fn seed_authorization_then_load_policy_roundtrips(pool: PgPool) -> sqlx::R
 
 /// 存量部署升级(2026-11-26 角色补充):旧库里 role_permissions 没有新权限(ops:read / audit:read / platform:roles)
 /// 也没有 platform_admin 的行 —— 重启时 `seed_authorization`(ON CONFLICT DO NOTHING)按代码默认补上,无需迁移:
-/// superadmin 拿到三项独占权限,platform_admin 拿到「平台级减独占」那一份。
+/// superadmin 拿到 audit:read / platform:roles(ops:read 自 2026-12-17 归系统所有者),platform_admin 拿到「平台级减独占」那一份。
 #[sqlx::test(migrations = false)]
 async fn reseed_adds_new_perms_and_platform_admin_to_existing_store(
     pool: PgPool,
@@ -110,7 +110,6 @@ async fn reseed_adds_new_perms_and_platform_admin_to_existing_store(
         tenant: &[],
     });
     for permission in [
-        Permission::OpsRead,
         Permission::AuditRead,
         Permission::PlatformRoles,
         Permission::UsersAdmin,
@@ -118,6 +117,20 @@ async fn reseed_adds_new_perms_and_platform_admin_to_existing_store(
         assert!(
             superadmin_permissions.contains(&permission),
             "superadmin 应有 {permission:?}"
+        );
+    }
+    let owner_permissions = policy.permissions_for(RoleNames {
+        platform: &["owner".to_owned()],
+        tenant: &[],
+    });
+    for permission in [Permission::OpsRead, Permission::PlatformSuperadmins] {
+        assert!(
+            owner_permissions.contains(&permission),
+            "系统所有者应有 {permission:?}"
+        );
+        assert!(
+            !superadmin_permissions.contains(&permission),
+            "superadmin 不该有 {permission:?}"
         );
     }
     let platform_admin_permissions = policy.permissions_for(RoleNames {
@@ -264,5 +277,94 @@ async fn cross_scope_rows_are_ignored_on_load(pool: PgPool) -> sqlx::Result<()> 
                 .contains(&Permission::UsersAdmin)
         );
     }
+    Ok(())
+}
+
+/// 升级到系统所有者(2026-12-17,迁移 `app/0009`):旧库里 superadmin → ops:read 是默认映射,seed 只补不删,
+/// 迁移把它删掉、重启 seed 给 owner 补上 ops:read / platform:superadmins;回退脚本把 ops:read 还给 superadmin。
+#[sqlx::test(migrations = false)]
+async fn migration_0009_moves_ops_read_from_superadmin_to_owner(pool: PgPool) -> sqlx::Result<()> {
+    support::bootstrap_app_schema(&pool)
+        .await
+        .expect("bootstrap app schema + 跑 migrations/app");
+    let runtime_pool = support::runtime_pool(&pool)
+        .await
+        .expect("运行时账号连临时库");
+    let seed = SeedData::try_new(None).unwrap();
+    policy_repo::seed_authorization(&runtime_pool, &seed)
+        .await
+        .unwrap();
+    // 模拟升级前的库:superadmin 还持 ops:read(旧版默认),owner 的行还不存在
+    sqlx::query("DELETE FROM role_permissions WHERE role_name = 'owner'")
+        .execute(&runtime_pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO role_permissions (role_name, permission, granted_by)
+         VALUES ('superadmin', 'ops:read', 'system') ON CONFLICT DO NOTHING",
+    )
+    .execute(&runtime_pool)
+    .await?;
+    let superadmin_has_ops = |policy: &Policy| {
+        policy
+            .permissions_for(RoleNames {
+                platform: &["superadmin".to_owned()],
+                tenant: &[],
+            })
+            .contains(&Permission::OpsRead)
+    };
+    assert!(superadmin_has_ops(
+        &policy_repo::load_policy(&runtime_pool).await.unwrap()
+    ));
+
+    // 迁移 + 重启 seed
+    sqlx::raw_sql(include_str!(
+        "../migrations/app/0009_owner_takes_ops.up.sql"
+    ))
+    .execute(&runtime_pool)
+    .await?;
+    policy_repo::seed_authorization(&runtime_pool, &seed)
+        .await
+        .unwrap();
+    let policy = policy_repo::load_policy(&runtime_pool).await.unwrap();
+    assert!(
+        !superadmin_has_ops(&policy),
+        "迁移后 superadmin 不再有 ops:read"
+    );
+    let owner = policy.permissions_for(RoleNames {
+        platform: &["owner".to_owned()],
+        tenant: &[],
+    });
+    assert!(owner.contains(&Permission::OpsRead));
+    assert!(owner.contains(&Permission::PlatformSuperadmins));
+
+    // 回退:ops:read 还给 superadmin;owner 的映射和 platform:superadmins 一并删掉(旧版不认识它们)
+    sqlx::raw_sql(include_str!(
+        "../migrations/app/0009_owner_takes_ops.down.sql"
+    ))
+    .execute(&runtime_pool)
+    .await?;
+    let reverted = policy_repo::load_policy(&runtime_pool).await.unwrap();
+    assert!(superadmin_has_ops(&reverted));
+    assert!(
+        reverted
+            .permissions_for(RoleNames {
+                platform: &["owner".to_owned()],
+                tenant: &[],
+            })
+            .is_empty(),
+        "回退后 owner 不再有任何权限"
+    );
+    let leftover: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM role_permissions WHERE permission = 'platform:superadmins'",
+    )
+    .fetch_one(&runtime_pool)
+    .await?;
+    assert_eq!(leftover, 0);
+    let catalog: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM permissions WHERE key = 'platform:superadmins'")
+            .fetch_one(&runtime_pool)
+            .await?;
+    assert_eq!(catalog, 0);
+    runtime_pool.close().await;
     Ok(())
 }

@@ -313,7 +313,6 @@ async fn platform_role_grants_no_tenant_perms() {
         me["permissions"],
         json!([
             "audit:read",
-            "ops:read",
             "platform:roles",
             "profiles:read",
             "profiles:write",
@@ -321,7 +320,7 @@ async fn platform_role_grants_no_tenant_perms() {
             "tenants:admin",
             "users:admin"
         ]),
-        "只有平台级(资料全局一份,profiles:* 也是平台级;含 superadmin 独占的 ops / audit / platform:roles): {me}"
+        "只有平台级(资料全局一份,profiles:* 也是平台级;含超管才有的 audit / platform:roles,不含所有者独占的 ops / platform:superadmins): {me}"
     );
     expect_error(
         platform_only.get(WIDGETS).await,
@@ -350,7 +349,6 @@ async fn platform_role_grants_no_tenant_perms() {
         me["permissions"],
         json!([
             "audit:read",
-            "ops:read",
             "platform:roles",
             "profiles:read",
             "profiles:write",
