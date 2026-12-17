@@ -150,3 +150,28 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: EmbarkStudios/cargo-deny-action@v2
+
+  # 构建生产镜像,验证 Dockerfile(编译 + strip + runtime / migrate 都真正跑一遍)。本仓库公开,Actions 分钟数免费。
+  # 不推送镜像;gha 只做层缓存(cargo 的 --mount=type=cache 不随 runner 保留,源码变了仍会重编)。
+  image:
+    name: docker image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v3
+      - name: Build runtime image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runtime
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Build migrate image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: migrate
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
