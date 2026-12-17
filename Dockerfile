@@ -39,6 +39,9 @@ COPY src ./src
 COPY seed.toml mock.toml ./
 COPY keys ./keys
 
+# 可选:去符号(默认开)。设为空(--build-arg STRIP_SYMBOLS=)则保留符号,panic 回溯带函数名。
+ARG STRIP_SYMBOLS=1
+
 # 编译。下载的 crate 和 target/ 放在 BuildKit 的缓存挂载里,不进镜像层:Cargo.toml / Cargo.lock 一变
 # (升一个依赖、改一行 lint 配置都算)只重编变了的那几个 crate,而不是把全部依赖按 release 从头编一遍。
 #   - id 带项目前缀:缓存按 id 在这台机器的所有构建之间共用,不写 id 就是按路径(/app/target)共用,会和别的项目混在一起;
@@ -53,8 +56,16 @@ RUN --mount=type=cache,id=baserust-cargo-registry,target=/usr/local/cargo/regist
     --mount=type=cache,id=baserust-target,target=/app/target,sharing=locked \
     find src crates /deps -name '*.rs' -exec touch {} + \
  && cargo build --release \
- && mkdir -p /out \
- && cp target/release/baserust target/release/idm target/release/rebuild_search /out/
+ && mkdir -p /out /symbols \
+ && cp target/release/baserust target/release/idm target/release/rebuild_search /symbols/ \
+ && cp /symbols/baserust /symbols/idm /symbols/rebuild_search /out/ \
+ && if [ -n "$STRIP_SYMBOLS" ]; then strip --strip-all /out/baserust /out/idm /out/rebuild_search; fi
+
+# ---- symbols:带符号的二进制(未 strip),按版本归档,不进运行镜像 ----
+# docker build --target symbols --output type=local,dest=<目录> . 导出。
+# 运行镜像里的二进制默认已 strip;要把 panic 回溯的地址还原成函数名,用同一次构建这里导出的带符号副本。
+FROM scratch AS symbols
+COPY --from=builder /symbols/ /
 
 # ---- sqlx:仅用来产出 sqlx-cli 二进制(构建期 stage,不进任何运行镜像)----
 FROM rust:1.100-bookworm AS sqlx
