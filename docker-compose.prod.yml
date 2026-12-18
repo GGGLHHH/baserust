@@ -105,6 +105,10 @@ services:
       # nginx /content/ 把 Host 固定回 minio:9000(= 签名 host)。minio 无需公开端口。
       S3_ENDPOINT: http://minio:9000
       S3_PRESIGN_RELATIVE: "true"
+    # 运维(1Panel)连同一台服务器上的面板:容器里 127.0.0.1 是容器自己,面板地址填 https://host.docker.internal:<面板端口>。
+    # Linux 的 Docker 默认不认这个名字,host-gateway 把它指到宿主(docker0 网关)。面板要监听在宿主的全部地址上(1Panel 默认如此)。
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - ./keys/prod-ed25519.pub.pem:/keys/prod-ed25519.pub.pem:ro
     healthcheck:
