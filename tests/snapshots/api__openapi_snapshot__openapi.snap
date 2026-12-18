@@ -5977,127 +5977,6 @@ expression: spec
         ]
       }
     },
-    "/api/v1/admin/auth/users/{id}/avatar": {
-      "post": {
-        "operationId": "set_user_avatar",
-        "parameters": [
-          {
-            "description": "user id",
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "format": "uuid",
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "multipart/form-data": {
-              "schema": {
-                "description": "传头像的 multipart 表单形状(只为 OpenAPI 文档,handler 逐字段手解)。",
-                "properties": {
-                  "file": {
-                    "description": "图片本体(必填,带 filename + content-type,须 image/*)。",
-                    "format": "binary",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "file"
-                ],
-                "type": "object"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ProfileResponse"
-                }
-              }
-            },
-            "description": "头像已更新并绑定"
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            },
-            "description": "multipart 解析失败"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            },
-            "description": "未认证"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            },
-            "description": "无 users:admin 权限 / 目标持平台角色而无对应的 platform:roles / platform:superadmins"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            },
-            "description": "隐藏账号(系统所有者)"
-          },
-          "413": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            },
-            "description": "文件超过 10 MiB(payload_too_large)"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            },
-            "description": "缺 file 部分 / 非 image"
-          }
-        },
-        "security": [
-          {
-            "oauth2": [
-              "users:admin"
-            ]
-          }
-        ],
-        "summary": "后台传某用户头像(multipart 表单,`file` 部分为图片,**最大 10 MiB**)。上传即绑定(auto-bind):\ncontent owner = 目标用户,保留现有 display_name/phone,返回更新后的资料。归 `users:admin`。",
-        "tags": [
-          "users"
-        ]
-      }
-    },
     "/api/v1/admin/auth/users/{id}/password": {
       "post": {
         "operationId": "reset_user_password",
@@ -6176,164 +6055,6 @@ expression: spec
           }
         ],
         "summary": "管理员重置密码(无需旧密码)+ best-effort 撤会话(强制重新登录)。",
-        "tags": [
-          "users"
-        ]
-      }
-    },
-    "/api/v1/admin/auth/users/{id}/profile": {
-      "get": {
-        "operationId": "get_user_profile",
-        "parameters": [
-          {
-            "description": "user id",
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "format": "uuid",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ProfileResponse"
-                }
-              }
-            },
-            "description": "用户资料"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            },
-            "description": "未认证"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            },
-            "description": "无 users:admin 权限"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            },
-            "description": "资料未建 / 隐藏账号(系统所有者)"
-          }
-        },
-        "security": [
-          {
-            "oauth2": [
-              "users:admin"
-            ]
-          }
-        ],
-        "summary": "后台读某用户资料(display_name/phone/avatar)。归 `users:admin`。资料未建 → 404。",
-        "tags": [
-          "users"
-        ]
-      },
-      "put": {
-        "operationId": "set_user_profile",
-        "parameters": [
-          {
-            "description": "user id",
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "format": "uuid",
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/PutProfileRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ProfileResponse"
-                }
-              }
-            },
-            "description": "已更新"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            },
-            "description": "未认证"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            },
-            "description": "无 users:admin 权限 / 目标持平台角色而无对应的 platform:roles / platform:superadmins"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            },
-            "description": "隐藏账号(系统所有者)"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            },
-            "description": "校验失败 / 头像非法"
-          }
-        },
-        "security": [
-          {
-            "oauth2": [
-              "users:admin"
-            ]
-          }
-        ],
-        "summary": "后台改某用户资料(PUT 全量:display_name/phone/avatar_content_id)。归 `users:admin`。",
         "tags": [
           "users"
         ]
@@ -7882,6 +7603,315 @@ expression: spec
         "summary": "设某租户的成员(PUT:不是成员则加入,是成员则全量替换租户角色)。用于给新租户指定第一个管理员。\n只能授租户角色(平台角色 → 422)。租户 / 账号不存在 → 404。",
         "tags": [
           "tenants"
+        ]
+      }
+    },
+    "/api/v1/admin/users/{id}/avatar": {
+      "post": {
+        "operationId": "set_user_avatar",
+        "parameters": [
+          {
+            "description": "user id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "description": "传头像的 multipart 表单形状(只为 OpenAPI 文档,handler 逐字段手解)。",
+                "properties": {
+                  "file": {
+                    "description": "图片本体(必填,带 filename + content-type,须 image/*)。",
+                    "format": "binary",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "file"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProfileResponse"
+                }
+              }
+            },
+            "description": "头像已更新并绑定"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "multipart 解析失败"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "未认证"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "无 users:admin 权限 / 目标持平台角色而无对应的 platform:roles / platform:superadmins"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "隐藏账号(系统所有者)"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "文件超过 10 MiB(payload_too_large)"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "缺 file 部分 / 非 image"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "查不到目标账号的平台角色(分进程时问不到 idm)"
+          }
+        },
+        "security": [
+          {
+            "oauth2": [
+              "users:admin"
+            ]
+          }
+        ],
+        "summary": "后台传某用户头像(multipart 表单,`file` 部分为图片,**最大 10 MiB**)。上传即绑定(auto-bind):\ncontent owner = 目标用户,保留现有 display_name/phone,返回更新后的资料。归 `users:admin`。",
+        "tags": [
+          "users"
+        ]
+      }
+    },
+    "/api/v1/admin/users/{id}/profile": {
+      "get": {
+        "operationId": "get_user_profile",
+        "parameters": [
+          {
+            "description": "user id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProfileResponse"
+                }
+              }
+            },
+            "description": "用户资料"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "未认证"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "无 users:admin 权限"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "资料未建 / 隐藏账号(系统所有者)"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "查不到目标账号的平台角色(分进程时问不到 idm)"
+          }
+        },
+        "security": [
+          {
+            "oauth2": [
+              "users:admin"
+            ]
+          }
+        ],
+        "summary": "后台读某用户资料(display_name/phone/avatar)。归 `users:admin`。资料未建 → 404。",
+        "tags": [
+          "users"
+        ]
+      },
+      "put": {
+        "operationId": "set_user_profile",
+        "parameters": [
+          {
+            "description": "user id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PutProfileRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProfileResponse"
+                }
+              }
+            },
+            "description": "已更新"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "未认证"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "无 users:admin 权限 / 目标持平台角色而无对应的 platform:roles / platform:superadmins"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "隐藏账号(系统所有者)"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "校验失败 / 头像非法"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "查不到目标账号的平台角色(分进程时问不到 idm)"
+          }
+        },
+        "security": [
+          {
+            "oauth2": [
+              "users:admin"
+            ]
+          }
+        ],
+        "summary": "后台改某用户资料(PUT 全量:display_name/phone/avatar_content_id)。归 `users:admin`。",
+        "tags": [
+          "users"
         ]
       }
     },
@@ -9815,7 +9845,7 @@ expression: spec
             ]
           }
         ],
-        "summary": "按 id 全量替换 upsert 资料(`profiles:write`,**平台级**);改别人还要 `profiles:write:all` **和** `platform:superadmins`\n(只有系统所有者 —— 本端点查不到目标角色,按最高一级收紧;平台管理员 / 超管改别人走后台 `PUT /admin/auth/users/{id}/profile`)。\n未建 → 201,已有 → 200(PUT 即建即替,RFC 7231 本义;profile 无独立 POST)。本人改自己走 `PUT /profiles/me`。",
+        "summary": "按 id 全量替换 upsert 资料(`profiles:write`,**平台级**);改别人还要 `profiles:write:all` **和** `platform:superadmins`\n(只有系统所有者 —— 本端点不查目标角色,按最高一级收紧;平台管理员 / 超管改别人走后台 `PUT /admin/users/{id}/profile`)。\n未建 → 201,已有 → 200(PUT 即建即替,RFC 7231 本义;profile 无独立 POST)。本人改自己走 `PUT /profiles/me`。",
         "tags": [
           "profiles"
         ],

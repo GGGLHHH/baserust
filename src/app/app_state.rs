@@ -17,7 +17,7 @@ use crate::app::ops::{OpsServices, OpsWorker};
 use crate::app::probes::{ProbePool, Probes};
 use crate::app::router::Mount;
 use crate::app::seed::{self, IdmSeedRepos, SeedData};
-use crate::app::{avatar_repair, hidden_accounts, mock_data, policy_repo};
+use crate::app::{account_platform_roles, avatar_repair, hidden_accounts, mock_data, policy_repo};
 use crate::features::auth::{AppTokenSigner, AppTokenVerifier, NoopSigner};
 use crate::features::auth_audit::adapters::auth_event_projector::AuthEventProjector;
 use crate::features::auth_audit::{
@@ -46,6 +46,7 @@ use crate::infra::outbox::{EventPublisher, OutboxRelay, OutboxSource};
 use crate::infra::pg::{self, PoolTuning, PoolUsage};
 use crate::infra::s3_object_store::{PresignUrlStyle, S3ObjectStore, S3Settings};
 use crate::infra::table_retention::{RetainedTable, TableRetention};
+use crate::kernel::account_platform_roles::AccountPlatformRoles;
 use crate::kernel::authorization::Policy;
 use crate::kernel::hidden_accounts::HiddenAccounts;
 use content::{
@@ -124,6 +125,9 @@ pub struct AppState {
     /// 用法:用例持 `Arc<dyn HiddenAccounts>`,组合根注入 `state.hidden_accounts.clone()`。
     /// 测试里 `Arc::new(StaticHiddenAccounts::new_empty())`。
     pub hidden_accounts: Arc<dyn HiddenAccounts>,
+    /// 账号现有的平台角色(防接管闸、按 id 的隐藏账号 404 用,见 [`crate::app::account_guard`])。来源按拓扑在启动时选:
+    /// idm 直读 / 分进程的 app 经 `IDM_INTERNAL_URL` 问 idm,问不到 → 503。
+    pub account_platform_roles: Arc<dyn AccountPlatformRoles>,
     /// 依赖探针(`/readyz` 逐项检查 + 连接池指标):本进程持有的各 schema 连接池 + NATS 连接。
     /// 内存模式为空(恒就绪)。测试里直接 `Default::default()`。
     pub probes: Probes,
@@ -560,6 +564,8 @@ impl AppState {
         });
         // 通用的隐藏账号名单(按拓扑选来源,见 app::hidden_accounts)。
         let hidden_accounts = hidden_accounts::hidden_accounts_for(config, mount, &user_admin);
+        let account_platform_roles =
+            account_platform_roles::account_platform_roles_for(config, mount, &user_admin);
         // SSE 总线:唯一发布者是下面的 auth_projector,只有它真装起来了总线才该对外暴露 ——
         // 否则 needs_idm 但 nats/search 未配时,`/stream` 会 200 挂着却永不推送(sibling 端点已 404)。
         // 装配顺序在组装 `probes` 之前 —— 之后还要 `.clone()` 一份塞进 projector。
@@ -633,6 +639,7 @@ impl AppState {
                 user_admin,
                 tenant_admin,
                 hidden_accounts,
+                account_platform_roles,
                 probes,
                 monitoring: MonitoringSetup::new(config, mount).with_store(ops_store),
                 cookie_secure: config.app_environment.is_production(),

@@ -26,7 +26,7 @@ use tower::ServiceExt; // oneshot
 
 use uuid::Uuid;
 
-use baserust::app::adapters::InProcessProfileDirectory;
+use baserust::app::adapters::{IdmAccountPlatformRoles, InProcessProfileDirectory};
 use baserust::app::{AppState, build_router};
 use baserust::features::auth::{AppTokenSigner, AppTokenVerifier};
 use baserust::features::phone_login::{CodeVerification, DevSmsSender, PhoneCodeService};
@@ -85,6 +85,8 @@ async fn test_app() -> TestApp {
         None,
     );
 
+    let account_platform_roles = Arc::new(IdmAccountPlatformRoles::new(user_admin.clone()));
+
     // policy(归 app):owner 满权(含 users:admin + profiles:write:all);admin 仅后台准入。
     // `useradmin` = **中间管理员**:有 users:admin 但非满权 —— 提权闸真正要拦的那类主体
     // (见 users/adapters/http/routes.rs 头注)。线上 seed 里没有这个角色,但 role→perms 是运行期可改的
@@ -133,6 +135,7 @@ async fn test_app() -> TestApp {
             CodeVerification::AnySixDigits,
         )),
         hidden_accounts: Arc::new(StaticHiddenAccounts::new_empty()),
+        account_platform_roles,
         probes: Default::default(),
         monitoring: Default::default(),
         cookie_secure: false,
@@ -777,7 +780,7 @@ async fn admin_profile_get_put_under_users_admin() {
     let response = app
         .clone()
         .oneshot(put_json(
-            &format!("/api/v1/admin/auth/users/{id}/profile"),
+            &format!("/api/v1/admin/users/{id}/profile"),
             r#"{"display_name":"Ada Admin","phone":"123","avatar_content_id":null}"#,
             &owner,
         ))
@@ -789,10 +792,7 @@ async fn admin_profile_get_put_under_users_admin() {
     // owner GET 资料 → 200 命中
     let response = app
         .clone()
-        .oneshot(get(
-            &format!("/api/v1/admin/auth/users/{id}/profile"),
-            &owner,
-        ))
+        .oneshot(get(&format!("/api/v1/admin/users/{id}/profile"), &owner))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
@@ -800,10 +800,7 @@ async fn admin_profile_get_put_under_users_admin() {
 
     // admin(只有 admin:login,无 users:admin)→ 403
     let response = app
-        .oneshot(get(
-            &format!("/api/v1/admin/auth/users/{id}/profile"),
-            &admin,
-        ))
+        .oneshot(get(&format!("/api/v1/admin/users/{id}/profile"), &admin))
         .await
         .unwrap();
     assert_eq!(

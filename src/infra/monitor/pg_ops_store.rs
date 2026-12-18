@@ -39,6 +39,11 @@ fn saturating_i64(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
 
+/// 取出每条日志的同一个字段,作为批量插入的一列。
+fn column<'log, T>(logs: &'log [LogEntry], field: impl Fn(&'log LogEntry) -> T) -> Vec<T> {
+    logs.iter().map(field).collect()
+}
+
 /// PG bigint → 计数(负数当 0)。
 fn non_negative_u64(value: i64) -> u64 {
     value.max(0) as u64
@@ -203,28 +208,32 @@ impl OpsStore for PgOpsStore {
         if logs.is_empty() {
             return Ok(());
         }
-        let mut transaction = self.pool.begin().await?;
-        for entry in logs {
-            sqlx::query(
-                "insert into log_record (ts, instance, service, severity, target, body, request_id, method, route, status, duration_ms, attributes) \
-                 values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb)",
-            )
-            .bind(entry.timestamp)
-            .bind(&entry.instance)
-            .bind(entry.service.as_str())
-            .bind(entry.severity.as_str())
-            .bind(&entry.target)
-            .bind(&entry.body)
-            .bind(&entry.request_id)
-            .bind(&entry.method)
-            .bind(&entry.route)
-            .bind(entry.status.map(i32::from))
-            .bind(entry.duration_ms)
-            .bind(Value::Object(entry.attributes.clone()).to_string())
-            .execute(&mut *transaction)
-            .await?;
-        }
-        transaction.commit().await?;
+        // 一条语句写完整批(一列一个数组);按 logs 里的先后取 id,同一时刻的日志倒序列出来时顺序才稳定。
+        sqlx::query(
+            "insert into log_record (ts, instance, service, severity, target, body, request_id, method, route, status, duration_ms, attributes) \
+             select ts, instance, service, severity, target, body, request_id, method, route, status, duration_ms, attributes::jsonb \
+             from unnest($1::timestamptz[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[], \
+                         $9::text[], $10::integer[], $11::double precision[], $12::text[]) \
+                  with ordinality as entry (ts, instance, service, severity, target, body, request_id, method, route, \
+                                            status, duration_ms, attributes, position) \
+             order by position",
+        )
+        .bind(column(logs, |entry| entry.timestamp))
+        .bind(column(logs, |entry| entry.instance.as_str()))
+        .bind(column(logs, |entry| entry.service.as_str()))
+        .bind(column(logs, |entry| entry.severity.as_str()))
+        .bind(column(logs, |entry| entry.target.as_str()))
+        .bind(column(logs, |entry| entry.body.as_str()))
+        .bind(column(logs, |entry| entry.request_id.as_deref()))
+        .bind(column(logs, |entry| entry.method.as_deref()))
+        .bind(column(logs, |entry| entry.route.as_deref()))
+        .bind(column(logs, |entry| entry.status.map(i32::from)))
+        .bind(column(logs, |entry| entry.duration_ms))
+        .bind(column(logs, |entry| {
+            Value::Object(entry.attributes.clone()).to_string()
+        }))
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 

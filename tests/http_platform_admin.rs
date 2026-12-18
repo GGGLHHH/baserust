@@ -14,7 +14,10 @@ use serde_json::Value;
 use std::slice;
 use std::sync::{Arc, Mutex};
 
+use baserust::app::Mount;
+use baserust::app::account_platform_roles::account_platform_roles_for;
 use baserust::features::users::UserAdminService;
+use baserust::infra::config::Config;
 use http_support::{
     ADMIN, Client, OWNER, PASSWORD, SUPERADMIN, TestServer, USER, expect, expect_error, expect_json,
 };
@@ -138,6 +141,11 @@ fn user_url(id: &str) -> String {
     format!("{USERS}/{id}")
 }
 
+/// 后台改别人的资料 / 头像(`{..}/profile`、`{..}/avatar`):归 app 进程,不在 /admin/auth 下。
+fn profile_base(id: &str) -> String {
+    format!("/api/v1/admin/users/{id}")
+}
+
 /// 对某账号的全部账号管理写操作(改账号信息 / 改资料 / 改角色 / 重置密码 / 删除)都应 403。
 async fn assert_account_writes_forbidden(client: &Client, target: &str) {
     assert_account_writes_status(client, target, StatusCode::FORBIDDEN).await;
@@ -155,7 +163,7 @@ async fn assert_account_writes_status(client: &Client, target: &str, expected: S
         (
             "改资料",
             client.put_json(
-                &format!("{url}/profile"),
+                &format!("{}/profile", profile_base(target)),
                 &json!({ "display_name": "hijacked", "phone": null, "avatar_content_id": null }),
             )
             .await,
@@ -175,7 +183,7 @@ async fn assert_account_writes_status(client: &Client, target: &str, expected: S
         ),
         (
             "代传头像",
-            client.post_multipart(&format!("{url}/avatar"), avatar_form())
+            client.post_multipart(&format!("{}/avatar", profile_base(target)), avatar_form())
                 .await,
         ),
         ("删除", client.delete(&url).await),
@@ -258,7 +266,7 @@ async fn platform_admin_can_manage_orgs_and_plain_accounts() {
     expect_json(
         platform_admin
             .put_json(
-                &format!("{}/profile", user_url(&plain)),
+                &format!("{}/profile", profile_base(&plain)),
                 &json!({ "display_name": "Plain", "phone": null, "avatar_content_id": null }),
             )
             .await,
@@ -267,7 +275,7 @@ async fn platform_admin_can_manage_orgs_and_plain_accounts() {
     .await;
     expect_json(
         platform_admin
-            .post_multipart(&format!("{}/avatar", user_url(&plain)), avatar_form())
+            .post_multipart(&format!("{}/avatar", profile_base(&plain)), avatar_form())
             .await,
         StatusCode::OK,
     )
@@ -957,4 +965,100 @@ async fn member_lists_flag_platform_role_holders() {
     )
     .await;
     assert_eq!(flags(&members), expected);
+}
+
+/// 分进程:账号在 idm 进程,资料接口在 app 进程,闸照样按目标账号的平台角色判;问不到 idm 一律 503,不放行。
+#[tokio::test]
+async fn profile_gates_hold_when_app_and_idm_are_separate_processes() {
+    let idm = TestServer::start_mounted(Mount::Idm, |_| {}).await;
+    let app_asking = async |idm_internal_url: Option<String>| {
+        let config = Config {
+            idm_internal_url,
+            ..Config::default()
+        };
+        TestServer::start_mounted(Mount::App, move |state| {
+            state.account_platform_roles =
+                account_platform_roles_for(&config, Mount::App, &state.user_admin);
+        })
+        .await
+    };
+    let app = app_asking(Some(idm.base.clone())).await;
+    // 会话 cookie 按主机名存、不分端口:同一个浏览器会话换个地址就是去请求另一个进程
+    let on = |server: &TestServer, client: &Client| Client {
+        base: server.base.clone(),
+        ..client.clone()
+    };
+    let owner = idm.login_admin(OWNER, PASSWORD).await;
+    let superadmin = idm.login_admin(SUPERADMIN, PASSWORD).await;
+    let (platform_admin_id, platform_admin) = appoint(&idm, &superadmin, "pa1").await;
+    let plain = create_account(&superadmin, "plain1", &[]).await;
+    let superadmin_id = find_id(&superadmin, SUPERADMIN).await;
+    let me = expect_json(owner.get("/api/v1/frontend/auth/me").await, StatusCode::OK).await;
+    let owner_id = me["id"].as_str().unwrap().to_owned();
+    let body = json!({ "display_name": "Renamed", "phone": null, "avatar_content_id": null });
+
+    let statuses = async |server: &TestServer, client: &Client, target: &str| {
+        let client = on(server, client);
+        let base = profile_base(target);
+        [
+            client
+                .put_json(&format!("{base}/profile"), &body)
+                .await
+                .status(),
+            client
+                .post_multipart(&format!("{base}/avatar"), avatar_form())
+                .await
+                .status(),
+            client.get(&format!("{base}/profile")).await.status(),
+        ]
+    };
+    const OK: StatusCode = StatusCode::OK;
+    const FORBIDDEN: StatusCode = StatusCode::FORBIDDEN;
+    for (who, client, target, expected) in [
+        (
+            "平台管理员 → 普通账号",
+            &platform_admin,
+            &plain,
+            [OK, OK, OK],
+        ),
+        // 读不过防接管闸;资料还没建过 → 404
+        (
+            "平台管理员 → 超管",
+            &platform_admin,
+            &superadmin_id,
+            [FORBIDDEN, FORBIDDEN, StatusCode::NOT_FOUND],
+        ),
+        (
+            "超管 → 平台管理员",
+            &superadmin,
+            &platform_admin_id,
+            [OK, OK, OK],
+        ),
+        (
+            "超管 → 系统所有者",
+            &superadmin,
+            &owner_id,
+            [StatusCode::NOT_FOUND; 3],
+        ),
+        ("系统所有者 → 超管", &owner, &superadmin_id, [OK, OK, OK]),
+    ] {
+        assert_eq!(statuses(&app, client, target).await, expected, "{who}");
+    }
+
+    let unreachable = app_asking(Some("http://127.0.0.1:9".to_owned())).await;
+    let unconfigured = app_asking(None).await;
+    for server in [&unreachable, &unconfigured] {
+        assert_eq!(
+            statuses(server, &superadmin, &plain).await,
+            [StatusCode::SERVICE_UNAVAILABLE; 3]
+        );
+    }
+    // 内部端点只挂在 idm 进程
+    let internal = format!("/internal/account-platform-roles/{superadmin_id}");
+    let roles = expect_json(idm.anonymous().get(&internal).await, StatusCode::OK).await;
+    assert_eq!(
+        roles,
+        json!({ "account": { "role_names": ["superadmin"] } })
+    );
+    expect(app.anonymous().get(&internal).await, StatusCode::NOT_FOUND).await;
 }

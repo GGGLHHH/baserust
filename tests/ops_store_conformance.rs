@@ -165,6 +165,7 @@ async fn contract(store: &dyn OpsStore, fixture: &Fixture) {
     assert_eq!(databases[0].totals.latency.total(), 6);
 
     // 日志
+    store.insert_logs(&[]).await.unwrap();
     store
         .insert_logs(&[
             log(fixture, 1, Severity::Warn, "first", Some("r1")),
@@ -184,6 +185,39 @@ async fn contract(store: &dyn OpsStore, fixture: &Fixture) {
     assert!(items[0].entry.body.ends_with("third"), "时间倒序");
     assert_eq!(items[2].entry.attributes["k"], "v");
     assert_eq!(items[1].entry.status, Some(500));
+
+    // 一批里有空字段的也各归各位;同一时刻的按写入先后,后写的在前
+    let bare = LogEntry {
+        request_id: None,
+        method: None,
+        route: None,
+        status: None,
+        duration_ms: None,
+        attributes: Default::default(),
+        ..log(fixture, 70, Severity::Warn, "bare, {\"quoted\"}", None)
+    };
+    let full = log(fixture, 70, Severity::Warn, "full", Some("r3"));
+    store
+        .insert_logs(&[bare.clone(), full.clone()])
+        .await
+        .unwrap();
+    let same_moment = LogQuery {
+        from: Some(bare.timestamp),
+        ..base.clone()
+    };
+    let newest: Vec<LogEntry> = store
+        .logs(&same_moment)
+        .await
+        .unwrap()
+        .logs
+        .into_iter()
+        .map(|stored| stored.entry)
+        .collect();
+    assert_eq!(newest, [full, bare]);
+    let base = LogQuery {
+        to: Some(fixture.hour + Duration::minutes(60)),
+        ..base
+    };
 
     let errors = LogQuery {
         min_severity: Some(Severity::Error),

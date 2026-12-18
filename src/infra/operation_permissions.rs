@@ -409,7 +409,7 @@ pub struct ConditionalPermission {
 /// 不在这里表达(见上表 users 段的注释)。
 pub const CONDITIONAL_PERMISSIONS: &[ConditionalPermission] = &[
     // 按 id 改别人的资料:越权的 ownership(write:all)+ 防接管(platform:superadmins,只有系统所有者 —— 本端点查不到
-    // 目标角色,按最高一级收紧;平台管理员 / 超管改别人的资料走后台 PUT /admin/auth/users/{id}/profile,那里按目标分级)
+    // 目标角色,按最高一级收紧;平台管理员 / 超管改别人的资料走后台 PUT /admin/users/{id}/profile,那里按目标分级)
     ConditionalPermission {
         operation_id: "put_profile",
         when: Condition::OtherUser,
