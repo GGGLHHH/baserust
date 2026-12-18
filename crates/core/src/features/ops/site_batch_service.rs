@@ -3,7 +3,7 @@ use std::fmt::{Debug, Formatter};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::{
-    Clock, DomainName, DomainOutcome, IdGenerator, ProxyTarget, SiteBatchSummary, domain_list,
+    Cdn, Clock, DomainName, DomainOutcome, IdGenerator, ProxyTarget, SiteBatchSummary, domain_list,
 };
 use crate::kernel::pagination::{OffsetPosition, Page};
 use async_trait::async_trait;
@@ -254,6 +254,7 @@ impl SiteBatchUseCase for SiteBatchService {
             submitted_by: input.actor,
             proxy: prepared.proxy.clone(),
             existing_certificate: prepared.existing_certificate,
+            cdn: Cdn::None,
             status: BatchStatus::Running,
             created_at: now,
             finished_at: None,

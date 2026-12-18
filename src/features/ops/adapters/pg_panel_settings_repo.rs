@@ -23,6 +23,7 @@ struct PanelSettingsRow {
     address: String,
     trusted_certificate: Option<String>,
     encrypted_api_key: Option<Vec<u8>>,
+    encrypted_cloudflare_token: Option<Vec<u8>>,
     https_check_host: String,
     acme_account_email: String,
     allowed_proxies: Vec<String>,
@@ -46,6 +47,7 @@ impl TryFrom<PanelSettingsRow> for PanelSettings {
                 .transpose()
                 .map_err(|error| repository_error::decode("trusted_certificate", error))?,
             encrypted_api_key: row.encrypted_api_key,
+            encrypted_cloudflare_token: row.encrypted_cloudflare_token,
             https_check_host: row.https_check_host,
             acme_account_email: row.acme_account_email,
             allowed_proxies: row
@@ -69,7 +71,8 @@ impl PanelSettingsRepository for PgPanelSettingsRepo {
     async fn load(&self) -> Result<Option<PanelSettings>, OpsError> {
         let row: Option<PanelSettingsRow> = sqlx::query_as(
             "
-            SELECT address, encrypted_api_key, https_check_host, acme_account_email,
+            SELECT address, encrypted_api_key, encrypted_cloudflare_token, https_check_host,
+                   acme_account_email,
                    allowed_proxies, trusted_certificate, updated_by, updated_by_account,
                    updated_at
             FROM panel_settings
@@ -95,11 +98,13 @@ impl PanelSettingsRepository for PgPanelSettingsRepo {
             "
             INSERT INTO panel_settings (
                 id, address, encrypted_api_key, https_check_host, acme_account_email,
-                allowed_proxies, trusted_certificate, updated_by, updated_by_account, updated_at
-            ) VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9)
+                allowed_proxies, trusted_certificate, updated_by, updated_by_account, updated_at,
+                encrypted_cloudflare_token
+            ) VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
             ON CONFLICT (id) DO UPDATE SET
                 address = EXCLUDED.address,
                 encrypted_api_key = EXCLUDED.encrypted_api_key,
+                encrypted_cloudflare_token = EXCLUDED.encrypted_cloudflare_token,
                 https_check_host = EXCLUDED.https_check_host,
                 acme_account_email = EXCLUDED.acme_account_email,
                 allowed_proxies = EXCLUDED.allowed_proxies,
@@ -122,6 +127,7 @@ impl PanelSettingsRepository for PgPanelSettingsRepo {
         .bind(settings.updated_by.user_id)
         .bind(&settings.updated_by.account)
         .bind(settings.updated_at)
+        .bind(settings.encrypted_cloudflare_token.as_deref())
         .execute(&self.pool)
         .await
         .map_err(|error| repository_error::from_sqlx(&error))?;

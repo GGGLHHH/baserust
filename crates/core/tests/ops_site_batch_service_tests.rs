@@ -21,7 +21,7 @@ use std::time::Duration as StdDuration;
 
 use baserust_core::features::ops::{
     Actor, BatchLimits, BatchPacer as _, BatchStatus, BatchStep, CertificateChange,
-    CertificateStatus, Clock, DomainOutcome, DomainStatus, ExistingCertificate,
+    CertificateStatus, Clock, CloudflareToken, DomainOutcome, DomainStatus, ExistingCertificate,
     InMemoryPanelSettingsRepository, InMemorySiteBatchRepository, ListSiteBatchesInput, OpsError,
     PanelAccess, PanelApiKey, PanelSettingsService, PanelSettingsUseCase as _,
     PreviewSiteBatchInput, SiteBatchJob, SiteBatchLauncher, SiteBatchRepository as _,
@@ -94,6 +94,7 @@ async fn setup_with(launcher: HeldJobs) -> Setup {
             address: "127.0.0.1:27086".to_owned(),
             trusted_certificate: String::new(),
             api_key: Some(PanelApiKey::new("key".to_owned())),
+            cloudflare_token: Some(CloudflareToken::new("cf-token".to_owned())),
             https_check_host: String::new(),
             acme_account_email: String::new(),
             allowed_proxies: vec!["http://127.0.0.1:8868".to_owned()],
@@ -512,6 +513,7 @@ async fn the_preview_belongs_to_the_panel_it_was_made_on() {
             address: "10.0.0.9:27086".to_owned(),
             trusted_certificate: String::new(),
             api_key: None,
+            cloudflare_token: None,
             https_check_host: String::new(),
             acme_account_email: String::new(),
             allowed_proxies: vec!["http://127.0.0.1:8868".to_owned()],

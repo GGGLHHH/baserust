@@ -17,6 +17,8 @@ pub struct PanelSettings {
     pub trusted_certificate: Option<CertificateFingerprint>,
     /// 加密后的密钥。地址可以先存，密钥后填。
     pub encrypted_api_key: Option<Vec<u8>>,
+    /// 加密后的 Cloudflare API Token。只有要走 Cloudflare CDN 的批次用得到。
+    pub encrypted_cloudflare_token: Option<Vec<u8>>,
     /// 实测 HTTPS 时连哪台机器。
     pub https_check_host: String,
     /// 用面板里的哪个 ACME 账户。空串表示用 Let's Encrypt 账户。

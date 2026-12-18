@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::str::FromStr;
 
 use crate::features::ops::{
-    Actor, BatchOwnership, BatchStatus, BatchStep, CertificateOutcome, DomainOutcome,
+    Actor, BatchOwnership, BatchStatus, BatchStep, CdnOutcome, CertificateOutcome, DomainOutcome,
     ExistingCertificate, HttpsOutcome, OpsError, SiteBatch, SiteBatchRepository, SiteBatchSummary,
     SiteOutcome, UnknownText,
 };
@@ -34,7 +34,7 @@ impl PgSiteBatchRepo {
         let ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
         let items: Vec<ItemRow> = sqlx::query_as(
             "
-            SELECT batch_id, domain, status, step, certificate, site, https, note
+            SELECT batch_id, domain, status, step, certificate, site, https, cdn, note
             FROM site_batch_item
             WHERE batch_id = ANY($1)
             ORDER BY batch_id, position
@@ -66,6 +66,7 @@ struct BatchRow {
     submitted_by_account: String,
     proxy: String,
     reuse_certificate: bool,
+    cdn: String,
     status: String,
     created_at: OffsetDateTime,
     finished_at: Option<OffsetDateTime>,
@@ -88,6 +89,7 @@ impl BatchRow {
             } else {
                 ExistingCertificate::Replace
             },
+            cdn: known("cdn", &self.cdn)?,
             status: known("status", &self.status)?,
             created_at: self.created_at,
             finished_at: self.finished_at,
@@ -105,6 +107,7 @@ struct ItemRow {
     certificate: Option<String>,
     site: Option<String>,
     https: Option<String>,
+    cdn: Option<String>,
     note: String,
 }
 
@@ -122,7 +125,7 @@ impl TryFrom<ItemRow> for DomainOutcome {
             certificate: optional("certificate", row.certificate.as_deref())?,
             site: optional("site", row.site.as_deref())?,
             https: optional("https", row.https.as_deref())?,
-            cdn: None,
+            cdn: optional("cdn", row.cdn.as_deref())?,
             note: row.note,
         })
     }
@@ -133,6 +136,7 @@ struct SummaryRow {
     id: Uuid,
     submitted_by_account: String,
     proxy: String,
+    cdn: String,
     status: String,
     created_at: OffsetDateTime,
     finished_at: Option<OffsetDateTime>,
@@ -152,6 +156,7 @@ impl TryFrom<SummaryRow> for SiteBatchSummary {
                 .proxy
                 .parse()
                 .map_err(|error| repository_error::decode("proxy", error))?,
+            cdn: known("cdn", &row.cdn)?,
             status: known("status", &row.status)?,
             created_at: row.created_at,
             finished_at: row.finished_at,
@@ -186,7 +191,7 @@ async fn update_item(
     let updated = sqlx::query(
         "
         UPDATE site_batch_item AS item
-        SET status = $3, step = $4, certificate = $5, site = $6, https = $7, note = $8
+        SET status = $3, step = $4, certificate = $5, site = $6, https = $7, note = $8, cdn = $9
         FROM site_batch AS batch
         WHERE batch.id = item.batch_id
           AND batch.status = 'running'
@@ -203,6 +208,7 @@ async fn update_item(
     .bind(outcome.https.map(HttpsOutcome::as_str))
     // 文本列存不了 NUL，而说明里有面板的原文。
     .bind(outcome.note.replace('\0', ""))
+    .bind(outcome.cdn.map(CdnOutcome::as_str))
     .execute(connection)
     .await?;
     Ok(ownership(&updated))
@@ -229,7 +235,7 @@ fn create_error(error: &sqlx::Error) -> OpsError {
 }
 
 const BATCH_COLUMNS: &str = "
-    id, submitted_by, submitted_by_account, proxy, reuse_certificate, status,
+    id, submitted_by, submitted_by_account, proxy, reuse_certificate, cdn, status,
     created_at, finished_at
 ";
 
@@ -243,8 +249,8 @@ impl SiteBatchRepository for PgSiteBatchRepo {
                 "
                 INSERT INTO site_batch (
                     id, submitted_by, submitted_by_account, proxy, reuse_certificate, status,
-                    created_at, heartbeat_at, finished_at
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7, now(), $8)
+                    created_at, heartbeat_at, finished_at, cdn
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, now(), $8, $9)
                 ",
             )
             .bind(batch.id)
@@ -255,6 +261,7 @@ impl SiteBatchRepository for PgSiteBatchRepo {
             .bind(batch.status.as_str())
             .bind(batch.created_at)
             .bind(batch.finished_at)
+            .bind(batch.cdn.as_str())
             .execute(&mut *transaction)
             .await?;
             let domains: Vec<&str> = batch
@@ -358,7 +365,7 @@ impl SiteBatchRepository for PgSiteBatchRepo {
         let query = async {
             let rows: Vec<SummaryRow> = sqlx::query_as(
                 "
-                SELECT batch.id, batch.submitted_by_account, batch.proxy, batch.status,
+                SELECT batch.id, batch.submitted_by_account, batch.proxy, batch.cdn, batch.status,
                        batch.created_at, batch.finished_at,
                        count(item.position) AS total,
                        count(*) FILTER (WHERE item.status = 'succeeded') AS succeeded,
@@ -369,7 +376,7 @@ impl SiteBatchRepository for PgSiteBatchRepo {
                     LIMIT $1 OFFSET $2
                 ) AS batch
                 LEFT JOIN site_batch_item AS item ON item.batch_id = batch.id
-                GROUP BY batch.id, batch.submitted_by_account, batch.proxy, batch.status,
+                GROUP BY batch.id, batch.submitted_by_account, batch.proxy, batch.cdn, batch.status,
                          batch.created_at, batch.finished_at
                 ORDER BY batch.created_at DESC, batch.id DESC
                 ",

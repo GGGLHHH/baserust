@@ -1,6 +1,6 @@
 use std::str::FromStr;
 
-use super::{DomainOutcome, ProxyTarget, UnknownText};
+use super::{Cdn, DomainOutcome, ProxyTarget, UnknownText};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -46,6 +46,7 @@ pub struct SiteBatch {
     pub submitted_by: Actor,
     pub proxy: ProxyTarget,
     pub existing_certificate: ExistingCertificate,
+    pub cdn: Cdn,
     pub status: BatchStatus,
     pub created_at: OffsetDateTime,
     pub finished_at: Option<OffsetDateTime>,
@@ -59,6 +60,7 @@ pub struct SiteBatchSummary {
     pub id: Uuid,
     pub submitted_by_account: String,
     pub proxy: ProxyTarget,
+    pub cdn: Cdn,
     pub status: BatchStatus,
     pub created_at: OffsetDateTime,
     pub finished_at: Option<OffsetDateTime>,

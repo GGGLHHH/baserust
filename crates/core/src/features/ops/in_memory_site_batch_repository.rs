@@ -166,6 +166,7 @@ impl SiteBatchRepository for InMemorySiteBatchRepository {
                 id: batch.id,
                 submitted_by_account: batch.submitted_by.account.clone(),
                 proxy: batch.proxy.clone(),
+                cdn: batch.cdn,
                 status: batch.status,
                 created_at: batch.created_at,
                 finished_at: batch.finished_at,

@@ -97,7 +97,8 @@ pub use panel_settings::{Actor, PanelSettings};
 pub use panel_settings_repository::PanelSettingsRepository;
 pub use panel_settings_service::PanelSettingsService;
 pub use panel_settings_use_case::{
-    ApiKeyState, PanelSettingsOutput, PanelSettingsUseCase, UpdatePanelSettingsInput,
+    ApiKeyState, CloudflareCheck, ConnectionReport, PanelSettingsOutput, PanelSettingsUseCase,
+    UpdatePanelSettingsInput,
 };
 pub use proxy_target::{ProxyTarget, ProxyTargetError};
 pub use real_ip::RealIp;

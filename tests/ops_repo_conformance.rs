@@ -8,10 +8,10 @@ use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
 use baserust::features::ops::{
-    Actor, BatchOwnership, BatchStatus, BatchStep, CertificateOutcome, DomainOutcome, DomainStatus,
-    ExistingCertificate, HttpsOutcome, InMemoryPanelSettingsRepository,
-    InMemorySiteBatchRepository, OpsError, PanelSettings, PanelSettingsRepository, SiteBatch,
-    SiteBatchRepository, SiteOutcome, SystemClock,
+    Actor, BatchOwnership, BatchStatus, BatchStep, Cdn, CdnOutcome, CertificateOutcome,
+    DomainOutcome, DomainStatus, ExistingCertificate, HttpsOutcome,
+    InMemoryPanelSettingsRepository, InMemorySiteBatchRepository, OpsError, PanelSettings,
+    PanelSettingsRepository, SiteBatch, SiteBatchRepository, SiteOutcome, SystemClock,
 };
 use baserust::kernel::pagination::{OffsetPosition, Page, PageInfo};
 use futures_util::future;
@@ -77,6 +77,7 @@ async fn panel_settings_contract(repository: &dyn PanelSettingsRepository) {
         address: "127.0.0.1:27086".parse().expect("address"),
         trusted_certificate: Some("0a".repeat(32).parse().expect("fingerprint")),
         encrypted_api_key: Some(vec![0, 1, 255]),
+        encrypted_cloudflare_token: Some(vec![9, 0, 8]),
         https_check_host: "127.0.0.1".to_owned(),
         acme_account_email: String::new(),
         allowed_proxies: vec![
@@ -92,6 +93,7 @@ async fn panel_settings_contract(repository: &dyn PanelSettingsRepository) {
     // 整份覆盖，不是合并。
     let second = PanelSettings {
         encrypted_api_key: None,
+        encrypted_cloudflare_token: None,
         allowed_proxies: Vec::new(),
         address: "127.0.0.2:27087".parse().expect("address"),
         trusted_certificate: None,
@@ -118,6 +120,7 @@ fn batch(created_at: OffsetDateTime, domains: &[&str]) -> SiteBatch {
         submitted_by: actor(),
         proxy: "127.0.0.1:8868".parse().expect("proxy"),
         existing_certificate: ExistingCertificate::Reuse,
+        cdn: Cdn::None,
         status: BatchStatus::Running,
         created_at,
         finished_at: None,
@@ -132,8 +135,11 @@ async fn site_batch_contract(repository: &dyn SiteBatchRepository) {
     only_one_of_many_simultaneous_batches_is_accepted(repository).await;
     assert_eq!(repository.find(Uuid::new_v4()).await, Ok(None));
 
-    // 往返，域名保持提交时的顺序。
-    let first = batch(at(0), &["z.com", "a.com", "m.com"]);
+    // 往返，域名保持提交时的顺序;走不走 CDN 也存得住。
+    let first = SiteBatch {
+        cdn: Cdn::Cloudflare,
+        ..batch(at(0), &["z.com", "a.com", "m.com"])
+    };
     let too_precise = SiteBatch {
         created_at: first.created_at + Duration::nanoseconds(999),
         ..first.clone()
@@ -155,6 +161,7 @@ async fn site_batch_contract(repository: &dyn SiteBatchRepository) {
     done.certificate = Some(CertificateOutcome::Issued);
     done.site = Some(SiteOutcome::Split);
     done.https = Some(HttpsOutcome::Active);
+    done.cdn = Some(CdnOutcome::Unverified);
     "说明".clone_into(&mut done.note);
     assert_eq!(
         repository.record_outcome(first.id, &done).await,
@@ -288,6 +295,12 @@ async fn every_kind_of_outcome_survives(repository: &dyn SiteBatchRepository, ba
                 None,
                 None,
             ][index],
+            cdn: [
+                Some(CdnOutcome::Active),
+                Some(CdnOutcome::Unverified),
+                None,
+                None,
+            ][index],
             // 说明里什么都可能有：面板的原文、引号、换行、表情。
             note: format!("{index} '; DROP TABLE x; -- \"\n\t😀 %s $1"),
             ..batch.outcomes[0].clone()
@@ -346,6 +359,7 @@ async fn list_contract(repository: &dyn SiteBatchRepository, first: &SiteBatch) 
     assert_eq!(total(&newest), Some(3));
     assert_eq!(newest.items.len(), 1);
     assert_eq!(newest.items[0].id, second.id);
+    assert_eq!(newest.items[0].cdn, Cdn::None);
     assert_eq!(
         (
             newest.items[0].total,
@@ -359,6 +373,7 @@ async fn list_contract(repository: &dyn SiteBatchRepository, first: &SiteBatch) 
         .await
         .expect("list");
     assert_eq!(older.items[0].id, first.id);
+    assert_eq!(older.items[0].cdn, Cdn::Cloudflare);
     assert_eq!(
         (
             older.items[0].total,

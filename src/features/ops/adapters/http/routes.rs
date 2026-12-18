@@ -103,6 +103,7 @@ pub async fn update_panel_settings(
             address: body.address,
             trusted_certificate: body.trusted_certificate,
             api_key,
+            cloudflare_token: None,
             https_check_host: body.https_check_host,
             acme_account_email: body.acme_account_email,
             allowed_proxies: body.allowed_proxies,
@@ -136,7 +137,7 @@ pub async fn test_panel_connection(
 ) -> Result<Json<PanelConnectionResponse>, ApiError> {
     require_ops_manage(&state, &user, &scope)?;
     match state.ops.panel_settings.test_connection().await {
-        Ok(environment) => Ok(Json(PanelConnectionResponse::connected(environment))),
+        Ok(report) => Ok(Json(PanelConnectionResponse::connected(report.environment))),
         // 连不上正是这个接口要回答的问题,不是请求失败。
         Err(OpsError::Panel(reason)) => Ok(Json(PanelConnectionResponse::unreachable(
             reason.to_string(),
