@@ -750,9 +750,8 @@ async fn tenant_admin_sees_admin_widget_list() {
     let mut got = names(&page);
     got.sort();
     assert_eq!(got, vec!["admins-one", "others-one"], "{page}");
-    let user = server
-        .login(http_support::USER, http_support::PASSWORD)
-        .await;
+    // 登录了但没有后台权限:用令牌(浏览器里前台会话本来就到不了后台接口,那是 401,见 http_auth)。
+    let user = server.bearer(&http_support::user_token().0);
     expect(
         user.get("/api/v1/admin/widgets").await,
         StatusCode::FORBIDDEN,

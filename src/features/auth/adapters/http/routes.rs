@@ -1,6 +1,8 @@
 //! auth 端点(app 拥有的 HTTP 边界)。认证用 **httponly cookie**:login/register 把 access/refresh
 //! 写进 `Set-Cookie`,body 只返 `UserResponse`(token 不进响应体);鉴权由 `authenticate` 中间件读
 //! cookie(Bearer 兜底)。业务逻辑全在 idm 库的 `AuthService` —— 这里只做校验 + cookie + DTO 翻译。
+//! 前台、后台各一对 cookie([`AuthSurface`]):前台登录 / 注册 / 手机号登录写前台的,后台登录写后台的;
+//! 刷新 / 登出 / 改密 / 注销 / 切换租户读写请求所属那一边的,不碰另一边。
 //!
 //! 端点分三组挂载(public:register/login/refresh/logout + 手机号 phone/*(在 `phone_routes`);frontend:me*/logout-all;
 //! admin:admin_login/admin_get_me),nginx 按 `/api/v1/{public,frontend,admin}/auth/` 三组前缀 + `/api/v1/admin/platform/`(平台租户管理)分流到 idm。
@@ -12,6 +14,7 @@ use garde::Validate;
 use idm::{AuthOutcome, AuthUser, IdmError, LoginEntry, MemberKey};
 use uuid::Uuid;
 
+use super::auth_surface::AuthSurface;
 use super::dto::{
     ChangePasswordRequest, DeleteMeRequest, LoginRequest, MyTenantView, RegisterRequest,
     SwitchTenantRequest, UpdateMeRequest, UserResponse,
@@ -27,9 +30,6 @@ use crate::infra::http::error::{ApiError, ErrorBody};
 use crate::infra::http::extract::Json;
 use crate::kernel::app_error::AppError;
 use crate::kernel::authorization::RoleName;
-
-const ACCESS_COOKIE: &str = "access_token";
-const REFRESH_COOKIE: &str = "refresh_token";
 
 /// 构造 httponly 认证 cookie:HttpOnly + SameSite=Lax + Secure(prod)+ Path=/ + Max-Age。
 fn auth_cookie(
@@ -47,27 +47,32 @@ fn auth_cookie(
         .build()
 }
 
-/// 把 access/refresh 写进 cookie(发会话)。
-pub(super) fn set_auth_cookies(jar: CookieJar, outcome: &AuthOutcome, secure: bool) -> CookieJar {
+/// 把 access/refresh 写进 `surface` 那一边的 cookie(发会话)。
+pub(super) fn set_auth_cookies(
+    jar: CookieJar,
+    surface: AuthSurface,
+    outcome: &AuthOutcome,
+    secure: bool,
+) -> CookieJar {
     jar.add(auth_cookie(
-        ACCESS_COOKIE,
+        surface.access_cookie(),
         outcome.access_token.clone(),
         outcome.access_max_age,
         secure,
     ))
     .add(auth_cookie(
-        REFRESH_COOKIE,
+        surface.refresh_cookie(),
         outcome.refresh_token.clone(),
         outcome.refresh_max_age,
         secure,
     ))
 }
 
-/// 清 access/refresh cookie(登出):显式发 `Max-Age=0` 的同名空 cookie 强制浏览器回收。
+/// 清 `surface` 那一边的 access/refresh cookie(登出):显式发 `Max-Age=0` 的同名空 cookie 强制浏览器回收。
 /// (不用 `CookieJar::remove` —— 它只在请求**带了**原 cookie 时才发 removal,登出请求未必带。)
-fn clear_auth_cookies(jar: CookieJar) -> CookieJar {
-    jar.add(expired_cookie(ACCESS_COOKIE))
-        .add(expired_cookie(REFRESH_COOKIE))
+fn clear_auth_cookies(jar: CookieJar, surface: AuthSurface) -> CookieJar {
+    jar.add(expired_cookie(surface.access_cookie()))
+        .add(expired_cookie(surface.refresh_cookie()))
 }
 
 fn expired_cookie(name: &'static str) -> Cookie<'static> {
@@ -115,7 +120,7 @@ pub async fn register(
         ),
     )
     .await;
-    let jar = set_auth_cookies(jar, &outcome, state.cookie_secure);
+    let jar = set_auth_cookies(jar, AuthSurface::Frontend, &outcome, state.cookie_secure);
     Ok((StatusCode::CREATED, jar, Json(outcome.user.into())))
 }
 
@@ -154,7 +159,7 @@ pub async fn login(
                 ),
             )
             .await;
-            let jar = set_auth_cookies(jar, &outcome, state.cookie_secure);
+            let jar = set_auth_cookies(jar, AuthSurface::Frontend, &outcome, state.cookie_secure);
             Ok((jar, Json(outcome.user.into())))
         }
         // 失败原因(仅供审计)必须在 `IdmError` → `AppError` 的 `From` 转换**之前**读出
@@ -196,9 +201,10 @@ pub async fn refresh(
     State(state): State<AppState>,
     ctx: ClientContext,
     jar: CookieJar,
+    surface: AuthSurface,
 ) -> Result<(CookieJar, Json<UserResponse>), ApiError> {
     let refresh = jar
-        .get(REFRESH_COOKIE)
+        .get(surface.refresh_cookie())
         .map(|cookie| cookie.value().to_owned())
         .ok_or(AppError::Unauthorized)?;
     let outcome = state.auth.refresh(&refresh).await?;
@@ -218,7 +224,7 @@ pub async fn refresh(
         ),
     )
     .await;
-    let jar = set_auth_cookies(jar, &outcome, state.cookie_secure);
+    let jar = set_auth_cookies(jar, surface, &outcome, state.cookie_secure);
     Ok((jar, Json(outcome.user.into())))
 }
 
@@ -230,9 +236,11 @@ pub async fn logout(
     State(state): State<AppState>,
     ctx: ClientContext,
     jar: CookieJar,
+    surface: AuthSurface,
 ) -> Result<(StatusCode, CookieJar), ApiError> {
     // 撤销服务端 session(若 cookie 带了 refresh)+ 清 cookie。幂等 —— 没找到活跃会话不发事件。
-    if let Some(cookie) = jar.get(REFRESH_COOKIE)
+    // 只动请求所属那一边:前台登出不碰后台会话,反之亦然。
+    if let Some(cookie) = jar.get(surface.refresh_cookie())
         && let Some(session) = state.auth.logout(cookie.value()).await?
     {
         emit_auth_event(
@@ -252,7 +260,7 @@ pub async fn logout(
         )
         .await;
     }
-    Ok((StatusCode::NO_CONTENT, clear_auth_cookies(jar)))
+    Ok((StatusCode::NO_CONTENT, clear_auth_cookies(jar, surface)))
 }
 
 #[utoipa::path(
@@ -262,6 +270,7 @@ pub async fn logout_all(
     State(state): State<AppState>,
     ctx: ClientContext,
     jar: CookieJar,
+    surface: AuthSurface,
     user: CurrentUser,
 ) -> Result<(StatusCode, CookieJar), ApiError> {
     state.auth.logout_all(user.0.id).await?;
@@ -281,7 +290,7 @@ pub async fn logout_all(
         ),
     )
     .await;
-    Ok((StatusCode::NO_CONTENT, clear_auth_cookies(jar)))
+    Ok((StatusCode::NO_CONTENT, clear_auth_cookies(jar, surface)))
 }
 
 #[utoipa::path(
@@ -333,6 +342,7 @@ pub async fn delete_me(
     Audit(audit): Audit,
     user: CurrentUser,
     jar: CookieJar,
+    surface: AuthSurface,
     Json(request): Json<DeleteMeRequest>,
 ) -> Result<(StatusCode, CookieJar), ApiError> {
     request.validate()?;
@@ -365,7 +375,7 @@ pub async fn delete_me(
         ),
     )
     .await;
-    Ok((StatusCode::NO_CONTENT, clear_auth_cookies(jar)))
+    Ok((StatusCode::NO_CONTENT, clear_auth_cookies(jar, surface)))
 }
 
 #[utoipa::path(
@@ -381,6 +391,7 @@ pub async fn change_password(
     ctx: ClientContext,
     user: CurrentUser,
     jar: CookieJar,
+    surface: AuthSurface,
     Json(request): Json<ChangePasswordRequest>,
 ) -> Result<(StatusCode, CookieJar), ApiError> {
     request.validate()?;
@@ -404,7 +415,7 @@ pub async fn change_password(
         ),
     )
     .await;
-    Ok((StatusCode::NO_CONTENT, clear_auth_cookies(jar)))
+    Ok((StatusCode::NO_CONTENT, clear_auth_cookies(jar, surface)))
 }
 
 // ── 租户:我的租户列表 / 切换当前租户(frontend 组,需登录)。 ──
@@ -443,13 +454,14 @@ pub async fn switch_tenant(
     State(state): State<AppState>,
     ctx: ClientContext,
     jar: CookieJar,
+    surface: AuthSurface, // 后台页面也切租户:切的是请求所属那一边的会话
     user: CurrentUser, // frontend 组已闸登录;切哪个会话由 refresh cookie 定,但会话必须属于当前身份
     Json(request): Json<SwitchTenantRequest>,
 ) -> Result<(CookieJar, Json<UserResponse>), ApiError> {
     request.validate()?;
     // 换租户 = 换会话:凭 refresh cookie(会话身份)切,不能只凭 access token。
     let refresh = jar
-        .get(REFRESH_COOKIE)
+        .get(surface.refresh_cookie())
         .map(|cookie| cookie.value().to_owned())
         .ok_or(AppError::Unauthorized)?;
     // refresh 会话不属于当前身份(拿别人的 cookie 借道)→ 401,原会话不动(idm 校验)。
@@ -480,7 +492,7 @@ pub async fn switch_tenant(
         ),
     )
     .await;
-    let jar = set_auth_cookies(jar, &outcome, state.cookie_secure);
+    let jar = set_auth_cookies(jar, surface, &outcome, state.cookie_secure);
     Ok((jar, Json(outcome.user.into())))
 }
 
@@ -605,7 +617,7 @@ pub async fn admin_login(
         ),
     )
     .await;
-    let jar = set_auth_cookies(jar, &outcome, state.cookie_secure);
+    let jar = set_auth_cookies(jar, AuthSurface::Admin, &outcome, state.cookie_secure);
     Ok((jar, Json(outcome.user.into())))
 }
 

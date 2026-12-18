@@ -13,18 +13,21 @@ use axum::middleware::Next;
 use axum::response::Response;
 use axum_extra::extract::CookieJar;
 
+use super::auth_surface::AuthSurface;
 use crate::app::app_state::AppState;
 use crate::infra::authorization::TokenScope;
 
-/// 鉴权:**httponly cookie 优先,`Authorization: Bearer` 兜底**。
+/// 鉴权:**httponly cookie 优先,`Authorization: Bearer` 兜底**。cookie 读请求所属那一边的
+/// (前台 / 后台各一对,见 [`AuthSurface`]),不回落到另一边的。
 pub async fn authenticate(
     State(state): State<AppState>,
     jar: CookieJar,
     mut request: Request,
     next: Next,
 ) -> Response {
+    let surface = AuthSurface::from_request(request.extensions(), request.uri(), request.headers());
     let token = jar
-        .get("access_token")
+        .get(surface.access_cookie())
         .map(|cookie| cookie.value().to_owned())
         .or_else(|| bearer_token(&request).map(str::to_owned));
     if let Some(token) = token {

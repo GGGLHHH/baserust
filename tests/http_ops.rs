@@ -63,8 +63,8 @@ fn batch_body() -> Value {
 #[tokio::test]
 async fn every_ops_endpoint_is_owner_only() {
     let server = TestServer::start().await;
-    let admin = server.login(ADMIN, PASSWORD).await;
-    let superadmin = server.login(SUPERADMIN, PASSWORD).await;
+    let admin = server.login_admin(ADMIN, PASSWORD).await;
+    let superadmin = server.login_admin(SUPERADMIN, PASSWORD).await;
     let id = Uuid::now_v7();
     let endpoints: Vec<(Method, String, Option<Value>)> = vec![
         (Method::GET, SETTINGS.to_owned(), None),
@@ -103,7 +103,7 @@ async fn every_ops_endpoint_is_owner_only() {
         expect(send(&admin).await.unwrap(), StatusCode::FORBIDDEN).await;
         expect(send(&superadmin).await.unwrap(), StatusCode::FORBIDDEN).await;
     }
-    let owner = server.login(OWNER, PASSWORD).await;
+    let owner = server.login_admin(OWNER, PASSWORD).await;
     expect(owner.get(SETTINGS).await, StatusCode::OK).await;
     expect(owner.get(BATCHES).await, StatusCode::OK).await;
 }
@@ -112,7 +112,7 @@ async fn every_ops_endpoint_is_owner_only() {
 #[tokio::test]
 async fn without_master_key_the_panel_key_cannot_be_stored() {
     let server = TestServer::start().await;
-    let owner = server.login(OWNER, PASSWORD).await;
+    let owner = server.login_admin(OWNER, PASSWORD).await;
     let settings = expect_json(owner.get(SETTINGS).await, StatusCode::OK).await;
     assert_eq!(settings["master_key_configured"], false, "{settings}");
     assert_eq!(settings["api_key_state"], "missing", "{settings}");
@@ -157,7 +157,7 @@ async fn without_master_key_the_panel_key_cannot_be_stored() {
 #[tokio::test]
 async fn panel_key_is_stored_encrypted_and_never_returned() {
     let server = server_with_master_key().await;
-    let owner = server.login(OWNER, PASSWORD).await;
+    let owner = server.login_admin(OWNER, PASSWORD).await;
     let saved = expect(
         owner
             .put_json(SETTINGS, &settings_body(Some(API_KEY)))
@@ -185,7 +185,7 @@ async fn panel_key_is_stored_encrypted_and_never_returned() {
 #[tokio::test]
 async fn invalid_settings_are_rejected() {
     let server = server_with_master_key().await;
-    let owner = server.login(OWNER, PASSWORD).await;
+    let owner = server.login_admin(OWNER, PASSWORD).await;
     for body in [
         json!({"address": "ftp://panel", "allowed_proxies": []}),
         json!({"address": "https://panel:8443", "trusted_certificate": "zz", "allowed_proxies": []}),
@@ -222,7 +222,7 @@ async fn invalid_settings_are_rejected() {
 #[tokio::test]
 async fn unreachable_panel_is_reported() {
     let server = server_with_master_key().await;
-    let owner = server.login(OWNER, PASSWORD).await;
+    let owner = server.login_admin(OWNER, PASSWORD).await;
     expect(
         owner
             .put_json(SETTINGS, &settings_body(Some(API_KEY)))
@@ -286,7 +286,7 @@ async fn unreachable_panel_is_reported() {
 #[tokio::test]
 async fn batch_history_is_paged_and_unknown_batch_is_404() {
     let server = TestServer::start().await;
-    let owner = server.login(OWNER, PASSWORD).await;
+    let owner = server.login_admin(OWNER, PASSWORD).await;
     let page = expect_json(
         owner.get(&format!("{BATCHES}?page=1&size=5")).await,
         StatusCode::OK,

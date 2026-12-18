@@ -4006,7 +4006,7 @@ expression: spec
     },
     "securitySchemes": {
       "oauth2": {
-        "description": "JWT 认证。Token 由 POST /api/v1/public/auth/login(JSON identifier+password)签发,经 httponly `access_token` cookie 优先、`Authorization: Bearer <token>` 兜底两种方式发送。scopes 为 baserust 权限(由 role 授予;降权令牌有效 scope = role 权限 ∩ per-token scope)。注:本服务无独立 OAuth2 授权服务器,此 password flow 仅为对上述登录的文档映射,交互式 Authorize 不保证可直接调通。",
+        "description": "JWT 认证。Token 由 POST /api/v1/public/auth/login(JSON identifier+password)签发,经 httponly cookie(前台 `access_token`,后台 `admin_access_token`;后台页面调前台接口带 `x-auth-surface: admin`)优先、`Authorization: Bearer <token>` 兜底两种方式发送。scopes 为 baserust 权限(由 role 授予;降权令牌有效 scope = role 权限 ∩ per-token scope)。注:本服务无独立 OAuth2 授权服务器,此 password flow 仅为对上述登录的文档映射,交互式 Authorize 不保证可直接调通。",
         "flows": {
           "password": {
             "refreshUrl": "/api/v1/public/auth/refresh",

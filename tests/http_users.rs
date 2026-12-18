@@ -30,7 +30,7 @@ use baserust::features::search::{AccountCreated, AccountUpdated, SearchIndexRepo
 use baserust::kernel::authorization::{Permission, Policy, RoleName};
 use http_support::{
     ADMIN, Client, DEFAULT_TENANT, OWNER, PASSWORD, SUPERADMIN, TestServer, USER, expect,
-    expect_error, expect_json, mint,
+    expect_error, expect_json, mint, user_token,
 };
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -201,7 +201,8 @@ async fn authz_matrix_all_endpoints() {
     ];
 
     let anonymous = server.anonymous();
-    let user = server.login(USER, PASSWORD).await;
+    // 登录了但没有后台权限:用令牌(浏览器里前台会话本来就到不了后台接口,那是 401,见 http_auth)。
+    let user = server.bearer(&user_token().0);
     let admin = server.login_admin(ADMIN, PASSWORD).await;
     for (client, status, code) in [
         (&anonymous, StatusCode::UNAUTHORIZED, "unauthorized"),

@@ -45,6 +45,9 @@ Go→Rust 后端**脚手架**:提供可复用的**范式**(不是业务逻辑)�
 - **统一不泄露错误契约**:所有出错(含 panic / timeout)→ `ErrorBody` JSON `{code,error}`,原始细节只进日志。
 - **config 零环境变量静默启动**:全字段有默认,不设任何 env 也能跑(内存模式)。
 - **认证**:httponly cookie + Bearer 兜底;app 进程只 decode JWT(roles 在 claim 里),不查 idm 库。
+  前台、后台**各一个会话**(`access_token` / `refresh_token` 与 `admin_access_token` / `admin_refresh_token`),同一个浏览器里两边各登各的账号、互不覆盖;
+  一个请求用哪一对按 `x-auth-surface` 请求头 → `/api/v1/admin` 路径 → 来源页 Referer 认(`features/auth/adapters/http/auth_surface.rs`),
+  读写 cookie 的 handler 收 `AuthSurface` 提取器,别再写死 cookie 名。测试里后台会话用 `TestServer::login_admin` / `admin_browser`(自动带头)。
   手机号 + 短信验证码登录(`/public/auth/phone/{code,login}` + `/frontend/auth/me/password/initial`)归 idm 进程:验证码发放 / 校验 / 限流在核心 `phone_login::PhoneCodeService`(进程内存),
   短信通道是端口 `SmsSender`,按 `SMS_PROVIDER` 在组合根装配(闭集,缺省 `dev` = 不发短信、任意 6 位数字验证码都通过,prod 配它启动 WARN);idm 只认「已验证的」号码,所有权只由验证码证明。
 - **后台任务**:都在 `app/runtime.rs` 的 `spawn_background_tasks` 里经 `app::supervisor::Supervisor` 起,不直接 `tokio::spawn`:任务写成「循环到 shutdown 置位为止」(`run(self: Arc<Self>, shutdown)`),panic 或提前返回由看管者记 error、退避重启,不带走整个进程。关停分两步:先停收请求、排空最多 10 秒,再停后台任务、等收尾最多 5 秒(加起来要小于 compose 的 `stop_grace_period`)。

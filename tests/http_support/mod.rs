@@ -16,6 +16,7 @@
 use baserust::app;
 use bytes::Bytes;
 use futures_util::Stream;
+use reqwest::header::{HeaderMap, HeaderValue};
 use reqwest::multipart::Form;
 use reqwest::redirect;
 use std::net::{SocketAddr, TcpListener};
@@ -205,6 +206,23 @@ impl TestServer {
         }
     }
 
+    /// 浏览器里的后台页面(还没登录):每个请求都带 `x-auth-surface: admin`,后台页面调前台 / 公开接口时
+    /// 也用后台那一对 cookie(同前端 api-client)。
+    pub fn admin_browser(&self) -> Client {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-auth-surface", HeaderValue::from_static("admin"));
+        Client {
+            http: reqwest::Client::builder()
+                .no_proxy()
+                .cookie_store(true)
+                .redirect(redirect::Policy::none())
+                .default_headers(headers)
+                .build()
+                .unwrap(),
+            ..self.anonymous()
+        }
+    }
+
     /// 用 Bearer 令牌的会话(自铸令牌:降权 scope、任意主体)。
     pub fn bearer(&self, token: &str) -> Client {
         Client {
@@ -231,13 +249,13 @@ impl TestServer {
         client
     }
 
-    /// 后台登录(`/admin/auth/login`,要 `admin:login`)→ 带 cookie 的会话。
+    /// 后台登录(`/admin/auth/login`,要 `admin:login`)→ 带后台 cookie 的会话([`Self::admin_browser`])。
     ///
     /// # Panics
     ///
     /// 登录不是 200 时 panic(连同响应体)。
     pub async fn login_admin(&self, identifier: &str, password: &str) -> Client {
-        let client = self.anonymous();
+        let client = self.admin_browser();
         let response = client
             .post_json(
                 "/api/v1/admin/auth/login",

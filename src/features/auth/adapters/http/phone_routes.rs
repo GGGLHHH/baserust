@@ -11,6 +11,7 @@ use garde::Validate;
 use idm::IdmError;
 use uuid::Uuid;
 
+use super::auth_surface::AuthSurface;
 use super::dto::{
     PhoneLoginRequest, PhoneLoginResponse, SendPhoneCodeRequest, SetInitialPasswordRequest,
 };
@@ -123,7 +124,7 @@ pub async fn phone_login(
         ),
     )
     .await;
-    let jar = set_auth_cookies(jar, &outcome, state.cookie_secure);
+    let jar = set_auth_cookies(jar, AuthSurface::Frontend, &outcome, state.cookie_secure);
     Ok((
         jar,
         Json(PhoneLoginResponse {

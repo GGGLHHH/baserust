@@ -1,5 +1,7 @@
-//! auth 的 HTTP 适配器:路由挂载 + handler(`routes`)+ 线格式(`dto`)+ 鉴权中间件。
+//! auth 的 HTTP 适配器:路由挂载 + handler(`routes`)+ 线格式(`dto`)+ 鉴权中间件
+//! + 会话属于前台还是后台(`auth_surface`,决定读写哪一对 cookie)。
 
+pub mod auth_surface;
 pub mod dto;
 pub mod middleware;
 mod phone_routes;
