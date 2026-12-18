@@ -171,6 +171,16 @@ fn spawn_background_tasks(
             retention.clone().run(shutdown)
         });
     }
+    // 1Panel 批量建站:执行器 + 心跳 / 收尾维护(只在 app 进程)。
+    if let Some(worker) = tasks.ops_worker.map(Arc::new) {
+        let upkeep = Arc::clone(&worker);
+        supervisor.spawn("site_batch_worker", move |shutdown| {
+            worker.clone().run(shutdown)
+        });
+        supervisor.spawn("site_batch_upkeep", move |shutdown| {
+            upkeep.clone().run_upkeep(shutdown)
+        });
+    }
     // 监控采样(后台监控页的历史曲线;开了 /metrics 时顺带刷新进程资源 / 连接池指标)。
     let sampler_probes = probes.clone();
     supervisor.spawn("monitoring_sampler", move |shutdown| {

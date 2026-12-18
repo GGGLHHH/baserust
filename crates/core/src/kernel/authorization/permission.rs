@@ -65,6 +65,9 @@ pub enum Permission {
     /// 运维(平台级,系统所有者独占):后台「系统监控」(实时 / 历史指标 / 日志查询)。
     #[serde(rename = "ops:read")]
     OpsRead,
+    /// 运维(平台级,系统所有者独占):1Panel 面板连接设置、批量建站。能拿到那台服务器的面板控制权,所以只给最高一级。
+    #[serde(rename = "ops:manage")]
+    OpsManage,
     /// 认证审计(平台级,超管与系统所有者才有):登录日志查询 / 统计 / 实时流、某账号的认证事件。
     #[serde(rename = "audit:read")]
     AuditRead,
@@ -110,7 +113,7 @@ impl Permission {
     /// seed 权限词表都从它派生 —— 漏一个变体 = superadmin 静默缺权 + 该 scope 不进文档 + 不入库,
     /// 且两个看似能拦住的测试都拦不住(它们两边都从 `ALL` 派生,自洽通过)。
     /// 要根治:用声明宏单源展开 enum + `ALL` + 各投影,让"漏项"不可表达。
-    pub const ALL: [Permission; 22] = [
+    pub const ALL: [Permission; 23] = [
         Permission::WidgetRead,
         Permission::WidgetReadAll,
         Permission::WidgetWrite,
@@ -124,6 +127,7 @@ impl Permission {
         Permission::UsersAdmin,
         Permission::TenantsAdmin,
         Permission::OpsRead,
+        Permission::OpsManage,
         Permission::AuditRead,
         Permission::PlatformRoles,
         Permission::PlatformSuperadmins,
@@ -152,7 +156,7 @@ impl Permission {
             | Permission::ContentDelete => "contents",
             Permission::UsersAdmin => "users",
             Permission::TenantsAdmin => "tenants",
-            Permission::OpsRead => "ops",
+            Permission::OpsRead | Permission::OpsManage => "ops",
             Permission::AuditRead => "audit",
             Permission::PlatformRoles | Permission::PlatformSuperadmins => "platform",
             Permission::MembersRead | Permission::MembersAdmin => "members",
@@ -174,6 +178,7 @@ impl Permission {
             Permission::ContentWrite | Permission::ContentWriteAll => "write",
             Permission::ContentDelete => "delete",
             Permission::UsersAdmin | Permission::TenantsAdmin | Permission::MembersAdmin => "admin",
+            Permission::OpsManage => "manage",
             Permission::MembersRead | Permission::OpsRead | Permission::AuditRead => "read",
             // 「平台角色」:动作即管理平台角色(`platform:roles`,用户 2026-11-26 定名,不硬凑动词)
             Permission::PlatformRoles => "roles",
@@ -237,6 +242,7 @@ impl Permission {
             Permission::UsersAdmin
             | Permission::TenantsAdmin
             | Permission::OpsRead
+            | Permission::OpsManage
             | Permission::AuditRead
             | Permission::PlatformRoles
             | Permission::PlatformSuperadmins
@@ -281,6 +287,7 @@ impl Permission {
                 "租户管理:建 / 改名 / 停用租户、管理任意租户的成员(平台级;平台管理员 + superadmin)"
             }
             Permission::OpsRead => "运维:系统监控、历史指标、日志查询(系统所有者独占)",
+            Permission::OpsManage => "运维:1Panel 面板设置与批量建站(系统所有者独占)",
             Permission::AuditRead => {
                 "认证审计:登录日志查询 / 统计 / 实时流(superadmin 与系统所有者)"
             }

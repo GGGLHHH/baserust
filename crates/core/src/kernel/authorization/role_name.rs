@@ -119,8 +119,12 @@ impl RoleName {
 }
 
 /// 系统所有者独占的平台级权限:superadmin 与平台管理员默认都不给 —— 任免超管、管理持超管 / 所有者角色的账号,
-/// 以及运维(系统监控:实时 / 历史指标、日志查询)。
-pub const OWNER_ONLY: [Permission; 2] = [Permission::PlatformSuperadmins, Permission::OpsRead];
+/// 以及运维(系统监控:实时 / 历史指标、日志查询;1Panel 面板设置与批量建站)。
+pub const OWNER_ONLY: [Permission; 3] = [
+    Permission::PlatformSuperadmins,
+    Permission::OpsRead,
+    Permission::OpsManage,
+];
 
 /// superadmin(及 owner)才有的平台级权限:平台管理员默认不给(认证审计、平台角色管理)。
 pub const SUPERADMIN_ONLY: [Permission; 2] = [Permission::AuditRead, Permission::PlatformRoles];

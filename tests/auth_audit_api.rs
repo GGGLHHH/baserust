@@ -3,6 +3,7 @@
 //! `InMemoryAuthEventRepo`(手插几行数据,不依赖真实 projector 链)。
 
 use axum::body;
+use baserust::app::ops::OpsServices;
 use baserust::app::{AppAuthService, AppContentService, Mount};
 use baserust::features::auth::ScopedTenant;
 use baserust::features::tenants::{StaticMemberProfiles, TenantAdminService};
@@ -142,6 +143,7 @@ async fn test_app() -> TestApp {
         app_system_pool: None,
         content_system_pool: None,
         search_system_pool: None,
+        ops: OpsServices::new_in_memory(),
     };
     let app = build_router(state, &Config::default(), Mount::Both);
 
@@ -531,6 +533,7 @@ async fn no_auth_events_backend_is_404_not_panic() {
         app_system_pool: None,
         content_system_pool: None,
         search_system_pool: None,
+        ops: OpsServices::new_in_memory(),
     };
     let app = build_router(state, &Config::default(), Mount::Both);
     let superadmin = signer

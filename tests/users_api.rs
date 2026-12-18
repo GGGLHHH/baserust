@@ -4,6 +4,7 @@
 //! `profiles` 服务和富化端口(InProcessProfileDirectory)**同一实例** —— 才能端到端验富化。
 
 use axum::body;
+use baserust::app::ops::OpsServices;
 use baserust::app::{AppAuthService, AppContentService, Mount};
 use baserust::features::auth::ScopedTenant;
 use baserust::features::tenants::{StaticMemberProfiles, TenantAdminService};
@@ -142,6 +143,7 @@ async fn test_app() -> TestApp {
         app_system_pool: None,
         content_system_pool: None,
         search_system_pool: None,
+        ops: OpsServices::new_in_memory(),
     };
     let app = build_router(state, &Config::default(), Mount::Both);
 

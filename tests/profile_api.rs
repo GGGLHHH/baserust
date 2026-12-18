@@ -7,6 +7,7 @@
 //! content 服务铺,不走 HTTP(HTTP 的头像上传入口在上传前就拒掉了这些)。
 
 use axum::body;
+use baserust::app::ops::OpsServices;
 use baserust::app::{AppAuthService, AppContentService};
 use baserust::features::auth::ScopedTenant;
 use baserust::features::tenants::{StaticMemberProfiles, TenantAdminService};
@@ -161,6 +162,7 @@ fn test_app() -> TestApp {
         app_system_pool: None,
         content_system_pool: None,
         search_system_pool: None,
+        ops: OpsServices::new_in_memory(),
     };
     let app = build_router(state, &Config::default(), Mount::Both);
     TestApp {

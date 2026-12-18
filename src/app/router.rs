@@ -35,7 +35,7 @@ use utoipa::openapi::OpenApi as OpenApiSpec;
 use utoipa_axum::router::OpenApiRouter;
 
 use crate::app::{AppState, client_errors, monitoring};
-use crate::features::{auth, auth_audit, content, profile, tenants, users, widget};
+use crate::features::{auth, auth_audit, content, ops, profile, tenants, users, widget};
 use crate::health;
 use crate::infra::client_context::{self, TrustedHops};
 use crate::infra::config::Config;
@@ -88,7 +88,8 @@ pub fn build_router(state: AppState, config: &Config, mount: Mount) -> Router {
             .merge(authorization::router());
         admin = admin
             .merge(widget::admin_router())
-            .merge(monitoring::admin_router());
+            .merge(monitoring::admin_router())
+            .merge(ops::admin_router());
     }
     if needs_idm {
         public = public.merge(auth::public_router());
@@ -288,6 +289,7 @@ pub fn api_spec() -> OpenApiSpec {
                     OpenApiRouter::new()
                         .merge(widget::admin_router())
                         .merge(monitoring::admin_router())
+                        .merge(ops::admin_router())
                         .merge(auth::admin_router())
                         .nest(
                             "/auth",

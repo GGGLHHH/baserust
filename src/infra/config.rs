@@ -262,6 +262,12 @@ pub struct Config {
     #[serde(default = "default_db_sslmode")]
     pub ops_db_sslmode: String,
 
+    /// 运维(1Panel 批量建站)的主密钥 `OPS_SECRET_KEY`:32 字节,标准 base64(`openssl rand -base64 32`)。
+    /// 面板 API 密钥用它加密后存库。不设 → 照样启动,只是存不了 / 用不了面板密钥(设置页提示「未启用」);
+    /// 填了但格式不对 → 启动失败。换了它就要到设置页重新填一次面板密钥。
+    #[serde(default)]
+    pub ops_secret_key: Option<String>,
+
     /// NATS 地址,`NATS_URL`(如 `nats://localhost:2224`,本地 compose 主机端口)—— widget 事件总线选择链的**最高优先**:
     /// 设了 → NatsEventBus(多实例默认);没设但有 app pool → PgEventBus(LISTEN/NOTIFY 退路);
     /// 都没有 → 内存(单实例,最终 fallback)。装配在组合根 `AppState::try_new`。
@@ -431,6 +437,7 @@ impl Default for Config {
             ops_db_user: default_ops_db_user(),
             ops_db_password: default_db_password(),
             ops_db_sslmode: default_db_sslmode(),
+            ops_secret_key: None,
             nats_url: None,
             s3_endpoint: None,
             s3_bucket: default_s3_bucket(),

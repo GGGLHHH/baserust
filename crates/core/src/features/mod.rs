@@ -2,6 +2,7 @@
 //! (`content` / `idm`),主 crate 只有它们的 HTTP 适配器,故这里没有对应模块。
 
 pub mod auth_audit;
+pub mod ops;
 pub mod phone_login;
 pub mod profile;
 pub mod search;
