@@ -26,6 +26,7 @@ const ROLES: &str = "/api/v1/admin/auth/roles";
 const TENANTS: &str = "/api/v1/admin/platform/tenants";
 const MEMBERS: &str = "/api/v1/admin/auth/members";
 const PERMS_ME: &str = "/api/v1/frontend/permissions/me";
+const FRONT_ME: &str = "/api/v1/frontend/auth/me";
 const DEFAULT_TENANT: &str = "00000000-0000-0000-0000-000000000001";
 
 // ───────────────────────────── 帮手 ─────────────────────────────
@@ -139,6 +140,11 @@ fn user_url(id: &str) -> String {
 
 /// 对某账号的全部账号管理写操作(改账号信息 / 改资料 / 改角色 / 重置密码 / 删除)都应 403。
 async fn assert_account_writes_forbidden(client: &Client, target: &str) {
+    assert_account_writes_status(client, target, StatusCode::FORBIDDEN).await;
+}
+
+/// 对某账号的全部账号管理写操作都回 `expected`(403 防接管 / 404 隐藏账号)。
+async fn assert_account_writes_status(client: &Client, target: &str, expected: StatusCode) {
     let url = user_url(target);
     let cases: Vec<(&str, Response)> = vec![
         (
@@ -177,7 +183,7 @@ async fn assert_account_writes_forbidden(client: &Client, target: &str) {
     for (what, response) in cases {
         let got = response.status();
         let body = response.text().await.unwrap_or_default();
-        assert_eq!(got, StatusCode::FORBIDDEN, "{what} 应 403,body: {body}");
+        assert_eq!(got, expected, "{what} 应 {expected},body: {body}");
     }
 }
 
@@ -582,8 +588,9 @@ async fn superadmin_can_appoint_and_revoke_platform_admin() {
 }
 
 /// 系统所有者角色不经任何接口授出 / 撤销(只由 seed 声明):
-/// 目录里没有它;拿到它的 id 建号 / 改角色也 403(所有者本人去授给别人也一样);所有者去掉自己的也 403;
-/// 组织成员接口里它不是组织角色 → 422。所有者本人能经后台改自己的资料 / 密码,不能删自己。
+/// 目录里没有它;拿到它的 id 建号 / 改角色也 403(所有者本人去授给别人也一样);
+/// 组织成员接口里它不是组织角色 → 422。所有者是**隐藏账号**:后台按 id 的账号管理写操作对任何人(包括它自己)都 404,
+/// 它改自己走 `/me`。
 #[tokio::test]
 async fn owner_role_never_grantable_via_api() {
     // 从组合根拿到账号管理服务:目录接口不列 owner,只有服务层的平台角色目录里查得到它的 id
@@ -643,64 +650,27 @@ async fn owner_role_never_grantable_via_api() {
         )
         .await;
     }
-    // 所有者去掉自己的 owner(清空 / 换成超管都不行):403
-    let owner_id = find_id(&owner, OWNER).await;
-    let superadmin_role = role_id(&owner, "superadmin").await;
-    for roles in [json!([]), json!([superadmin_role])] {
-        expect_error(
-            owner
-                .put_json(
-                    &format!("{}/roles", user_url(&owner_id)),
-                    &json!({ "roles": roles }),
-                )
-                .await,
-            StatusCode::FORBIDDEN,
-            "forbidden",
-        )
-        .await;
+    // 所有者是隐藏账号:后台按 id 的账号管理写操作对任何人(所有者本人、超管、平台管理员)都 404,
+    // 先于「不能撤 owner」的 403 与防接管闸;它的 id 只有它自己经 /me 拿得到。
+    let me = expect_json(owner.get(FRONT_ME).await, StatusCode::OK).await;
+    let owner_id = me["id"].as_str().unwrap().to_owned();
+    for client in [&owner, &superadmin, &platform_admin] {
+        assert_account_writes_status(client, &owner_id, StatusCode::NOT_FOUND).await;
     }
-    // 保留 owner 的改动(再兼个超管)不算授出 / 撤销
-    expect_json(
+    // 没有任何写生效:还是所有者、密码没变;改自己的资料走 /me
+    let owner = server.login_admin(OWNER, PASSWORD).await;
+    let me = expect_json(owner.get(FRONT_ME).await, StatusCode::OK).await;
+    assert_eq!(me["roles"], json!(["owner"]), "{me}");
+    expect(
         owner
             .put_json(
-                &format!("{}/roles", user_url(&owner_id)),
-                &json!({ "roles": [owner_role, superadmin_role] }),
-            )
-            .await,
-        StatusCode::OK,
-    )
-    .await;
-    // 所有者本人可以改自己的资料 / 密码,但不能删自己
-    expect_json(
-        owner
-            .put_json(
-                &format!("{}/profile", user_url(&owner_id)),
+                "/api/v1/frontend/profiles/me",
                 &json!({ "display_name": "Root", "phone": null, "avatar_content_id": null }),
             )
             .await,
         StatusCode::OK,
     )
     .await;
-    expect(
-        owner
-            .post_json(
-                &format!("{}/password", user_url(&owner_id)),
-                &json!({ "new_password": "newroot1" }),
-            )
-            .await,
-        StatusCode::NO_CONTENT,
-    )
-    .await;
-    let owner = server.login_admin(OWNER, "newroot1").await;
-    expect_error(
-        owner.delete(&user_url(&owner_id)).await,
-        StatusCode::CONFLICT,
-        "conflict",
-    )
-    .await;
-    // 超管、平台管理员对所有者的账号做任何账号管理写操作都 403
-    assert_account_writes_forbidden(&superadmin, &owner_id).await;
-    assert_account_writes_forbidden(&platform_admin, &owner_id).await;
 
     // 组织成员接口:owner / superadmin 都不是组织角色 → 422(平台 PUT 与组织内加成员都一样)
     for role in ["owner", "superadmin"] {
@@ -925,7 +895,7 @@ async fn tenant_admin_cannot_remove_superadmin_from_org() {
 }
 
 /// 两个成员列表接口都标出「持平台角色」的成员(看原始平台角色名)和管他要的权限(`manage_permission`,按平台角色分级),
-/// 前端据此隐藏改角色 / 移出;写操作的成员响应同样带这两个字段。
+/// 前端据此隐藏改角色 / 移出;写操作的成员响应同样带这两个字段。系统所有者(隐藏账号)不在任何成员列表里。
 #[tokio::test]
 async fn member_lists_flag_platform_role_holders() {
     let (server, superadmin) = start().await;
@@ -966,7 +936,6 @@ async fn member_lists_flag_platform_role_holders() {
     };
     let expected = vec![
         (ADMIN.to_owned(), false, Value::Null),
-        (OWNER.to_owned(), true, json!("platform:superadmins")),
         ("pa1".to_owned(), true, json!("platform:roles")),
         (SUPERADMIN.to_owned(), true, json!("platform:superadmins")),
         (USER.to_owned(), false, Value::Null),

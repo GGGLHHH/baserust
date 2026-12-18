@@ -1,5 +1,11 @@
 # 生产 seed 模板(租户 + 账号)—— **复制成 `seed.prod.toml`(已被 .gitignore 挡,绝不入库),填真密码**。
 #
+# 默认建两个账号,都在默认组织兼任 admin:
+#   - owner      —— 系统所有者(最多一个);**隐藏账号**:不出现在任何列表 / 搜索 / 选择器 / 登录日志 / 统计里
+#                   (对任何人,包括它自己),后台按 id 访问它 → 404;它照常登录、用 /me 管自己。
+#   - superadmin —— 默认超管(日常管理用这个,后台看得见)。
+# 两个密码都是占位(CHANGE_ME_…):部署脚本 init.sh 会把它们替换成随机强密码;手动部署自己换掉。
+#
 # 【容器 / prod 主路径】把本文件(填好真密码后)作为 secret 挂进容器,进程启动时自动幂等建号:
 #   - 挂载:k8s secret / docker secret / volume → 容器内某路径,如 /run/secrets/seed.prod.toml
 #   - 设 env:SEED_FILE=/run/secrets/seed.prod.toml
@@ -32,17 +38,21 @@ name = "默认组织"
 [[users]]
 username = "owner"
 email = "owner@your-domain.example"
-password = "CHANGE_ME_strong_random_password" # ← 换成强随机密码
+password = "CHANGE_ME_strong_random_password" # ← 换成强随机密码(init.sh 会自动替换)
 platform_roles = ["owner"]
 # 系统所有者在默认租户兼任 admin(平台角色不自动获得租户内权限;不想让它进租户后台就删掉这行)。
 tenants = [{ slug = "default", roles = ["admin"] }]
 
-# 按需增删下面的默认账号;prod 通常只保留一个引导账号(系统所有者),超管 / 平台管理员经后台任命、再加进租户。
-# 超管也可以在这里声明(只在首次部署时生效;之后由系统所有者在后台任免):
-# [[users]]
-# username = "root"
-# password = "CHANGE_ME"
-# platform_roles = ["superadmin"]
+# 默认超管(日常管理用;系统所有者是隐藏账号,后台的账号 / 成员列表里看不到它)。和上面一样在默认组织兼任 admin。
+# 超管**只在首次部署时**由 seed 授出(库里既没有所有者也没有超管;这份模板里的所有者与超管在同一次全新部署里一起建);
+# 之后由系统所有者在后台任免 —— 撤掉 / 删掉的超管不会在重启时被加回来。不想要默认超管就删掉这一段。
+[[users]]
+username = "superadmin"
+password = "CHANGE_ME_superadmin_password" # ← 换成强随机密码(init.sh 会自动替换)
+platform_roles = ["superadmin"]
+tenants = [{ slug = "default", roles = ["admin"] }]
+
+# 按需增删下面的账号;平台管理员 / 更多超管通常经后台任命、再加进组织。
 # 平台管理员也可以在这里声明(或由超管 / 系统所有者在后台任命):
 # [[users]]
 # username = "ops-lead"

@@ -94,7 +94,8 @@ pub struct Config {
     #[serde(default)]
     pub log_format: Option<String>,
     /// idm 进程的内网地址,`IDM_INTERNAL_URL`(如 `http://idm:8080`)。**只在分进程拓扑的 app 进程用**:
-    /// 后台监控页由 app 汇总,app 经它拉 idm 的 `/internal/monitoring`。不设 = 监控页只显示本进程。
+    /// 后台监控页由 app 汇总,app 经它拉 idm 的 `/internal/monitoring`;隐藏账号(系统所有者)名单经它问 idm 的
+    /// `/internal/hidden-accounts`(`AppState.hidden_accounts`)。不设 = 监控页只显示本进程、隐藏账号名单为空(启动时 WARN)。
     #[serde(default)]
     pub idm_internal_url: Option<String>,
 

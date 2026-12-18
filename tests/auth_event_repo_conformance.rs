@@ -15,7 +15,8 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
 
 use baserust::features::auth_audit::{
-    AuthEventQuery, AuthEventRepo, AuthEventType, AuthOutcome, AuthStats, NewAuthEvent,
+    AuthEventExclusion, AuthEventQuery, AuthEventRepo, AuthEventType, AuthOutcome, AuthStats,
+    NewAuthEvent,
 };
 use baserust::kernel::pagination::{CursorAnchor, Page, PageInfo, PageParams};
 use time::{Duration, OffsetDateTime};
@@ -311,11 +312,12 @@ async fn auth_event_contract(repo: &dyn AuthEventRepo, fixture: &Fixture) -> Aut
     assert_eq!(next_after(&second_page), None, "末页不应有 next");
 
     // ── 7. 仪表盘统计 [t, t+3h) ──
+    let window = TimeRange {
+        from: fixture.t,
+        to: fixture.t + Duration::hours(3),
+    };
     let stats = repo
-        .stats(TimeRange {
-            from: fixture.t,
-            to: fixture.t + Duration::hours(3),
-        })
+        .stats(window, &AuthEventExclusion::default())
         .await
         .unwrap();
     let buckets: Vec<(i64, i64)> = stats
@@ -373,6 +375,64 @@ async fn auth_event_contract(repo: &dyn AuthEventRepo, fixture: &Fixture) -> Aut
     assert_eq!(stats.kpi.failed_count, 3);
     assert_eq!(stats.kpi.unique_ips, 2);
     assert_eq!(stats.kpi.total_delta, 0.0, "上个等长窗口为 0 → 记 0.0");
+
+    // ── 7b. 排除隐藏账号:按 user_id(user 的 e_old / e1 / e2 / e5),以及尝试的账号名不分大小写(e3 没有 user_id,
+    //        只有 identifier = ghost-…)—— 列表与统计的每个数字都同口径,只剩 other_user 的 e4 ──
+    let exclusion = AuthEventExclusion::new(
+        vec![fixture.user_id],
+        [format!("GHOST-{}", fixture.tag.to_uppercase())],
+    );
+    let query = AuthEventQuery {
+        query: Some(fixture.tag.clone()),
+        exclude: exclusion.clone(),
+        ..Default::default()
+    };
+    let listed = repo.list(&query, offset(10)).await.unwrap();
+    assert_eq!(ids(&listed), vec![id(4)]);
+    assert_eq!(total(&listed), Some(1), "total 同口径");
+    let query = AuthEventQuery {
+        user_id: Some(fixture.other_user_id),
+        exclude: exclusion.clone(),
+        ..Default::default()
+    };
+    assert_eq!(
+        ids(&repo.list(&query, offset(10)).await.unwrap()),
+        vec![id(4)]
+    );
+    let hidden_stats = repo.stats(window, &exclusion).await.unwrap();
+    let buckets: Vec<(i64, i64)> = hidden_stats
+        .activity
+        .iter()
+        .map(|b| (b.success, b.failure))
+        .collect();
+    assert_eq!(buckets, vec![(0, 0), (0, 1), (0, 0), (0, 0)]);
+    assert_eq!(
+        hidden_stats
+            .types
+            .iter()
+            .map(|c| (c.key.as_str().to_owned(), c.count))
+            .collect::<Vec<_>>(),
+        vec![("auth.admin_access_denied".to_owned(), 1)]
+    );
+    assert_eq!(
+        hidden_stats
+            .reasons
+            .iter()
+            .map(|c| (c.key.as_str().to_owned(), c.count))
+            .collect::<Vec<_>>(),
+        vec![("no_admin_perm".to_owned(), 1)]
+    );
+    assert_eq!(
+        hidden_stats
+            .top_ips
+            .iter()
+            .map(|s| (s.ip.clone(), s.failures, s.total))
+            .collect::<Vec<_>>(),
+        vec![(fixture.ip_a.to_string(), 1, 1)]
+    );
+    assert_eq!(hidden_stats.kpi.total_events, 1);
+    assert_eq!(hidden_stats.kpi.failed_count, 1);
+    assert_eq!(hidden_stats.kpi.unique_ips, 1);
 
     // ── 8. 保留期删除:删 occurred_at < t 的行(本次的 e_old;共享库里更早的残留也可能一起删) ──
     let deleted = repo.delete_older_than(fixture.t).await.unwrap();

@@ -10,8 +10,8 @@ use time::{Duration, OffsetDateTime, Time, UtcOffset};
 
 use crate::features::auth_audit::auth_event_repo::AuthEventRepo;
 use crate::features::auth_audit::model::{
-    AuthEventQuery, AuthEventRow, AuthEventType, AuthKpi, AuthStats, FailureReason, IpStat,
-    NewAuthEvent, ReasonCount, StatBucket, TypeCount,
+    AuthEventExclusion, AuthEventQuery, AuthEventRow, AuthEventType, AuthKpi, AuthStats,
+    FailureReason, IpStat, NewAuthEvent, ReasonCount, StatBucket, TypeCount,
 };
 use crate::kernel::app_error::AppError;
 use crate::kernel::pagination::{CursorAnchor, OffsetPosition, Page, PageParams};
@@ -72,7 +72,8 @@ fn matches_query(event: &NewAuthEvent, query: &AuthEventQuery, needle: Option<&s
                 .ip
                 .is_some_and(|ip| ip.to_string().to_lowercase().contains(needle))
     };
-    query.user_id.is_none_or(|u| event.user_id == Some(u))
+    !hidden(event, &query.exclude)
+        && query.user_id.is_none_or(|u| event.user_id == Some(u))
         && query
             .event_type
             .is_none_or(|t| event.event_type == t.as_str())
@@ -81,6 +82,11 @@ fn matches_query(event: &NewAuthEvent, query: &AuthEventQuery, needle: Option<&s
         && query.ip.is_none_or(|ip| event.ip == Some(ip))
         && query.from.is_none_or(|from| event.occurred_at >= from)
         && query.to.is_none_or(|to| event.occurred_at < to)
+}
+
+/// 这条事件属于隐藏账号(与 PG 的排除条件同口径)。
+fn hidden(event: &NewAuthEvent, exclude: &AuthEventExclusion) -> bool {
+    exclude.hides(event.user_id, event.identifier_attempted.as_deref())
 }
 
 /// 单个 IP 的计数累加器(`stats` 的 top_ips 用)。
@@ -173,11 +179,17 @@ impl AuthEventRepo for InMemoryAuthEventRepo {
     }
 
     /// 单测用直白聚合(非 SQL);语义镜像 `PgAuthEventRepo::stats` 的五条查询。
-    async fn stats(&self, range: TimeRange) -> Result<AuthStats, AppError> {
+    async fn stats(
+        &self,
+        range: TimeRange,
+        exclude: &AuthEventExclusion,
+    ) -> Result<AuthStats, AppError> {
         let TimeRange { from, to } = range;
-        let rows = self.rows.lock().expect("锁未中毒");
+        let all_rows = self.rows.lock().expect("锁未中毒");
+        let rows: Vec<&NewAuthEvent> = all_rows.iter().filter(|r| !hidden(r, exclude)).collect();
         let in_range: Vec<&NewAuthEvent> = rows
             .iter()
+            .copied()
             .filter(|r| r.occurred_at >= from && r.occurred_at < to)
             .collect();
 
@@ -270,6 +282,7 @@ impl AuthEventRepo for InMemoryAuthEventRepo {
         let previous_from = from - (to - from);
         let previous_in_range: Vec<&NewAuthEvent> = rows
             .iter()
+            .copied()
             .filter(|r| r.occurred_at >= previous_from && r.occurred_at < from)
             .collect();
         let previous_total = previous_in_range.len() as i64;
@@ -426,10 +439,13 @@ mod tests {
 
         // 上界取 hour1+1h(整点),覆盖 hour1 的事件,同时零填充出一个空的第 3 桶。
         let stats = repo
-            .stats(TimeRange {
-                from: hour0,
-                to: hour1 + time::Duration::hours(1),
-            })
+            .stats(
+                TimeRange {
+                    from: hour0,
+                    to: hour1 + time::Duration::hours(1),
+                },
+                &AuthEventExclusion::default(),
+            )
             .await
             .unwrap();
 
@@ -496,7 +512,10 @@ mod tests {
         let offset = time::UtcOffset::from_hms(5, 30, 0).unwrap();
         let from = (hour - time::Duration::minutes(30)).to_offset(offset);
         let to = (hour + time::Duration::hours(1)).to_offset(offset);
-        let stats = repo.stats(TimeRange { from, to }).await.unwrap();
+        let stats = repo
+            .stats(TimeRange { from, to }, &AuthEventExclusion::default())
+            .await
+            .unwrap();
 
         assert!(
             stats.activity.iter().all(|b| b.bucket_start.minute() == 0),

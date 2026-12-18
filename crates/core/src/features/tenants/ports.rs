@@ -62,12 +62,15 @@ pub struct MemberSearchPage {
 
 /// 成员列表的**只读检索端口**:读 search 的租户成员索引(按租户 RLS;已移出 / 已删账号不出现),
 /// 按 `sort` / `order` 排(默认账号创建时间倒序)。实现在请求路径上走运行时池 + 租户事务。
+/// `exclude_platform_roles`:持有其中任一**平台角色**的账号不出现(total 同口径;空 = 不排除)——
+/// 用来排除隐藏账号(service 传 `HIDDEN_PLATFORM_ROLES`)。
 #[async_trait]
 pub trait MemberSearchIndex: Send + Sync {
     async fn query(
         &self,
         tenant: TenantId,
         query: Option<&str>,
+        exclude_platform_roles: &[String],
         sort: MemberSearchSort,
         order: SortOrder,
         page: &PageParams,

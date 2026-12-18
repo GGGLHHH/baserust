@@ -20,8 +20,8 @@ use crate::http_support;
 use baserust::features::search::{AccountCreated, SearchIndexRepo};
 use baserust::kernel::tenant_id::TenantId;
 use http_support::{
-    ADMIN, Client, DEFAULT_TENANT, PASSWORD, SUPERADMIN, TestServer, USER, expect, expect_error,
-    expect_json, member_token,
+    ADMIN, Client, DEFAULT_TENANT, OWNER, PASSWORD, SUPERADMIN, TestServer, USER, expect,
+    expect_error, expect_json, member_token,
 };
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -37,6 +37,8 @@ const USERS: &str = "/api/v1/admin/auth/users";
 const REFRESH: &str = "/api/v1/public/auth/refresh";
 const SWITCH: &str = "/api/v1/frontend/auth/switch-tenant";
 const PERMS_ME: &str = "/api/v1/frontend/permissions/me";
+const FRONT_ME: &str = "/api/v1/frontend/auth/me";
+const MY_TENANTS: &str = "/api/v1/frontend/auth/tenants";
 
 // ───────────────────────────── 帮手 ─────────────────────────────
 
@@ -284,10 +286,7 @@ async fn platform_admin_manages_any_tenant_members() {
         StatusCode::OK,
     )
     .await;
-    assert_eq!(
-        member_names(&members),
-        vec!["admin", "owner", "superadmin", "user"]
-    );
+    assert_eq!(member_names(&members), vec!["admin", "superadmin", "user"]);
 
     // 移出;再移 → 404
     expect(
@@ -453,10 +452,7 @@ async fn tenant_admin_adds_member_by_username() {
 
     let admin = server.login_admin(ADMIN, PASSWORD).await;
     let before = expect_json(admin.get(MEMBERS).await, StatusCode::OK).await;
-    assert_eq!(
-        member_names(&before),
-        vec!["admin", "owner", "superadmin", "user"]
-    );
+    assert_eq!(member_names(&before), vec!["admin", "superadmin", "user"]);
     assert_eq!(member_row(&before, "user")["roles"], json!(["user"]));
 
     // 邮箱不算用户名:精确匹配用户名才行
@@ -510,7 +506,7 @@ async fn tenant_admin_adds_member_by_username() {
     let after = expect_json(admin.get(MEMBERS).await, StatusCode::OK).await;
     assert_eq!(
         member_names(&after),
-        vec!["admin", "carol", "owner", "superadmin", "user"]
+        vec!["admin", "carol", "superadmin", "user"]
     );
 
     // carol 登录直接进默认租户,角色 user
@@ -587,10 +583,7 @@ async fn unknown_username_is_404() {
     .await;
     // 没有因此多出账号 / 成员
     let members = expect_json(admin.get(MEMBERS).await, StatusCode::OK).await;
-    assert_eq!(
-        member_names(&members),
-        vec!["admin", "owner", "superadmin", "user"]
-    );
+    assert_eq!(member_names(&members), vec!["admin", "superadmin", "user"]);
     let superadmin = server.login_admin(SUPERADMIN, PASSWORD).await;
     let users = expect_json(
         superadmin.get(&format!("{USERS}?username=nobody")).await,
@@ -930,4 +923,167 @@ async fn member_list_sort_by_added_at_over_projection() {
         "validation",
     )
     .await;
+}
+
+/// **系统所有者是隐藏账号**:两个成员列表都不含它(total 跟着对),对任何调用者(组织管理员、超管、它自己)都一样;
+/// 按成员 user_id 的接口(组织内改角色 / 移出、平台 PUT / 移出,包括把它加进它不在的组织)→ 404,在任何写之前;
+/// 按用户名加它 → 和查不到一样 404 `account_not_found`(它本来就在默认组织,不隐藏时会是 409)。它自己照常登录、
+/// 仍在默认组织。
+#[tokio::test]
+async fn hidden_owner_absent_from_member_lists_and_404_by_id() {
+    let server = TestServer::start().await;
+    let owner = server.login_admin(OWNER, PASSWORD).await;
+    let superadmin = server.login_admin(SUPERADMIN, PASSWORD).await;
+    let admin = server.login_admin(ADMIN, PASSWORD).await;
+    let me = expect_json(owner.get(FRONT_ME).await, StatusCode::OK).await;
+    let owner_id: Uuid = me["id"].as_str().unwrap().parse().unwrap();
+    let acme = create_tenant(&superadmin, "acme", "Acme").await;
+
+    let tenant_members = format!("{TENANTS}/{DEFAULT_TENANT}/members");
+    for (who, client, path) in [
+        ("组织管理员", &admin, MEMBERS),
+        ("所有者自己", &owner, MEMBERS),
+        ("超管", &superadmin, tenant_members.as_str()),
+        ("所有者自己", &owner, tenant_members.as_str()),
+    ] {
+        let page = expect_json(client.get(path).await, StatusCode::OK).await;
+        assert_eq!(
+            member_names(&page),
+            vec!["admin", "superadmin", "user"],
+            "{who} {path}"
+        );
+        assert_eq!(page["page_info"]["total"], 3, "{who} {path}: {page}");
+        let first = expect_json(
+            client.get(&format!("{path}?size=1&page=3")).await,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(first["page_info"]["total_pages"], 3, "{first}");
+        let cursor = expect_json(
+            client.get(&format!("{path}?cursor=&size=10")).await,
+            StatusCode::OK,
+        )
+        .await;
+        assert!(
+            !member_names(&cursor).contains(&OWNER.to_owned()),
+            "{cursor}"
+        );
+    }
+
+    for client in [&admin, &owner] {
+        expect_error(
+            client
+                .put_json(
+                    &format!("{MEMBERS}/{owner_id}/roles"),
+                    &json!({ "roles": ["user"] }),
+                )
+                .await,
+            StatusCode::NOT_FOUND,
+            "not_found",
+        )
+        .await;
+        expect_error(
+            client.delete(&format!("{MEMBERS}/{owner_id}")).await,
+            StatusCode::NOT_FOUND,
+            "not_found",
+        )
+        .await;
+        for username in [OWNER, " owner "] {
+            expect_error(
+                client
+                    .post_json(MEMBERS, &json!({ "username": username, "roles": ["user"] }))
+                    .await,
+                StatusCode::NOT_FOUND,
+                "account_not_found",
+            )
+            .await;
+        }
+    }
+    for client in [&superadmin, &owner] {
+        for tenant in [DEFAULT_TENANT, acme] {
+            expect_error(
+                client
+                    .put_json(
+                        &member_path(tenant, owner_id),
+                        &json!({ "roles": ["admin"] }),
+                    )
+                    .await,
+                StatusCode::NOT_FOUND,
+                "not_found",
+            )
+            .await;
+            expect_error(
+                client.delete(&member_path(tenant, owner_id)).await,
+                StatusCode::NOT_FOUND,
+                "not_found",
+            )
+            .await;
+        }
+    }
+
+    // 一个写都没发生:还在默认组织(admin),没进 acme;照常登录
+    let again = server.login(OWNER, PASSWORD).await;
+    let tenants = expect_json(again.get(MY_TENANTS).await, StatusCode::OK).await;
+    let mine = tenants
+        .as_array()
+        .unwrap_or_else(|| panic!("我的组织应是数组: {tenants}"));
+    assert_eq!(mine.len(), 1, "{tenants}");
+    assert_eq!(mine[0]["id"], DEFAULT_TENANT.to_string());
+    assert_eq!(mine[0]["roles"], json!(["admin"]));
+}
+
+/// 接了 search 投影(租户成员索引):持 owner 平台角色的成员在查询里排除(看账号目录的平台角色),total 同口径。
+#[tokio::test]
+async fn member_list_over_projection_hides_owner() {
+    let (server, index) = TestServer::start_with_search_index().await;
+    let tenant = TenantId::try_new(DEFAULT_TENANT).unwrap();
+    let created_at = OffsetDateTime::from_unix_timestamp(1_767_225_600).unwrap();
+    for (sequence, (username, roles)) in [
+        ("boss-owner", vec!["owner".to_owned()]),
+        ("boss-super", vec!["superadmin".to_owned()]),
+        ("boss-plain", Vec::new()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = Uuid::now_v7();
+        index
+            .apply_user_created(
+                AccountCreated {
+                    user_id: id,
+                    username,
+                    email: None,
+                    email_verified: false,
+                    roles: &roles,
+                    created_at: created_at + TimeDuration::minutes(sequence as i64),
+                },
+                1,
+            )
+            .await
+            .unwrap();
+        index
+            .apply_member_added(tenant, id, "active", &["admin".to_owned()], created_at, 2)
+            .await
+            .unwrap();
+    }
+    let admin = server.login_admin(ADMIN, PASSWORD).await;
+    for query in [
+        "",
+        "?q=boss",
+        "?sort_by=added_at&order=asc",
+        "?cursor=&size=10",
+    ] {
+        let page = expect_json(
+            admin.get(&format!("{MEMBERS}{query}")).await,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(
+            member_names(&page),
+            vec!["boss-plain", "boss-super"],
+            "{query}: {page}"
+        );
+    }
+    let page = expect_json(admin.get(MEMBERS).await, StatusCode::OK).await;
+    assert_eq!(page["page_info"]["total"], 2);
 }

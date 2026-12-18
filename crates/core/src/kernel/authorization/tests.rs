@@ -697,3 +697,27 @@ fn require_all_and_any_combinators() {
             .is_ok()
     );
 }
+
+/// 隐藏角色目前只有系统所有者,而且是平台角色(租户角色上谈不上「隐藏账号」)。判定看**原始**角色名:
+/// 持 owner(不论是否兼任别的角色)→ 隐藏;只持超管 / 平台管理员 / 闭集外名字 / 空 → 不隐藏;大小写不同的名字不算
+/// (角色名是机器码)。`hidden_role_names` 与常量同源。
+#[test]
+fn hidden_accounts_are_owner_holders() {
+    assert_eq!(HIDDEN_PLATFORM_ROLES, [RoleName::Owner]);
+    assert!(
+        HIDDEN_PLATFORM_ROLES
+            .iter()
+            .all(|role| role.scope() == RoleScope::Platform)
+    );
+    assert_eq!(hidden_role_names(), vec!["owner".to_owned()]);
+    let names = |values: &[&str]| -> Vec<String> { values.iter().map(|v| v.to_string()).collect() };
+    assert!(is_hidden_account(&names(&["owner"])));
+    assert!(is_hidden_account(&names(&["superadmin", "owner"])));
+    assert!(!is_hidden_account(&names(&[])));
+    assert!(!is_hidden_account(&names(&[
+        "superadmin",
+        "platform_admin"
+    ])));
+    assert!(!is_hidden_account(&names(&["editor", "admin"])));
+    assert!(!is_hidden_account(&names(&["Owner", "OWNER"])));
+}

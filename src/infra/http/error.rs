@@ -46,6 +46,7 @@ impl HttpErrorExt for AppError {
             AppError::BadRequest(_) => StatusCode::BAD_REQUEST,
             AppError::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             AppError::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+            AppError::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
             AppError::Unauthorized | AppError::InvalidCredentials => StatusCode::UNAUTHORIZED,
             AppError::Conflict(_) => StatusCode::CONFLICT,
             AppError::Forbidden | AppError::TenantRequired => StatusCode::FORBIDDEN,
@@ -63,6 +64,7 @@ impl HttpErrorExt for AppError {
             AppError::BadRequest(_) => ErrorCode::BadRequest,
             AppError::PayloadTooLarge => ErrorCode::PayloadTooLarge,
             AppError::RateLimited => ErrorCode::RateLimited,
+            AppError::Unavailable => ErrorCode::Unavailable,
             AppError::Unauthorized => ErrorCode::Unauthorized,
             AppError::InvalidCredentials => ErrorCode::InvalidCredentials,
             AppError::Conflict(_) => ErrorCode::Conflict,
@@ -83,6 +85,7 @@ impl HttpErrorExt for AppError {
             AppError::BadRequest(_) => "Malformed request".to_owned(),
             AppError::PayloadTooLarge => "Payload too large".to_owned(),
             AppError::RateLimited => "Too many requests, please try again later".to_owned(),
+            AppError::Unavailable => "Service temporarily unavailable".to_owned(),
             AppError::Unauthorized | AppError::InvalidCredentials => {
                 "Authentication failed".to_owned()
             }
@@ -122,6 +125,7 @@ impl HttpErrorExt for AppError {
             | AppError::AccountNotFound
             | AppError::PayloadTooLarge
             | AppError::RateLimited
+            | AppError::Unavailable
             | AppError::Unauthorized
             | AppError::InvalidCredentials
             | AppError::Conflict(_)
@@ -152,7 +156,7 @@ pub enum ErrorCode {
     /// 404:按用户名找不到账号(租户管理员按用户名加成员时)。与 `not_found` 分开,前端据此提示「账号不存在」。
     AccountNotFound,
     Internal,
-    /// 503:服务暂时过载(数据库连接池满了,等不到连接)。稍后重试即可,不是请求本身的问题。
+    /// 503:服务暂时过载(数据库连接池满了,等不到连接)或依赖的内部服务暂不可用。稍后重试即可,不是请求本身的问题。
     Unavailable,
     /// 仅 router 全局超时兜底路径产出(绕过 AppError)。
     Timeout,

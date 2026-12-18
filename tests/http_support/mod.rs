@@ -26,7 +26,7 @@ use std::time::Duration;
 use tokio::net::TcpListener as TokioTcpListener;
 use tokio::time;
 
-use baserust::app::adapters::{MemberSearchAdapter, SearchIndexAdapter};
+use baserust::app::adapters::{IdmHiddenAccounts, MemberSearchAdapter, SearchIndexAdapter};
 use baserust::app::{AppState, Mount};
 use baserust::features::auth::{AppTokenSigner, ScopedTenant};
 use baserust::features::auth_audit::{AuthAuditService, AuthEventBus, InMemoryAuthEventRepo};
@@ -175,9 +175,13 @@ impl TestServer {
             .await
             .expect("内存模式装配")
             .state;
-        // 内存模式不装审计后端(它读 search 库)→ 换内存实现,让审计端点也能黑盒覆盖。
+        // 内存模式不装审计后端(它读 search 库)→ 换内存实现,让审计端点也能黑盒覆盖。隐藏账号(系统所有者)
+        // 的名单和生产一样由 idm 实现给(读本服务的内存 idm),登录日志据此排除它的事件。
         let auth_events = Arc::new(InMemoryAuthEventRepo::new());
-        state.auth_audit = Some(AuthAuditService::new(auth_events.clone()));
+        state.auth_audit = Some(AuthAuditService::new(
+            auth_events.clone(),
+            Arc::new(IdmHiddenAccounts::new(state.user_admin.clone())),
+        ));
         let auth_bus = AuthEventBus::new();
         state.auth_events_bus = Some(auth_bus.clone());
         customize(&mut state);

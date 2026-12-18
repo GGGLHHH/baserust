@@ -4,17 +4,21 @@
 
 mod app_outbox_source;
 mod content_avatar_probe;
+mod idm_hidden_accounts;
 mod idm_outbox_source;
 mod in_process_profile_directory;
 mod in_process_user_directory;
 mod member_search_adapter;
 mod profile_display_names;
+mod remote_hidden_accounts;
 mod search_index_adapter;
 
 pub use content_avatar_probe::ContentAvatarProbe;
+pub use idm_hidden_accounts::IdmHiddenAccounts;
 pub use idm_outbox_source::IdmOutboxSource;
 pub use in_process_profile_directory::InProcessProfileDirectory;
 pub use in_process_user_directory::InProcessUserDirectory;
 pub use member_search_adapter::MemberSearchAdapter;
 pub use profile_display_names::ProfileDisplayNames;
+pub use remote_hidden_accounts::{RemoteHiddenAccounts, RemoteTiming};
 pub use search_index_adapter::SearchIndexAdapter;

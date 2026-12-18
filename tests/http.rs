@@ -11,6 +11,7 @@ mod http_auth;
 mod http_auth_audit;
 mod http_auth_phone;
 mod http_content;
+mod http_hidden_accounts;
 mod http_monitoring;
 mod http_ops;
 mod http_platform;

@@ -74,6 +74,7 @@ Doc `security` is **injected from `operation_permissions`** after `split_for_par
   - 成员视图带 `manage_permission`(管他额外要的权限,同一个函数算;批量按角色名查持有者,不逐个查)和兼容字段 `holds_platform_role`,前端据此隐藏按钮。
   - app 进程的 `PUT /profiles/{id}` 查不到目标角色,改别人一律要最高一级 `platform:superadmins`(登记在 `CONDITIONAL_PERMISSIONS`);平台管理员 / 超管改别人的资料走后台接口(那里按目标分级)。
   - 这道闸看目标数据,是 handler 里的条件闸,**不进 `operation_permissions` / OpenAPI security**(文档只在 403 描述里写)。前端按 `/permissions/me` 的权限点判断(账号看 `roles` 分级,成员看 `manage_permission`),后端兜底 403。
+- **系统所有者是隐藏账号**(`HIDDEN_PLATFORM_ROLES`):不是权限问题,是可见性 —— 任何列表 / 搜索 / 选择器 / 登录日志 / 统计都不含它(对任何调用者,包括它自己),后台按 id 动它 → **404**(先于防接管闸与任何写,不是 403)。新接口照做:search 投影查询传 `exclude_platform_roles`、idm 列表把隐藏角色加进 `roles_none`、按 id 先 `reject_hidden`;别的进程 / 派生模块用 `AppState.hidden_accounts`。`raw_role_names` / 防接管闸看的原始角色名**不**隐藏它(闸要靠它认出 owner)。
 - 平台权限**不穿透**组织数据:平台管理员要看某组织的业务数据,仍得先成为该组织成员(作用域规则不变)。
 
 ## 多权限(AND / OR)

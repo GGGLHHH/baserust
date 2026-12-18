@@ -10,13 +10,15 @@ use axum::response::Response;
 use super::logs;
 use super::monitor::{self, RequestOutcome, UNMATCHED_ROUTE};
 
-/// 不计入请求统计的路径:探针 / 指标抓取 / 监控页自己的轮询(否则监控页开着就成了流量主力)。
-const UNTRACKED_PATHS: [&str; 5] = [
+/// 不计入请求统计的路径:探针 / 指标抓取 / 监控页自己的轮询(否则监控页开着就成了流量主力)/
+/// app 进程问 idm 的内部端点(隐藏账号名单,app 侧带缓存,同属进程间的内部调用)。
+const UNTRACKED_PATHS: [&str; 6] = [
     "/health",
     "/livez",
     "/readyz",
     "/metrics",
     "/internal/monitoring",
+    "/internal/hidden-accounts",
 ];
 /// 监控接口自己(实时 / 历史 / 日志)也不计入。
 const UNTRACKED_PREFIX: &str = "/api/v1/admin/monitoring";

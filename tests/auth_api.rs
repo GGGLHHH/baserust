@@ -13,6 +13,7 @@ use baserust::features::users::{StaticProfileDirectory, UserAdminService};
 use baserust::features::widget::{EventBus, MemoryEventBus};
 use baserust::infra::config::Config;
 use baserust::kernel::authorization::Policy;
+use baserust::kernel::static_hidden_accounts::StaticHiddenAccounts;
 use idm::{InMemoryMemberRepo, InMemoryTenantRepo};
 use std::sync::Arc;
 
@@ -72,6 +73,7 @@ fn test_app() -> Router {
             Arc::new(DevSmsSender),
             CodeVerification::AnySixDigits,
         )),
+        hidden_accounts: Arc::new(StaticHiddenAccounts::new_empty()),
         probes: Default::default(),
         monitoring: Default::default(),
         cookie_secure: false,

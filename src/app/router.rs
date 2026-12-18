@@ -34,7 +34,7 @@ use utoipa::OpenApi;
 use utoipa::openapi::OpenApi as OpenApiSpec;
 use utoipa_axum::router::OpenApiRouter;
 
-use crate::app::{AppState, client_errors, monitoring};
+use crate::app::{AppState, client_errors, hidden_accounts, monitoring};
 use crate::features::{auth, auth_audit, content, ops, profile, tenants, users, widget};
 use crate::health;
 use crate::infra::client_context::{self, TrustedHops};
@@ -129,9 +129,11 @@ pub fn build_router(state: AppState, config: &Config, mount: Mount) -> Router {
     let (router, mut api) = api_router.split_for_parts();
     // per-operation security 由单一来源表注入(必须 split 后做,modifier 跑时 paths 还空)。
     openapi::inject_operation_security(&mut api);
-    // 纯 idm 进程:给 app 汇总监控用的内部端点(不进 OpenAPI;nginx 不转发 /internal,外部到不了)。
+    // 纯 idm 进程:给 app 用的内部端点 —— 汇总监控、隐藏账号名单(不进 OpenAPI、不鉴权;nginx 不转发 /internal,外部到不了)。
     let router = if matches!(mount, Mount::Idm) {
-        router.merge(monitoring::internal_router())
+        router
+            .merge(monitoring::internal_router())
+            .merge(hidden_accounts::internal_router())
     } else {
         router
     };
@@ -448,12 +450,13 @@ fn rate_limit_response(error: GovernorError) -> Response {
 }
 
 /// 探针 / 抓取路径:不建 span(编排健康检查每 10s、指标抓取每 15s,记下来只是噪音)。
-const QUIET_PATHS: [&str; 5] = [
+const QUIET_PATHS: [&str; 6] = [
     "/health",
     "/livez",
     "/readyz",
     "/metrics",
     "/internal/monitoring",
+    hidden_accounts::HIDDEN_ACCOUNTS_PATH,
 ];
 
 /// 给每个请求建带 method/path/route/request_id 的 tracing span,日志即可按 request_id 关联。

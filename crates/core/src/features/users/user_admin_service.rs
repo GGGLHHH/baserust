@@ -8,7 +8,7 @@ use anyhow::Context;
 use garde::Validate;
 use idm::{
     ListPage, NewUser, PasswordHasher, RoleRepo, RoleScope, SessionRepo, SortDirection, User,
-    UserListFilter, UserRepo,
+    UserListFilter, UserListRow, UserRepo, UserSortBy,
 };
 use tokio::task;
 use uuid::Uuid;
@@ -18,7 +18,9 @@ use super::model::{
 };
 use super::ports::{ProfileDirectory, UserSearchFilter, UserSearchIndex};
 use crate::kernel::app_error::AppError;
-use crate::kernel::authorization::RoleName;
+use crate::kernel::authorization::{
+    HIDDEN_PLATFORM_ROLES, RoleName, hidden_role_names, is_hidden_account,
+};
 use crate::kernel::pagination::{CursorAnchor, OffsetPosition, Page, PageParams};
 use crate::kernel::sort_order::SortOrder;
 
@@ -41,7 +43,44 @@ fn platform_roles(names: Vec<String>) -> Vec<RoleName> {
         .collect()
 }
 
+/// 隐藏账号([`HIDDEN_PLATFORM_ROLES`],系统所有者)不进账号列表:正选角色里的隐藏角色去掉,反选里恒加上。
+/// 正选原本不空、去掉隐藏角色后空了(只按 owner 筛)→ `None`:结果必为空页,不用查。
+fn visible_filter(filter: &ListUsers) -> Option<ListUsers> {
+    let mut visible = filter.clone();
+    visible
+        .role
+        .retain(|role| !HIDDEN_PLATFORM_ROLES.contains(role));
+    if visible.role.is_empty() && !filter.role.is_empty() {
+        return None;
+    }
+    for hidden in HIDDEN_PLATFORM_ROLES {
+        if !visible.role_not.contains(&hidden) {
+            visible.role_not.push(hidden);
+        }
+    }
+    Some(visible)
+}
+
+/// 一定为空的一页(形状跟着分页模式走:offset 要总数时 total = 0)。
+fn empty_page<T>(page: PageParams) -> Page<T> {
+    match page {
+        PageParams::Offset {
+            page,
+            size,
+            with_total,
+        } => Page::new_with_offset(
+            Vec::new(),
+            OffsetPosition { page, size },
+            with_total.then_some(0),
+        ),
+        PageParams::Cursor { limit, .. } => Page::new_with_cursor(Vec::new(), limit, None),
+    }
+}
+
 /// 后台账号管理用例(平台级:列表 / 建号 / 改信息 / 删号 / 授平台角色 / 重置密码)。`Clone` 廉价(只 clone `Arc`)。
+///
+/// **隐藏账号**(持 [`HIDDEN_PLATFORM_ROLES`] 的,即系统所有者)对这里的每个用例都不存在:列表里没有它,按 id 的
+/// 详情 / 改 / 删 / 设角色 / 重置密码 → 404(在任何写之前判定),对任何调用者(包括它自己)都一样。它改自己走 `/me`。
 #[derive(Clone)]
 pub struct UserAdminService {
     users: Arc<dyn UserRepo>,
@@ -84,6 +123,11 @@ impl UserAdminService {
         filter: &ListUsers,
         page: PageParams,
     ) -> Result<Page<AdminUserView>, AppError> {
+        // 隐藏账号永不出现(两条路都在查询里排除,total 跟着对)。
+        let Some(visible) = visible_filter(filter) else {
+            return Ok(empty_page(page));
+        };
+        let filter = &visible;
         match &self.search {
             Some(search) => {
                 self.list_via_projection(search.as_ref(), filter, page)
@@ -273,11 +317,57 @@ impl UserAdminService {
         self.enrich_view(user, role_names).await
     }
 
-    /// 详情。不存在/软删 → 404。
+    /// 详情。不存在/软删/隐藏账号 → 404。
     pub async fn get(&self, id: Uuid) -> Result<AdminUserView, AppError> {
         let user = self.users.find_by_id(id).await?;
         let roles = self.roles.roles_for_user(id).await?;
+        if is_hidden_account(&roles) {
+            return Err(AppError::NotFound);
+        }
         self.enrich_view(user, roles).await
+    }
+
+    /// 目标是隐藏账号(持 [`HIDDEN_PLATFORM_ROLES`])→ 404(`NotFound`,和不存在一样);其余(含不存在的 id)放行。
+    /// 后台按 id 动账号的接口(账号、资料、成员、防接管闸)在任何写之前调它。
+    pub async fn reject_hidden(&self, id: Uuid) -> Result<(), AppError> {
+        if is_hidden_account(&self.roles.roles_for_user(id).await?) {
+            Err(AppError::NotFound)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// 全部存活的隐藏账号(按隐藏角色名列 idm 账号;系统所有者最多一个,所以通常 0 或 1 个)。
+    /// 给别的模块排除它们用(登录日志按 id / 用户名排除,经组合根的适配器取)。
+    pub async fn hidden_accounts(&self) -> Result<Vec<UserListRow>, AppError> {
+        const BATCH: u64 = 200;
+        let filter = UserListFilter {
+            roles_any: hidden_role_names(),
+            ..Default::default()
+        };
+        let mut accounts = Vec::new();
+        let mut offset = 0;
+        loop {
+            let page = self
+                .users
+                .list(
+                    &filter,
+                    UserSortBy::CreatedAt,
+                    SortDirection::Ascending,
+                    &ListPage::Offset {
+                        offset,
+                        limit: BATCH,
+                        with_total: false,
+                    },
+                )
+                .await?;
+            let fetched = page.rows.len() as u64;
+            accounts.extend(page.rows);
+            if fetched < BATCH {
+                return Ok(accounts);
+            }
+            offset += BATCH;
+        }
     }
 
     /// 改身份(PUT 全量)。
@@ -288,6 +378,7 @@ impl UserAdminService {
         by: Option<&str>,
     ) -> Result<AdminUserView, AppError> {
         request.validate()?;
+        self.reject_hidden(id).await?;
         let user = self
             .users
             .update(id, &request.username, request.email.as_deref(), by)
@@ -298,6 +389,7 @@ impl UserAdminService {
 
     /// 软删 + best-effort 撤会话(失败仅 warn,不阻断:用户已删,refresh 下次必失败)。
     pub async fn delete(&self, id: Uuid, by: Option<&str>) -> Result<(), AppError> {
+        self.reject_hidden(id).await?;
         self.users.soft_delete(id, by).await?;
         if let Err(error) = self.sessions.revoke_all(id, None).await {
             tracing::warn!(error = %error, user_id = %id, "软删后撤销会话失败(best-effort,不阻断)");
@@ -317,6 +409,7 @@ impl UserAdminService {
         // 先确认用户存在(不存在/软删 → 404):否则空 roles 会对幽灵/软删用户做空替换 +
         // 发 outbox 事件,却仍在末尾 get() 才报 404(幽灵事件 + 清掉软删用户的角色行)。
         self.users.find_by_id(id).await?;
+        self.reject_hidden(id).await?;
         // 校验 id 都存在(未知 → 422),再原子替换。get() 会重取名字组装视图。
         let new_names = self.role_names_by_ids(&request.roles).await?;
         // 读改写防丢:闭集外存量角色在读模型/目录里都不可见(parse_lossy 跳过),按所见全量
@@ -367,6 +460,7 @@ impl UserAdminService {
         // update_password 不自校验存在(不查 rows_affected / deleted_at),不守则内存↔PG 分叉:PG 会对
         // 幽灵/软删用户返 204 并改写其 password_hash,违背文档的 404 契约。
         self.users.find_by_id(id).await?;
+        self.reject_hidden(id).await?;
         let hash = self.hash_password(request.new_password).await?;
         self.users.update_password(id, &hash).await?;
         // 撤会话 fail-closed(区别于 delete 的 best-effort):refresh 路径不验密码,撤失败=旧 refresh
@@ -392,6 +486,9 @@ impl UserAdminService {
     /// `editor`)确实持有真权限。拿 lossy 名喂提权闸 = 目标只持闭集外高权角色时闸空过,
     /// 中间管理员照样能改它密码再登入 —— 正是 `role_names_by_ids` 上面那段注释说的
     /// "守卫与落库看不同目录 → 提权闸失明",只不过换到了目标侧。
+    ///
+    /// **不**隐藏系统所有者:这是给闸用的原始事实(防接管闸、`DELETE /me` 的「所有者不能注销自己」都靠它看出 owner)。
+    /// 后台按 id 的接口要对隐藏账号 404,在调它之前先 [`Self::reject_hidden`]。
     pub async fn raw_role_names(&self, id: Uuid) -> Result<Vec<String>, AppError> {
         self.users.find_by_id(id).await?; // 保持 404 契约(不存在/软删)
         Ok(self.roles.roles_for_user(id).await?)

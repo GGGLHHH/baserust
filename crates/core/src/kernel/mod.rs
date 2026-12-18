@@ -8,7 +8,9 @@
 pub mod app_error;
 pub mod audit;
 pub mod authorization;
+pub mod hidden_accounts;
 pub mod pagination;
 pub mod sort_order;
+pub mod static_hidden_accounts;
 pub mod tenant_id;
 pub mod time_range;

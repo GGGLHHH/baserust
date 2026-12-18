@@ -5691,7 +5691,7 @@ expression: spec
                 }
               }
             },
-            "description": "不存在 / 已软删"
+            "description": "不存在 / 已软删 / 隐藏账号(系统所有者)"
           }
         },
         "security": [
@@ -5951,7 +5951,7 @@ expression: spec
                 }
               }
             },
-            "description": "审计后端未接线(无 search 投影库)"
+            "description": "审计后端未接线(无 search 投影库)/ 目标是隐藏账号(系统所有者)"
           },
           "422": {
             "content": {
@@ -6053,6 +6053,16 @@ expression: spec
               }
             },
             "description": "无 users:admin 权限 / 目标持平台角色而无对应的 platform:roles / platform:superadmins"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "隐藏账号(系统所有者)"
           },
           "413": {
             "content": {
@@ -6225,7 +6235,7 @@ expression: spec
                 }
               }
             },
-            "description": "资料未建"
+            "description": "资料未建 / 隐藏账号(系统所有者)"
           }
         },
         "security": [
@@ -6294,6 +6304,16 @@ expression: spec
               }
             },
             "description": "无 users:admin 权限 / 目标持平台角色而无对应的 platform:roles / platform:superadmins"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "隐藏账号(系统所有者)"
           },
           "422": {
             "content": {

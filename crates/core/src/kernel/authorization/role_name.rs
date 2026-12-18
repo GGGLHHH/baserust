@@ -1,5 +1,6 @@
 //! 角色名 [`RoleName`]:封闭枚举;以及 owner 独占 / superadmin 才有的权限 [`OWNER_ONLY`] / [`SUPERADMIN_ONLY`]、
-//! 平台角色判定 [`holds_platform_role`] 与防接管分级 [`platform_authority_required`]。
+//! 平台角色判定 [`holds_platform_role`] 与防接管分级 [`platform_authority_required`]、
+//! 隐藏角色 [`HIDDEN_PLATFORM_ROLES`] 与隐藏账号判定 [`is_hidden_account`]。
 //! 模块总览见上一级 [`crate::kernel::authorization`]。
 
 use std::collections::HashSet;
@@ -128,6 +129,33 @@ pub const OWNER_ONLY: [Permission; 3] = [
 
 /// superadmin(及 owner)才有的平台级权限:平台管理员默认不给(认证审计、平台角色管理)。
 pub const SUPERADMIN_ONLY: [Permission; 2] = [Permission::AuditRead, Permission::PlatformRoles];
+
+/// **隐藏的平台角色**:持有它的账号(**隐藏账号**)和这个角色本身,不出现在任何列表 / 搜索 / 选择器 / 登录日志 / 统计里,
+/// 对任何调用者都一样(包括隐藏账号自己);后台按 id 访问隐藏账号 → 404(和不存在一样)。隐藏账号照常登录、
+/// 用 `/me` 类的本人接口(前端靠 `/me` 的 roles 判断能否进后台)。目前只有系统所有者:全系统最多一个、只由 seed 声明,
+/// 不该被任何人在后台看到、选中或动到。
+pub const HIDDEN_PLATFORM_ROLES: [RoleName; 1] = [RoleName::Owner];
+
+/// 这组**原始**角色名(`user_roles` 原样,未经闭集过滤)里有没有 [`HIDDEN_PLATFORM_ROLES`] —— 有就是隐藏账号。
+/// 按 wire 串精确比较(角色名是机器码,不做大小写折叠)。
+#[must_use]
+pub fn is_hidden_account(raw_role_names: &[String]) -> bool {
+    raw_role_names.iter().any(|name| {
+        HIDDEN_PLATFORM_ROLES
+            .iter()
+            .any(|hidden| hidden.as_str() == name)
+    })
+}
+
+/// [`HIDDEN_PLATFORM_ROLES`] 的 wire 串(喂给按角色**名**过滤的 idm 列表 / search 投影查询:`roles_none`、
+/// `roles_any`、`exclude_platform_roles`)。
+#[must_use]
+pub fn hidden_role_names() -> Vec<String> {
+    HIDDEN_PLATFORM_ROLES
+        .iter()
+        .map(|role| role.as_str().to_owned())
+        .collect()
+}
 
 /// 这组**原始**平台角色名(`user_roles` 原样,未经闭集过滤)里有没有平台角色 —— 防接管闸用它判断目标账号。
 /// 闭集内按 [`RoleName::scope`];**闭集外的名字一律算平台角色**(fail-closed:`user_roles` 里本就只该有平台角色,

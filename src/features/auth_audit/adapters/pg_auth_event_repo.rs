@@ -6,7 +6,9 @@
 //! 租户级登录日志用。
 
 use async_trait::async_trait;
-use sea_query::{Expr, ExprTrait, Iden, Order, PostgresQueryBuilder, Query, SelectStatement};
+use sea_query::{
+    ArrayType, Expr, ExprTrait, Iden, Order, PostgresQueryBuilder, Query, SelectStatement, Value,
+};
 use sea_query_sqlx::SqlxBinder;
 use sqlx::{AssertSqlSafe, FromRow, PgPool};
 use time::OffsetDateTime;
@@ -14,8 +16,8 @@ use uuid::Uuid;
 
 use crate::features::auth_audit::auth_event_repo::AuthEventRepo;
 use crate::features::auth_audit::model::{
-    AuthEventQuery, AuthEventRow, AuthEventType, AuthKpi, AuthStats, FailureReason, IpStat,
-    NewAuthEvent, ReasonCount, StatBucket, TypeCount,
+    AuthEventExclusion, AuthEventQuery, AuthEventRow, AuthEventType, AuthKpi, AuthStats,
+    FailureReason, IpStat, NewAuthEvent, ReasonCount, StatBucket, TypeCount,
 };
 use crate::kernel::app_error::AppError;
 use crate::kernel::pagination::{CursorAnchor, OffsetPosition, Page, PageParams};
@@ -114,7 +116,35 @@ fn ilike_contains(term: &str) -> String {
     format!("%{escaped}%")
 }
 
+/// 隐藏账号的排除条件(列表与统计同口径,内存实现 `AuthEventExclusion::hides` 镜像它):
+/// `(user_id IS NULL OR user_id <> ALL($ids))` —— 不能写 `NOT (user_id = ANY(..))`,user_id 为空时那会是 NULL,把
+/// 没有 user_id 的行(登录失败)也滤掉;`(identifier_attempted IS NULL OR lower(identifier_attempted) <> ALL($names))`
+/// (`names` 已小写)。`$ids` 以文本数组绑定再 `::uuid[]`。返回 SQL 片段(`$n` 从 `first` 起)与要绑定的两个数组。
+fn exclusion_sql(exclude: &AuthEventExclusion, first: usize) -> (String, Vec<String>, Vec<String>) {
+    let ids: Vec<String> = exclude.user_ids.iter().map(Uuid::to_string).collect();
+    let sql = format!(
+        "(user_id IS NULL OR user_id <> ALL(${first}::uuid[])) AND (identifier_attempted IS NULL OR lower(identifier_attempted) <> ALL(${}::text[]))",
+        first + 1
+    );
+    (sql, ids, exclude.identifiers.clone())
+}
+
+/// 文本数组参数值(sea-query 的 `postgres-array`)。
+fn text_array(values: Vec<String>) -> Value {
+    Value::Array(
+        ArrayType::String,
+        Some(Box::new(values.into_iter().map(Value::from).collect())),
+    )
+}
+
 fn apply_filters(query: &mut SelectStatement, filter: &AuthEventQuery) {
+    if !filter.exclude.is_empty() {
+        let (sql, ids, identifiers) = exclusion_sql(&filter.exclude, 1);
+        query.and_where(Expr::cust_with_values(
+            sql,
+            [text_array(ids), text_array(identifiers)],
+        ));
+    }
     if let Some(user_id) = filter.user_id {
         query.and_where(Expr::col(AuthEvent::UserId).eq(user_id));
     }
@@ -275,21 +305,30 @@ impl AuthEventRepo for PgAuthEventRepo {
 
     // 五条固定聚合查询,行形状写死 → 元组就够(不值当为此上 sea-query);元组在原地按名解构,不跨函数传。
     #[tracing::instrument(name = "pg.auth_events.stats", skip_all)]
-    async fn stats(&self, range: TimeRange) -> Result<AuthStats, AppError> {
+    async fn stats(
+        &self,
+        range: TimeRange,
+        exclude: &AuthEventExclusion,
+    ) -> Result<AuthStats, AppError> {
         let TimeRange { from, to } = range;
-        let activity: Vec<(OffsetDateTime, i64, i64)> = sqlx::query_as(
+        // 五条查询都带同一个排除条件(`$3` / `$4`;KPI 那条前三个参数已占,用 `$4` / `$5`)。空数组时条件恒真。
+        let (visible, hidden_ids, hidden_names) = exclusion_sql(exclude, 3);
+        let (visible_kpi, _, _) = exclusion_sql(exclude, 4);
+        let activity: Vec<(OffsetDateTime, i64, i64)> = sqlx::query_as(AssertSqlSafe(format!(
             r#"SELECT g.t, coalesce(s.success,0) AS success, coalesce(s.failure,0) AS failure
                FROM generate_series(date_trunc('hour',$1::timestamptz), date_trunc('hour',$2::timestamptz), interval '1 hour') AS g(t)
                LEFT JOIN (
                  SELECT date_trunc('hour',occurred_at) AS t,
                         count(*) FILTER (WHERE outcome='success') AS success,
                         count(*) FILTER (WHERE outcome='failure') AS failure
-                 FROM auth_event WHERE occurred_at >= $1 AND occurred_at < $2 GROUP BY 1
+                 FROM auth_event WHERE occurred_at >= $1 AND occurred_at < $2 AND {visible} GROUP BY 1
                ) s ON s.t = g.t
-               ORDER BY g.t"#,
-        )
+               ORDER BY g.t"#
+        )))
         .bind(from)
         .bind(to)
+        .bind(&hidden_ids)
+        .bind(&hidden_names)
         .fetch_all(&self.pool)
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
@@ -302,13 +341,16 @@ impl AuthEventRepo for PgAuthEventRepo {
             })
             .collect();
 
-        let reasons: Vec<(String, i64)> = sqlx::query_as(
+        let reasons: Vec<(String, i64)> = sqlx::query_as(AssertSqlSafe(format!(
             r#"SELECT failure_reason AS key, count(*) AS count FROM auth_event
                WHERE outcome='failure' AND failure_reason IS NOT NULL AND occurred_at >= $1 AND occurred_at < $2
-               GROUP BY 1 ORDER BY 2 DESC"#,
-        )
+                 AND {visible}
+               GROUP BY 1 ORDER BY 2 DESC"#
+        )))
         .bind(from)
         .bind(to)
+        .bind(&hidden_ids)
+        .bind(&hidden_names)
         .fetch_all(&self.pool)
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
@@ -320,12 +362,14 @@ impl AuthEventRepo for PgAuthEventRepo {
             })
             .collect::<Result<_, AppError>>()?;
 
-        let types: Vec<(String, i64)> = sqlx::query_as(
+        let types: Vec<(String, i64)> = sqlx::query_as(AssertSqlSafe(format!(
             r#"SELECT event_type AS key, count(*) AS count FROM auth_event
-               WHERE occurred_at >= $1 AND occurred_at < $2 GROUP BY 1 ORDER BY 2 DESC"#,
-        )
+               WHERE occurred_at >= $1 AND occurred_at < $2 AND {visible} GROUP BY 1 ORDER BY 2 DESC"#
+        )))
         .bind(from)
         .bind(to)
+        .bind(&hidden_ids)
+        .bind(&hidden_names)
         .fetch_all(&self.pool)
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
@@ -337,13 +381,15 @@ impl AuthEventRepo for PgAuthEventRepo {
             })
             .collect::<Result<_, AppError>>()?;
 
-        let top_ips: Vec<(String, i64, i64)> = sqlx::query_as(
+        let top_ips: Vec<(String, i64, i64)> = sqlx::query_as(AssertSqlSafe(format!(
             r#"SELECT host(ip) AS ip, count(*) AS total, count(*) FILTER (WHERE outcome='failure') AS failures
-               FROM auth_event WHERE ip IS NOT NULL AND occurred_at >= $1 AND occurred_at < $2
-               GROUP BY ip ORDER BY failures DESC, total DESC LIMIT 6"#,
-        )
+               FROM auth_event WHERE ip IS NOT NULL AND occurred_at >= $1 AND occurred_at < $2 AND {visible}
+               GROUP BY ip ORDER BY failures DESC, total DESC LIMIT 6"#
+        )))
         .bind(from)
         .bind(to)
+        .bind(&hidden_ids)
+        .bind(&hidden_names)
         .fetch_all(&self.pool)
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
@@ -365,18 +411,20 @@ impl AuthEventRepo for PgAuthEventRepo {
             i64,
             i64,
             i64,
-        ) = sqlx::query_as(
+        ) = sqlx::query_as(AssertSqlSafe(format!(
             r#"SELECT
                     count(*) FILTER (WHERE occurred_at >= $1) AS cur_total,
                     count(*) FILTER (WHERE occurred_at >= $1 AND outcome='failure') AS cur_failed,
                     count(DISTINCT ip) FILTER (WHERE occurred_at >= $1) AS cur_ips,
                     count(*) FILTER (WHERE occurred_at < $1) AS prev_total,
                     count(*) FILTER (WHERE occurred_at < $1 AND outcome='failure') AS prev_failed
-                   FROM auth_event WHERE occurred_at >= $3 AND occurred_at < $2"#,
-        )
+                   FROM auth_event WHERE occurred_at >= $3 AND occurred_at < $2 AND {visible_kpi}"#
+        )))
         .bind(from)
         .bind(to)
         .bind(previous_from)
+        .bind(&hidden_ids)
+        .bind(&hidden_names)
         .fetch_one(&self.pool)
         .await
         .map_err(|e| AppError::Internal(e.into()))?;

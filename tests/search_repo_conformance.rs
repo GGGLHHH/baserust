@@ -1727,7 +1727,149 @@ async fn members_sort_by_added_at(repo: &dyn SearchIndexRepo, reader: &dyn Searc
     assert_eq!((first.user_id, first.added_at), (earliest, Some(rejoined)));
 }
 
+/// `exclude_platform_roles`(排除隐藏账号用):成员列表按账号目录的**平台角色**排除(成员行的 roles 是租户角色,
+/// 不看它);total 同口径;平台账号列表直接比本行 roles。不传 = 不排除。
+async fn exclude_platform_roles_hides_holders(
+    repo: &dyn SearchIndexRepo,
+    reader: &dyn SearchIndexRepo,
+) {
+    let tenant = fresh_tenant();
+    let owner = Uuid::now_v7();
+    let superadmin = Uuid::now_v7();
+    let plain = Uuid::now_v7();
+    let tag = owner.simple().to_string();
+    let now = OffsetDateTime::now_utc();
+    for (sequence, (id, name, platform_roles)) in [
+        (owner, "hidden-owner", vec!["owner".to_owned()]),
+        (superadmin, "hidden-super", vec!["superadmin".to_owned()]),
+        (plain, "hidden-plain", Vec::new()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let username = format!("{name}-{tag}");
+        let base = sequence as i64 * 10 + 1;
+        repo.apply_user_created(
+            AccountCreated {
+                user_id: id,
+                username: &username,
+                email: None,
+                email_verified: false,
+                roles: &platform_roles,
+                created_at: now,
+            },
+            base,
+        )
+        .await
+        .unwrap();
+        // 成员行的租户角色都是 admin;排除只看账号目录里的平台角色
+        repo.apply_member_added(
+            tenant,
+            id,
+            "active",
+            &["admin".to_owned()],
+            joined_at(),
+            base + 1,
+        )
+        .await
+        .unwrap();
+    }
+    let page = PageParams::Offset {
+        page: 1,
+        size: 50,
+        with_total: true,
+    };
+    let filter = |exclude: Vec<String>| IndexQuery {
+        query: Some(tag.clone()),
+        exclude_platform_roles: exclude,
+        ..Default::default()
+    };
+    let sorted = |mut ids: Vec<Uuid>| {
+        ids.sort();
+        ids
+    };
+
+    let members = reader
+        .query(
+            tenant,
+            &filter(vec!["owner".to_owned()]),
+            IndexSort::CreatedAt,
+            SortOrder::Asc,
+            &page,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        sorted(members.rows.iter().map(|r| r.user_id).collect()),
+        sorted(vec![superadmin, plain]),
+        "持 owner 的成员被排除"
+    );
+    assert_eq!(members.total, Some(2), "total 同口径");
+    let members = reader
+        .query(
+            tenant,
+            &filter(Vec::new()),
+            IndexSort::CreatedAt,
+            SortOrder::Asc,
+            &page,
+        )
+        .await
+        .unwrap();
+    assert_eq!(members.total, Some(3), "不传 = 不排除");
+    // 成员行上的租户角色不参与(排除 admin 这个名字不影响:它是租户角色,账号目录里没有)
+    let members = reader
+        .query(
+            tenant,
+            &filter(vec!["admin".to_owned()]),
+            IndexSort::CreatedAt,
+            SortOrder::Asc,
+            &page,
+        )
+        .await
+        .unwrap();
+    assert_eq!(members.total, Some(3), "只看平台角色");
+    // cursor 分页同样排除
+    let members = reader
+        .query(
+            tenant,
+            &filter(vec!["owner".to_owned()]),
+            IndexSort::CreatedAt,
+            SortOrder::Desc,
+            &PageParams::Cursor {
+                after: None,
+                limit: 10,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(members.rows.iter().all(|r| r.user_id != owner));
+    assert_eq!(members.rows.len(), 2);
+
+    let accounts = reader
+        .query_accounts(
+            &filter(vec!["owner".to_owned()]),
+            IndexSort::CreatedAt,
+            SortOrder::Asc,
+            &page,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        sorted(accounts.rows.iter().map(|r| r.user_id).collect()),
+        sorted(vec![superadmin, plain]),
+        "平台账号列表同样排除"
+    );
+    assert_eq!(accounts.total, Some(2));
+}
+
 // ── 入口 1:内存(零 DB,默认 cargo test 就编译+跑)──
+#[tokio::test]
+async fn memory_exclude_platform_roles_hides_holders() {
+    use baserust::features::search::InMemorySearchIndexRepo;
+    let repo = InMemorySearchIndexRepo::new();
+    exclude_platform_roles_hides_holders(&repo, &repo).await;
+}
+
 #[tokio::test]
 async fn memory_accounts_sort_by_updated_at() {
     use baserust::features::search::InMemorySearchIndexRepo;
@@ -1784,8 +1926,9 @@ async fn memory_profile_update_refreshes_all_tenant_rows() {
 #[cfg(feature = "pg-conformance")]
 mod pg {
     use super::{
-        accounts_list_is_global, accounts_sort_by_updated_at, member_index_scoped_by_tenant,
-        members_sort_by_added_at, profile_update_refreshes_all_tenant_rows, search_index_contract,
+        accounts_list_is_global, accounts_sort_by_updated_at, exclude_platform_roles_hides_holders,
+        member_index_scoped_by_tenant, members_sort_by_added_at,
+        profile_update_refreshes_all_tenant_rows, search_index_contract,
         search_index_query_contract,
     };
     use baserust::features::search::PgSearchIndexRepo;
@@ -1874,6 +2017,17 @@ mod pg {
     async fn pg_members_sort_by_added_at() {
         let (system, runtime) = connect().await;
         members_sort_by_added_at(
+            &PgSearchIndexRepo::new(system),
+            &PgSearchIndexRepo::new(runtime),
+        )
+        .await;
+    }
+
+    /// 排除平台角色:system 写、运行时账号在租户事务里读(成员索引 RLS 生效,子查询读全局账号目录)。
+    #[tokio::test]
+    async fn pg_exclude_platform_roles_hides_holders() {
+        let (system, runtime) = connect().await;
+        exclude_platform_roles_hides_holders(
             &PgSearchIndexRepo::new(system),
             &PgSearchIndexRepo::new(runtime),
         )

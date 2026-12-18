@@ -1315,3 +1315,67 @@ tenants = [{ slug = "default", roles = ["user"] }]"#,
         "重跑不得解掉头像绑定"
     );
 }
+
+/// 生产 seed 模板(`seed.prod.toml.example`)两个占位换成任意密码后能解析、校验通过;对**空库**跑一次:系统所有者与默认超管
+/// 都建出来、各持各的平台角色、都在默认组织当 admin(同一次全新部署里先建 owner、后建超管,超管不会因为「库里已有所有者」
+/// 被当成非全新而跳过 —— 全新与否在 `apply` 开头按库的初始状态判一次)。重跑幂等。
+#[tokio::test]
+async fn prod_seed_template_bootstraps_owner_and_superadmin_on_empty_store() {
+    let template = include_str!("../../seed.prod.toml.example");
+    assert!(template.contains("CHANGE_ME_strong_random_password"));
+    assert!(template.contains("CHANGE_ME_superadmin_password"));
+    let filled = template
+        .replace("CHANGE_ME_strong_random_password", "owner-secret-1")
+        .replace("CHANGE_ME_superadmin_password", "superadmin-secret-1");
+    let data = parse(&filled);
+    let declared: Vec<(&str, Vec<String>)> = data
+        .users
+        .iter()
+        .map(|u| (u.username.as_str(), u.effective_platform_roles()))
+        .collect();
+    assert_eq!(
+        declared,
+        vec![
+            ("owner", vec!["owner".to_owned()]),
+            ("superadmin", vec!["superadmin".to_owned()]),
+        ],
+        "模板默认启用的账号"
+    );
+
+    let idm = Idm::new();
+    for _ in 0..2 {
+        idm.apply(&data).await;
+        for (username, password, role) in [
+            ("owner", "owner-secret-1", "owner"),
+            ("superadmin", "superadmin-secret-1", "superadmin"),
+        ] {
+            let found = idm
+                .users
+                .find_by_identifier(username)
+                .await
+                .unwrap()
+                .unwrap_or_else(|| panic!("{username} 应被建出来"));
+            assert!(
+                FakeHasher.verify(password, &found.password_hash).unwrap(),
+                "{username} 的密码是模板里填的那个"
+            );
+            let user_id = found.user.id;
+            assert_eq!(
+                idm.roles.roles_for_user(user_id).await.unwrap(),
+                vec![role.to_owned()],
+                "{username} 持 {role}"
+            );
+            let membership = idm
+                .members
+                .get(MemberKey {
+                    tenant_id: DEFAULT_TENANT_ID.as_uuid(),
+                    user_id,
+                })
+                .await
+                .unwrap()
+                .unwrap_or_else(|| panic!("{username} 应在默认组织"));
+            assert_eq!(membership.roles, vec!["admin".to_owned()], "{username}");
+        }
+    }
+    assert_eq!(idm.events("user.created").await, 2, "重跑不重复建号");
+}

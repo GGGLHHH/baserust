@@ -269,7 +269,8 @@ pub async fn get_user_avatar(
 
 // ── 后台资料管理(admin 组,路径仍在 /users/{id} 下、归 users:admin 授权面;
 //    handler 归 profile 模块:只编排 state.profiles/state.contents,与 users 模块零耦合;
-//    写操作对持平台角色的账号另要分级的 platform:roles / platform:superadmins —— 防接管闸经组合根 `AppState::guard_platform_account`)──
+//    写操作对持平台角色的账号另要分级的 platform:roles / platform:superadmins —— 防接管闸经组合根 `AppState::guard_platform_account`;
+//    隐藏账号(系统所有者)一律 404,经 `AppState::reject_hidden_account`,先于任何闸和写)──
 
 /// 后台读某用户资料(display_name/phone/avatar)。归 `users:admin`。资料未建 → 404。
 #[utoipa::path(
@@ -281,7 +282,7 @@ pub async fn get_user_avatar(
         (status = 200, description = "用户资料", body = ProfileResponse),
         (status = 401, description = "未认证", body = ErrorBody),
         (status = 403, description = "无 users:admin 权限", body = ErrorBody),
-        (status = 404, description = "资料未建", body = ErrorBody)
+        (status = 404, description = "资料未建 / 隐藏账号(系统所有者)", body = ErrorBody)
     )
 )]
 pub async fn get_user_profile(
@@ -293,6 +294,8 @@ pub async fn get_user_profile(
     state
         .policy
         .require_scoped(&user.0, &scope.0, Permission::UsersAdmin)?;
+    // 隐藏账号(系统所有者)对后台不存在 → 404(它自己的资料走 /profiles/me)
+    state.reject_hidden_account(id).await?;
     Ok(Json(state.profiles.get(id).await?.into()))
 }
 
@@ -307,6 +310,7 @@ pub async fn get_user_profile(
         (status = 200, description = "已更新", body = ProfileResponse),
         (status = 401, description = "未认证", body = ErrorBody),
         (status = 403, description = "无 users:admin 权限 / 目标持平台角色而无对应的 platform:roles / platform:superadmins", body = ErrorBody),
+        (status = 404, description = "隐藏账号(系统所有者)", body = ErrorBody),
         (status = 422, description = "校验失败 / 头像非法", body = ErrorBody)
     )
 )]
@@ -321,7 +325,9 @@ pub async fn set_user_profile(
     state
         .policy
         .require_scoped(&user.0, &scope.0, Permission::UsersAdmin)?;
-    // 防接管(分级):改平台管理员的资料要 platform:roles,改超管 / 系统所有者的要 platform:superadmins
+    // 隐藏账号(系统所有者)→ 404,先于防接管闸与任何写;防接管(分级):改平台管理员的资料要 platform:roles,
+    // 改超管的要 platform:superadmins
+    state.reject_hidden_account(id).await?;
     state.guard_platform_account(&user.0, &scope.0, id).await?;
     let PutProfileOutcome { profile: view, .. } =
         state.profiles.put(id, input.into(), &ctx).await?;
@@ -341,6 +347,7 @@ pub async fn set_user_profile(
         (status = 400, description = "multipart 解析失败", body = ErrorBody),
         (status = 401, description = "未认证", body = ErrorBody),
         (status = 403, description = "无 users:admin 权限 / 目标持平台角色而无对应的 platform:roles / platform:superadmins", body = ErrorBody),
+        (status = 404, description = "隐藏账号(系统所有者)", body = ErrorBody),
         (status = 413, description = "文件超过 10 MiB(payload_too_large)", body = ErrorBody),
         (status = 422, description = "缺 file 部分 / 非 image", body = ErrorBody)
     )
@@ -356,6 +363,8 @@ pub async fn set_user_avatar(
     state
         .policy
         .require_scoped(&user.0, &scope.0, Permission::UsersAdmin)?;
+    // 隐藏账号 → 404(在读上传内容、任何写之前)
+    state.reject_hidden_account(id).await?;
     state.guard_platform_account(&user.0, &scope.0, id).await?;
 
     let view = upload_and_bind_avatar(&state, id, &mut multipart, &ctx).await?;

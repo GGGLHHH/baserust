@@ -1451,3 +1451,54 @@ async fn admin_upload_avatar_rejects_without_side_effects() {
     )
     .await;
 }
+
+/// 系统所有者是隐藏账号:后台按 id 的资料接口(读 / 改 / 代传头像)对任何调用者(超管、它自己)都 404,先于防接管闸和
+/// 任何写(资料没变、没传上任何头像);它改自己的资料走 `/profiles/me`,照常可用。
+#[tokio::test]
+async fn hidden_owner_admin_profile_endpoints_are_404() {
+    let server = TestServer::start().await;
+    let owner = server.login_admin(OWNER, PASSWORD).await;
+    let superadmin = server.login_admin(SUPERADMIN, PASSWORD).await;
+    let owner_id = my_id(&owner).await;
+    let before = expect_json(owner.get(ME).await, StatusCode::OK).await;
+    for client in [&superadmin, &owner] {
+        expect_error(
+            client.get(&admin_profile_path(&owner_id)).await,
+            StatusCode::NOT_FOUND,
+            "not_found",
+        )
+        .await;
+        expect_error(
+            client
+                .put_json(
+                    &admin_profile_path(&owner_id),
+                    &json!({ "display_name": "hijacked", "phone": null, "avatar_content_id": null }),
+                )
+                .await,
+            StatusCode::NOT_FOUND,
+            "not_found",
+        )
+        .await;
+        expect_error(
+            client
+                .post_multipart(&admin_avatar_path(&owner_id), file_form("image/png", PNG))
+                .await,
+            StatusCode::NOT_FOUND,
+            "not_found",
+        )
+        .await;
+    }
+    let after = expect_json(owner.get(ME).await, StatusCode::OK).await;
+    assert_eq!(after, before, "被拒的请求不应改动资料");
+    let mine = expect_json(
+        owner
+            .put_json(
+                ME,
+                &json!({ "display_name": "Root", "phone": null, "avatar_content_id": null }),
+            )
+            .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(mine["display_name"], "Root");
+}

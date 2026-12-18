@@ -19,6 +19,7 @@ fn new_user<'fields>(username: &'fields str, email: Option<&'fields str>) -> New
 }
 
 use crate::features::tenants::ports::{MemberSearchPage, MemberSearchRow, MemberSearchSort};
+use crate::kernel::pagination::PageInfo;
 use crate::kernel::sort_order::SortOrder;
 
 struct Env {
@@ -506,10 +507,13 @@ impl MemberSearchIndex for FakeIndex {
         &self,
         _tenant: TenantId,
         _query: Option<&str>,
+        exclude_platform_roles: &[String],
         _sort: MemberSearchSort,
         _order: SortOrder,
         _page: &PageParams,
     ) -> Result<MemberSearchPage, AppError> {
+        // service 恒把隐藏角色(系统所有者)交给投影排除
+        assert_eq!(exclude_platform_roles, ["owner".to_owned()]);
         Ok(MemberSearchPage {
             rows: self.0.clone(),
             total: Some(self.0.len() as u64),
@@ -555,4 +559,132 @@ async fn list_with_search_backend_maps_projection_rows() {
             .await,
         Err(AppError::Internal(_))
     ));
+}
+
+/// 建一个持 owner 平台角色的账号(系统所有者 = 隐藏账号)。
+async fn owner_account(env: &Env, name: &str) -> Uuid {
+    let owner_role = env
+        .roles
+        .list()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|role| role.name == "owner")
+        .unwrap()
+        .id;
+    env.users
+        .create_with_roles(new_user(name, None), &[owner_role], None)
+        .await
+        .unwrap()
+        .id
+}
+
+/// 隐藏账号(系统所有者)在 idm 直查路的成员列表里不出现,total 跟着减(别的租户的不算);按成员 user_id 的接口 → 404,
+/// 不写、不吊销;按用户名加它 → 和查不到一样 `AccountNotFound`。
+#[tokio::test]
+async fn hidden_owner_excluded_from_members_and_404_by_id() {
+    let env = env_with(None).await;
+    let home = tenant(&env, "home").await;
+    let other = tenant(&env, "other").await;
+    let boss = owner_account(&env, "boss").await;
+    let alice = account(&env, "alice").await;
+    let carol = account(&env, "carol").await;
+    // 所有者在 home 里(seed 声明的那种成员关系,直接经仓储建),alice / carol 也在
+    let admin_role = env
+        .roles
+        .list()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|role| role.name == "admin")
+        .unwrap()
+        .id;
+    env.members
+        .add(member_key(home, boss), &[admin_role], None)
+        .await
+        .unwrap();
+    for user in [alice, carol] {
+        env.service
+            .put_member(home, user, &[RoleName::User], None)
+            .await
+            .unwrap();
+    }
+    session(&env, boss, home, "boss-home").await;
+
+    let listing = env
+        .service
+        .list_members(home, &ListMembers::default(), page())
+        .await
+        .unwrap();
+    let mut ids: Vec<Uuid> = listing.items.iter().map(|m| m.id).collect();
+    ids.sort();
+    let mut expected = vec![alice, carol];
+    expected.sort();
+    assert_eq!(ids, expected);
+    assert!(matches!(
+        listing.page_info,
+        PageInfo::Offset { total: Some(2), .. }
+    ));
+    // 所有者不是 other 的成员:other 的 total 不该被减
+    env.service
+        .put_member(other, alice, &[RoleName::User], None)
+        .await
+        .unwrap();
+    let listing = env
+        .service
+        .list_members(other, &ListMembers::default(), page())
+        .await
+        .unwrap();
+    assert!(matches!(
+        listing.page_info,
+        PageInfo::Offset { total: Some(1), .. }
+    ));
+
+    for result in [
+        env.service.member_role_names(home, boss).await.map(|_| ()),
+        env.service
+            .set_member_roles(home, boss, &[RoleName::User], None)
+            .await
+            .map(|_| ()),
+        env.service.remove_member(home, boss, None).await,
+        env.service
+            .put_member(home, boss, &[RoleName::User], None)
+            .await
+            .map(|_| ()),
+        env.service
+            .put_member(other, boss, &[RoleName::User], None)
+            .await
+            .map(|_| ()),
+        env.service.reject_hidden(boss).await,
+    ] {
+        assert!(matches!(result, Err(AppError::NotFound)), "{result:?}");
+    }
+    assert!(env.service.reject_hidden(alice).await.is_ok());
+    for username in ["boss", " boss "] {
+        let request = AddMember {
+            username: username.into(),
+            roles: vec![RoleName::User],
+        };
+        assert!(matches!(
+            env.service.add_member(other, request, None).await,
+            Err(AppError::AccountNotFound)
+        ));
+    }
+
+    // 一个写都没发生:还是 home 的 admin、不在 other、会话没被吊销
+    let membership = env
+        .members
+        .get(member_key(home, boss))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(membership.roles, vec!["admin".to_owned()]);
+    assert!(
+        env.members
+            .get(member_key(other, boss))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(active(&env, "boss-home").await);
 }

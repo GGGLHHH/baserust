@@ -9,6 +9,7 @@ use baserust::app::{AppAuthService, AppContentService};
 use baserust::features::profile::ProfileRepo;
 use baserust::features::tenants::{StaticMemberProfiles, TenantAdminService};
 use baserust::infra::config::Config;
+use baserust::kernel::static_hidden_accounts::StaticHiddenAccounts;
 use idm::{
     InMemoryMemberRepo, InMemoryTenantRepo, MemberKey, MemberRepo, NewRole, NewTenant, RoleGrant,
     RoleScope, SessionRepo, TenantRepo, UserRepo,
@@ -148,6 +149,7 @@ async fn tenancy_app(config: Config) -> Harness {
             Arc::new(DevSmsSender),
             CodeVerification::AnySixDigits,
         )),
+        hidden_accounts: Arc::new(StaticHiddenAccounts::new_empty()),
         probes: Default::default(),
         monitoring: Default::default(),
         cookie_secure: false,

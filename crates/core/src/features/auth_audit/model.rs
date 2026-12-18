@@ -317,6 +317,56 @@ pub fn to_row(event: &NewAuthEvent) -> Result<AuthEventRow, String> {
     AuthEventRow::try_from(event)
 }
 
+/// 要从登录日志(列表 / 统计 / 实时流)里排除的**隐藏账号**的事件(系统所有者,见 `HIDDEN_PLATFORM_ROLES`):
+/// `user_id` 是其中之一的行;以及 `identifier_attempted` 等于其中某个登录名(用户名 / 邮箱,**不分大小写**)的行 ——
+/// 失败的登录没有 user_id,只记了「尝试的账号名」,不排除就等于从那一列把所有者的用户名露给别人。
+/// 空 = 不排除。`identifiers` 构造时已统一小写(PG 侧比 `lower(identifier_attempted)`)。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AuthEventExclusion {
+    pub user_ids: Vec<Uuid>,
+    pub identifiers: Vec<String>,
+}
+
+impl AuthEventExclusion {
+    /// 由隐藏账号的 id 与登录名(用户名 / 邮箱)组装:登录名去首尾空白、小写、去重,空串跳过。
+    #[must_use]
+    pub fn new(user_ids: Vec<Uuid>, identifiers: impl IntoIterator<Item = String>) -> Self {
+        let mut normalized: Vec<String> = Vec::new();
+        for identifier in identifiers {
+            let identifier = identifier.trim().to_lowercase();
+            if !identifier.is_empty() && !normalized.contains(&identifier) {
+                normalized.push(identifier);
+            }
+        }
+        Self {
+            user_ids,
+            identifiers: normalized,
+        }
+    }
+
+    /// 什么都不排除。
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.user_ids.is_empty() && self.identifiers.is_empty()
+    }
+
+    /// 这条事件(按它的 user_id / 尝试的账号名)要不要排除。
+    #[must_use]
+    pub fn hides(&self, user_id: Option<Uuid>, identifier_attempted: Option<&str>) -> bool {
+        user_id.is_some_and(|id| self.user_ids.contains(&id))
+            || identifier_attempted.is_some_and(|attempted| {
+                let attempted = attempted.to_lowercase();
+                self.identifiers.contains(&attempted)
+            })
+    }
+
+    /// 读模型行版的 [`Self::hides`](SSE 逐帧过滤用)。
+    #[must_use]
+    pub fn hides_row(&self, row: &AuthEventRow) -> bool {
+        self.hides(row.user_id, row.identifier_attempted.as_deref())
+    }
+}
+
 /// 列表过滤(域内)。空 = 不限。
 #[derive(Debug, Default)]
 pub struct AuthEventQuery {
@@ -328,6 +378,8 @@ pub struct AuthEventQuery {
     pub ip: Option<IpAddr>,
     pub from: Option<OffsetDateTime>,
     pub to: Option<OffsetDateTime>,
+    /// 不出现在结果里的隐藏账号事件(service 填,不来自请求)。
+    pub exclude: AuthEventExclusion,
 }
 
 /// 仪表盘统计:`[from, to)` 区间的时间序列 + 各维度 group-by 计数 + KPI。
@@ -421,6 +473,33 @@ mod tests {
             );
             assert_eq!(reason.as_str().parse::<FailureReason>().unwrap(), reason);
         }
+    }
+
+    /// 排除口径:user_id 命中、或尝试的账号名不分大小写等于隐藏账号的登录名;登录名构造时归一化(trim + 小写 + 去重)。
+    #[test]
+    fn exclusion_matches_user_id_or_identifier_ignoring_case() {
+        let owner = Uuid::now_v7();
+        let exclusion = AuthEventExclusion::new(
+            vec![owner],
+            [
+                " Owner ".to_owned(),
+                "owner".to_owned(),
+                "Boss@Example.com".to_owned(),
+                String::new(),
+            ],
+        );
+        assert_eq!(
+            exclusion.identifiers,
+            vec!["owner".to_owned(), "boss@example.com".to_owned()]
+        );
+        assert!(!exclusion.is_empty());
+        assert!(exclusion.hides(Some(owner), None));
+        assert!(exclusion.hides(None, Some("OWNER")));
+        assert!(exclusion.hides(None, Some("boss@EXAMPLE.com")));
+        assert!(!exclusion.hides(Some(Uuid::now_v7()), Some("owner2")));
+        assert!(!exclusion.hides(None, None));
+        assert!(AuthEventExclusion::default().is_empty());
+        assert!(!AuthEventExclusion::default().hides(Some(owner), Some("owner")));
     }
 
     /// 已知的 idm 凭据失败原因逐个映射到同名审计取值(通配分支只兜 idm 以后新加的变体,

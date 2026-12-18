@@ -41,6 +41,11 @@ fn compare_optional_in_order<T: Ord>(
     }
 }
 
+/// `roles` 与 `wanted` 有交集(镜像 PG 的数组重叠 `&&`;`wanted` 空 → 无交集)。
+fn holds_any(roles: &[String], wanted: &[String]) -> bool {
+    roles.iter().any(|role| wanted.contains(role))
+}
+
 /// 守卫判定:镜像 SQL `WHERE col IS NULL OR col < excluded.col`——水位未见过(`None`)一律放行,
 /// 否则新 `sequence` 须严格大于当前水位。
 fn watermark_applies(sequence: i64, current: Option<i64>) -> bool {
@@ -379,14 +384,21 @@ impl SearchIndexRepo for InMemorySearchIndexRepo {
         page: &PageParams,
     ) -> Result<IndexQueryResult, AppError> {
         sort.ensure_member_sort()?;
-        // 只看本租户(内存实现没有 RLS,参数是唯一防线);已移出的成员永不出现。
-        let candidates: Vec<AdminUserIndexRow> = self
-            .lock()
+        // 只看本租户(内存实现没有 RLS,参数是唯一防线);已移出的成员永不出现;
+        // 账号目录里持有 exclude_platform_roles 任一平台角色的账号不出现(镜像 PG 的 not exists)。
+        let store = self.lock();
+        let candidates: Vec<AdminUserIndexRow> = store
             .members
             .values()
             .filter(|row| row.tenant_id == tenant && !row.removed)
+            .filter(|row| {
+                store.accounts.get(&row.user_id).is_none_or(|account| {
+                    !holds_any(&account.roles, &filter.exclude_platform_roles)
+                })
+            })
             .cloned()
             .collect();
+        drop(store);
         run_query(candidates, filter, sort, order, page)
     }
 
@@ -398,7 +410,13 @@ impl SearchIndexRepo for InMemorySearchIndexRepo {
         page: &PageParams,
     ) -> Result<IndexQueryResult<AccountIndexRow>, AppError> {
         sort.ensure_account_sort()?;
-        let candidates: Vec<AccountIndexRow> = self.lock().accounts.values().cloned().collect();
+        let candidates: Vec<AccountIndexRow> = self
+            .lock()
+            .accounts
+            .values()
+            .filter(|account| !holds_any(&account.roles, &filter.exclude_platform_roles))
+            .cloned()
+            .collect();
         run_query(candidates, filter, sort, order, page)
     }
 }
