@@ -3,9 +3,8 @@ use std::fmt::{Debug, Formatter};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::{
-    CLOUDFLARE_DNS_ACCOUNT, Cdn, CertificateChallenge, Clock, CloudflareToken, DomainName,
-    DomainOutcome, HostingPanel, IdGenerator, PanelError, ProxyTarget, RealIp, SiteBatchSummary,
-    domain_list,
+    Cdn, CertificateChallenge, Clock, CloudflareToken, DomainName, DomainOutcome, IdGenerator,
+    ProxyTarget, RealIp, SiteBatchSummary, cloudflare_dns, domain_list,
 };
 use crate::kernel::pagination::{OffsetPosition, Page};
 use async_trait::async_trait;
@@ -284,7 +283,7 @@ impl SiteBatchService {
             CdnPreparation::Cloudflare { token, ranges, .. } => CdnPreparation::Cloudflare {
                 token,
                 ranges,
-                dns_account: cloudflare_account(handles.panel.as_ref()).await?,
+                dns_account: cloudflare_dns::find_account(handles.panel.as_ref()).await?,
             },
             CdnPreparation::None => CdnPreparation::None,
         };
@@ -337,7 +336,7 @@ impl SiteBatchUseCase for SiteBatchService {
                 ranges,
                 dns_account,
             } => CdnPlan::Cloudflare {
-                dns_account_id: ensure_cloudflare_account(
+                dns_account_id: cloudflare_dns::ensure_account(
                     prepared.handles.panel.as_ref(),
                     &token,
                     dns_account,
@@ -408,38 +407,6 @@ impl SiteBatchUseCase for SiteBatchService {
             .await?
             .ok_or(OpsError::BatchNotFound)
     }
-}
-
-/// 面板里批量建站用的那个 Cloudflare DNS 账户。
-async fn cloudflare_account(panel: &dyn HostingPanel) -> Result<Option<i64>, OpsError> {
-    Ok(panel
-        .dns_accounts()
-        .await?
-        .into_iter()
-        .find(|account| account.name == CLOUDFLARE_DNS_ACCOUNT)
-        .map(|account| account.id))
-}
-
-/// 确保有那个 DNS 账户、授权是现在的 Token,返回它的编号。
-async fn ensure_cloudflare_account(
-    panel: &dyn HostingPanel,
-    token: &CloudflareToken,
-    existing: Option<i64>,
-) -> Result<i64, OpsError> {
-    if let Some(id) = existing {
-        panel
-            .update_cloudflare_dns_account(id, CLOUDFLARE_DNS_ACCOUNT, token)
-            .await?;
-        return Ok(id);
-    }
-    panel
-        .create_cloudflare_dns_account(CLOUDFLARE_DNS_ACCOUNT, token)
-        .await?;
-    cloudflare_account(panel).await?.ok_or_else(|| {
-        OpsError::Panel(PanelError::Rejected(
-            "面板收下了新建 DNS 账户的请求,但账户列表里没有它".to_owned(),
-        ))
-    })
 }
 
 /// 执行正常结束、panic 或被丢弃时都会撤销登记：不再替它报心跳，它才会被收尾。

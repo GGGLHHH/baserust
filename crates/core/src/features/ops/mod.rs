@@ -19,6 +19,7 @@ mod certificate_fingerprint;
 mod certificate_outcome;
 mod certificate_status;
 mod cloudflare;
+mod cloudflare_dns;
 mod cloudflare_token;
 mod dns_account;
 pub mod domain_list;

@@ -7,8 +7,9 @@ use async_trait::async_trait;
 
 use super::panel_access::from_cipher_error;
 use super::{
-    ApiKeyState, CloudflareCheck, ConnectionReport, OpsError, PanelAccess, PanelEnvironment,
-    PanelSettings, PanelSettingsOutput, PanelSettingsUseCase, UpdatePanelSettingsInput,
+    ApiKeyState, CloudflareCheck, CloudflareToken, ConnectionReport, OpsError, PanelAccess,
+    PanelEnvironment, PanelSettings, PanelSettingsOutput, PanelSettingsUseCase,
+    UpdatePanelSettingsInput, cloudflare_dns,
 };
 
 pub struct PanelSettingsService {
@@ -119,8 +120,9 @@ impl PanelSettingsUseCase for PanelSettingsService {
                 .as_ref()
                 .and_then(|stored| stored.encrypted_api_key.clone()),
         };
-        let encrypted_cloudflare_token = match input.cloudflare_token {
-            Some(token) => Some(self.access.encrypt_cloudflare_token(&token)?),
+        let new_cloudflare_token = input.cloudflare_token;
+        let encrypted_cloudflare_token = match &new_cloudflare_token {
+            Some(token) => Some(self.access.encrypt_cloudflare_token(token)?),
             None => stored.and_then(|stored| stored.encrypted_cloudflare_token),
         };
         let settings = PanelSettings {
@@ -135,6 +137,9 @@ impl PanelSettingsUseCase for PanelSettingsService {
             updated_at: self.clock.now(),
         };
         self.access.repository().save(&settings).await?;
+        if let Some(token) = &new_cloudflare_token {
+            self.refresh_cloudflare_account(&settings, token).await;
+        }
         Ok(self.output(settings))
     }
 
@@ -167,6 +172,26 @@ impl PanelSettingsUseCase for PanelSettingsService {
             environment,
             cloudflare,
         })
+    }
+}
+
+impl PanelSettingsService {
+    /// 面板续期证书用的是 DNS 账户里存的 Token:换了 Token 就顺手把账户也换掉。尽力而为 ——
+    /// 面板连不上不影响保存设置,下一次提交走 CDN 的批次时还会再同步一次。
+    async fn refresh_cloudflare_account(&self, settings: &PanelSettings, token: &CloudflareToken) {
+        let refreshed = async {
+            let handles = self.access.connect(settings)?;
+            cloudflare_dns::refresh_account(handles.panel.as_ref(), token).await
+        }
+        .await;
+        match refreshed {
+            // 还没填面板密钥:没有能更新的地方。
+            Ok(()) | Err(OpsError::NotConfigured) => {}
+            Err(error) => tracing::warn!(
+                %error,
+                "saved the cloudflare token but could not update the panel's dns account"
+            ),
+        }
     }
 }
 

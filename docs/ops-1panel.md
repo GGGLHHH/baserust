@@ -62,8 +62,12 @@ Let's Encrypt 对同一域名每小时最多 5 次失败、每周最多 5 张证
 
 1. 在 Cloudflare「My Profile → API Tokens」新建一个 Token,权限 **Zone → Zone → Read**、**Zone → DNS → Edit**,
    范围选这些域名所在的 zone。
-2. 后台「运维 → 面板设置」填「Cloudflare API Token」保存(和面板密钥一样用 `OPS_SECRET_KEY` 加密存库,只写不读),
+2. 后台「运维 → 面板设置」填「Cloudflare API Token」保存(和面板密钥一样用 `OPS_SECRET_KEY` 加密存库,我们的接口只写不读),
    点「测试连接」会顺带向 Cloudflare 校验它。
+   **注意:Token 也会以明文存进 1Panel 的 DNS 账户**(面板签证书、续期都要用它),能登录面板的人在「证书 → DNS 账户」
+   里看得到。所以权限只给上面两项、范围只选相关的 zone。
+   换 Token 时:保存设置会顺手把面板里已有的 `batch-sites-cloudflare` 账户换成新 Token(面板连不上就等下一次提交走 CDN 的批次时再换)。
+   面板续期证书用的是账户里存的那个,旧 Token 作废后账户没换过来,续期会失败。
 3. 在 Cloudflare 上把域名加好、开代理;**SSL/TLS 模式设成 Full (strict)**(源站有 Let's Encrypt 签的正式证书)。
    这个工具**不动** Cloudflare 上的任何设置。
 
