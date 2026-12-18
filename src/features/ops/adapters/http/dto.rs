@@ -9,7 +9,7 @@ use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
 use crate::features::ops::{
-    ApiKeyState, BatchStatus, BatchStep, CertificateChange, CertificateOutcome, DomainOutcome,
+    ApiKeyState, BatchStatus, BatchStep, Cdn, CertificateChange, CertificateOutcome, DomainOutcome,
     DomainPreview, DomainStatus, ExistingCertificate, HttpsOutcome, InvalidInput, PanelEnvironment,
     PanelSettingsOutput, PreviewOutput, PreviewSiteBatchInput, SharedCertificatePreview, SiteBatch,
     SiteBatchSummary, SiteChange, SiteOutcome, SitePreview,
@@ -194,6 +194,7 @@ fn batch_input(domains: String, proxy: String, keep_certificate: bool) -> Previe
         } else {
             ExistingCertificate::Replace
         },
+        cdn: Cdn::None,
     }
 }
 

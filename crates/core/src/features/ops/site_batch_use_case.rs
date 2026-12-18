@@ -2,7 +2,9 @@ use crate::kernel::pagination::Page;
 use async_trait::async_trait;
 use uuid::Uuid;
 
-use super::{Actor, ExistingCertificate, OpsError, PreviewOutput, SiteBatch, SiteBatchSummary};
+use super::{
+    Actor, Cdn, ExistingCertificate, OpsError, PreviewOutput, SiteBatch, SiteBatchSummary,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreviewSiteBatchInput {
@@ -10,6 +12,7 @@ pub struct PreviewSiteBatchInput {
     pub domains: String,
     pub proxy: String,
     pub existing_certificate: ExistingCertificate,
+    pub cdn: Cdn,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
