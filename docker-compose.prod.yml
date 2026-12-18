@@ -36,7 +36,7 @@ x-no-admin-credentials: &no-admin-credentials
 services:
   nginx:
     logging: *logging
-    image: nginx:1.31.10-alpine
+    image: nginx:1.31.11-alpine
     restart: unless-stopped
     mem_limit: ${NGINX_MEM_LIMIT:-256m}
     # 默认 10 秒:SIGQUIT 之后 nginx 等在途请求走完才退,略放宽;SSE 这类长连接到点照样被掐断。
