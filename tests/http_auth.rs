@@ -18,7 +18,7 @@ use crate::http_support;
 use http_support::{
     ADMIN, OWNER, PASSWORD, SUPERADMIN, TestServer, USER, expect, expect_error, expect_json,
 };
-use reqwest::StatusCode;
+use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 
 const ME: &str = "/api/v1/frontend/auth/me";
@@ -409,4 +409,115 @@ async fn admin_login_gate_and_admin_me() {
     let admin = server.login_admin(ADMIN, PASSWORD).await;
     let me = expect_json(admin.get("/api/v1/admin/auth/me").await, StatusCode::OK).await;
     assert_eq!(me["username"], ADMIN);
+}
+
+/// 前台、后台各一套会话 cookie:同一个浏览器(同一个 cookie 存储)先后台登录 ADMIN、再前台登录 USER,
+/// 两边各认各的、互不覆盖;后台页面调前台接口(带 `x-auth-surface: admin`,或带不了头的 `<img>` /
+/// EventSource 靠 Referer)用的是后台会话;一边刷新 / 登出不碰另一边。
+#[tokio::test]
+async fn admin_and_frontend_sessions_do_not_overwrite_each_other() {
+    let server = TestServer::start().await;
+    let browser = server.anonymous();
+    let admin_login = browser
+        .post_json(
+            "/api/v1/admin/auth/login",
+            &json!({ "identifier": ADMIN, "password": PASSWORD }),
+        )
+        .await;
+    let admin_cookies: Vec<String> = admin_login
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .map(|v| v.to_str().unwrap().to_owned())
+        .collect();
+    expect(admin_login, StatusCode::OK).await;
+    for name in ["admin_access_token=", "admin_refresh_token="] {
+        assert!(
+            admin_cookies.iter().any(|cookie| cookie.starts_with(name)),
+            "后台登录应写 {name}: {admin_cookies:?}"
+        );
+    }
+    assert!(
+        !admin_cookies
+            .iter()
+            .any(|cookie| cookie.starts_with("access_token=")
+                || cookie.starts_with("refresh_token=")),
+        "后台登录不该碰前台的 cookie: {admin_cookies:?}"
+    );
+    expect(
+        browser
+            .post_json(
+                "/api/v1/public/auth/login",
+                &json!({ "identifier": USER, "password": PASSWORD }),
+            )
+            .await,
+        StatusCode::OK,
+    )
+    .await;
+
+    let username = |response: Value| response["username"].as_str().unwrap().to_owned();
+    let admin_me = expect_json(browser.get("/api/v1/admin/auth/me").await, StatusCode::OK).await;
+    assert_eq!(username(admin_me), ADMIN, "前台登录不该顶掉后台会话");
+    let frontend_me = expect_json(browser.get(ME).await, StatusCode::OK).await;
+    assert_eq!(username(frontend_me), USER);
+
+    let from_admin_page =
+        |builder: reqwest::RequestBuilder| builder.header("x-auth-surface", "admin");
+    let me = expect_json(
+        from_admin_page(browser.request(Method::GET, ME))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(username(me), ADMIN, "后台页面调前台接口用后台会话");
+    let me = expect_json(
+        browser
+            .request(Method::GET, ME)
+            .header("referer", format!("{}/admin/users?page=2", server.base))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(username(me), ADMIN, "带不了头的请求按来源页认");
+    let me = expect_json(
+        browser
+            .request(Method::GET, ME)
+            .header("referer", format!("{}/administrators", server.base))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(username(me), USER, "/administrators 不是后台页");
+
+    let refreshed = expect_json(
+        from_admin_page(browser.request(Method::POST, "/api/v1/public/auth/refresh"))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(username(refreshed), ADMIN, "后台刷新的是后台会话");
+
+    expect(
+        browser.post_empty("/api/v1/public/auth/logout").await,
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    expect(browser.get(ME).await, StatusCode::UNAUTHORIZED).await;
+    let admin_me = expect_json(browser.get("/api/v1/admin/auth/me").await, StatusCode::OK).await;
+    assert_eq!(username(admin_me), ADMIN, "前台登出不影响后台");
+
+    let frontend_only = server.login(USER, PASSWORD).await;
+    expect(
+        frontend_only.get("/api/v1/admin/auth/me").await,
+        StatusCode::UNAUTHORIZED,
+    )
+    .await;
 }

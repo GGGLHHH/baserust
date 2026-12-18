@@ -57,16 +57,16 @@ async fn monitoring_requires_ops_read() {
         StatusCode::UNAUTHORIZED,
     )
     .await;
-    let admin = server.login(ADMIN, PASSWORD).await;
+    let admin = server.login_admin(ADMIN, PASSWORD).await;
     expect(admin.get(MONITORING).await, StatusCode::FORBIDDEN).await;
     expect(
         platform_admin(&server).get(MONITORING).await,
         StatusCode::FORBIDDEN,
     )
     .await;
-    let superadmin = server.login(SUPERADMIN, PASSWORD).await;
+    let superadmin = server.login_admin(SUPERADMIN, PASSWORD).await;
     expect(superadmin.get(MONITORING).await, StatusCode::FORBIDDEN).await;
-    let owner = server.login(OWNER, PASSWORD).await;
+    let owner = server.login_admin(OWNER, PASSWORD).await;
     expect(owner.get(MONITORING).await, StatusCode::OK).await;
 }
 
@@ -87,7 +87,7 @@ fn platform_admin(server: &TestServer) -> http_support::Client {
 #[tokio::test]
 async fn single_process_report_counts_requests_by_route() {
     let server = TestServer::start().await;
-    let owner = server.login(OWNER, PASSWORD).await;
+    let owner = server.login_admin(OWNER, PASSWORD).await;
     for _ in 0..3 {
         expect(
             owner.get("/api/v1/frontend/widgets/stats").await,
@@ -150,7 +150,7 @@ async fn app_aggregates_idm_instance() {
         state.monitoring = MonitoringSetup::new(&config, Mount::App)
     })
     .await;
-    let owner = app.login(OWNER, PASSWORD).await;
+    let owner = app.login_admin(OWNER, PASSWORD).await;
     let report = expect_json(owner.get(MONITORING).await, StatusCode::OK).await;
     let roles: Vec<&str> = report["instances"]
         .as_array()
@@ -174,7 +174,7 @@ async fn unreachable_idm_is_reported_not_fatal() {
         state.monitoring = MonitoringSetup::new(&config, Mount::App)
     })
     .await;
-    let owner = app.login(OWNER, PASSWORD).await;
+    let owner = app.login_admin(OWNER, PASSWORD).await;
     let report = expect_json(owner.get(MONITORING).await, StatusCode::OK).await;
     let idm = &report["instances"][1];
     assert_eq!(idm["role"], "idm", "{report}");
@@ -247,7 +247,7 @@ async fn server_with(store: Arc<MemoryOpsStore>) -> TestServer {
 #[tokio::test]
 async fn history_and_logs_require_ops_read() {
     let server = TestServer::start().await;
-    let admin = server.login(ADMIN, PASSWORD).await;
+    let admin = server.login_admin(ADMIN, PASSWORD).await;
     let platform_admin_client = platform_admin(&server);
     for path in [HISTORY, LOGS] {
         expect(server.anonymous().get(path).await, StatusCode::UNAUTHORIZED).await;
@@ -273,7 +273,7 @@ async fn history_aggregates_stored_minutes() {
             .unwrap();
     }
     let server = server_with(store).await;
-    let owner = server.login(OWNER, PASSWORD).await;
+    let owner = server.login_admin(OWNER, PASSWORD).await;
 
     let history = expect_json(owner.get(HISTORY).await, StatusCode::OK).await;
     assert_eq!(history["range"], "24h", "默认 24 小时");
@@ -328,7 +328,7 @@ async fn logs_filter_and_paginate() {
         .await
         .unwrap();
     let server = server_with(store).await;
-    let owner = server.login(OWNER, PASSWORD).await;
+    let owner = server.login_admin(OWNER, PASSWORD).await;
 
     let logs = expect_json(owner.get(LOGS).await, StatusCode::OK).await;
     assert_eq!(logs["page_info"]["total"], 3);
@@ -422,7 +422,7 @@ async fn client_errors_land_in_logs_as_web() {
     )
     .await;
 
-    let owner = server.login(OWNER, PASSWORD).await;
+    let owner = server.login_admin(OWNER, PASSWORD).await;
     let logs = expect_json(
         owner.get(&format!("{LOGS}?service=web")).await,
         StatusCode::OK,

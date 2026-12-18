@@ -547,7 +547,7 @@ async fn admin_login_picks_tenant_with_admin_access() {
         "前台登录仍进最近用过的租户"
     );
 
-    let admin_session = server.anonymous();
+    let admin_session = server.admin_browser();
     expect(
         post_admin_login(&admin_session, USER, PASSWORD).await,
         StatusCode::OK,
@@ -614,7 +614,7 @@ async fn platform_admin_without_membership_enters_platform_context() {
     let superadmin = server.login_admin(SUPERADMIN, PASSWORD).await;
     create_account(&superadmin, "ops", &["platform_admin"]).await;
 
-    let client = server.anonymous();
+    let client = server.admin_browser();
     expect(
         post_admin_login(&client, "ops", "secret1").await,
         StatusCode::OK,
@@ -639,7 +639,7 @@ async fn platform_admin_without_membership_enters_platform_context() {
         StatusCode::CREATED,
     )
     .await;
-    let client = server.anonymous();
+    let client = server.admin_browser();
     expect(
         post_admin_login(&client, "ops", "secret1").await,
         StatusCode::OK,

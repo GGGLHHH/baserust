@@ -1183,7 +1183,8 @@ async fn admin_endpoints_gate() {
     for response in all_three(&server.anonymous(), &target, &body).await {
         expect_error(response, StatusCode::UNAUTHORIZED, "unauthorized").await;
     }
-    let user = server.login(USER, PASSWORD).await;
+    // 登录了但没有后台权限:用令牌(浏览器里前台会话本来就到不了后台接口,那是 401,见 http_auth)。
+    let user = server.bearer(&user_token().0);
     for response in all_three(&user, &target, &body).await {
         expect_error(response, StatusCode::FORBIDDEN, "forbidden").await;
     }
