@@ -24,7 +24,7 @@ use tower::ServiceExt; // oneshot
 
 use uuid::Uuid;
 
-use baserust::app::adapters::InProcessProfileDirectory;
+use baserust::app::adapters::{InProcessProfileDirectory, RemoteAccountPlatformRoles};
 use baserust::app::{AppState, build_router};
 use baserust::features::auth::{AppTokenSigner, AppTokenVerifier};
 use baserust::features::auth_audit::{
@@ -132,6 +132,7 @@ async fn test_app() -> TestApp {
             CodeVerification::AnySixDigits,
         )),
         hidden_accounts: Arc::new(StaticHiddenAccounts::new_empty()),
+        account_platform_roles: Arc::new(RemoteAccountPlatformRoles::new(None)),
         probes: Default::default(),
         monitoring: Default::default(),
         cookie_secure: false,
@@ -526,6 +527,7 @@ async fn no_auth_events_backend_is_404_not_panic() {
             CodeVerification::AnySixDigits,
         )),
         hidden_accounts: Arc::new(StaticHiddenAccounts::new_empty()),
+        account_platform_roles: Arc::new(RemoteAccountPlatformRoles::new(None)),
         probes: Default::default(),
         monitoring: Default::default(),
         cookie_secure: false,

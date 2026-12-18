@@ -3,6 +3,7 @@
 //! 加业务模块后,照此对其端点写黑盒测试。
 
 use axum::body;
+use baserust::app::adapters::RemoteAccountPlatformRoles;
 use baserust::app::ops::OpsServices;
 use baserust::app::{AppAuthService, AppContentService, Mount};
 use baserust::features::auth::ScopedTenant;
@@ -89,6 +90,7 @@ fn test_app() -> (Router, String) {
             CodeVerification::AnySixDigits,
         )),
         hidden_accounts: Arc::new(StaticHiddenAccounts::new_empty()),
+        account_platform_roles: Arc::new(RemoteAccountPlatformRoles::new(None)),
         probes: Default::default(),
         monitoring: Default::default(),
         cookie_secure: false,

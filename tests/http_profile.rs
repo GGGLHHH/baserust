@@ -5,7 +5,7 @@
 //!
 //! **资料全局一份**(spec §6.2):`profiles:*` 是**平台级**权限(只有平台管理员持有),租户管理员改不了别人的资料;
 //! 本人自助走 `/profiles/me`(仅登录)。**头像是个人内容**(`ContentScope::Personal`,spec §4.4):只能经
-//! `POST /profiles/me/avatar`(本人)或后台 `POST /admin/auth/users/{id}/avatar`(`users:admin`)上传;
+//! `POST /profiles/me/avatar`(本人)或后台 `POST /admin/users/{id}/avatar`(`users:admin`)上传;
 //! 租户作用域的 `contents/*` 端点看不到它,也不能拿租户内容当头像;头像端点对所有已登录用户可读、跨租户可见。
 //! seed 给**每个** seed 账号都建了初始资料(superadmin / admin 带 display_name,user 的为 null)——
 //! 要"还没有资料"的主体,用自铸令牌的新 user(`fresh_user`)。
@@ -16,9 +16,9 @@
 //! covers: GET /api/v1/frontend/profiles/{user_id}
 //! covers: PUT /api/v1/frontend/profiles/{user_id}
 //! covers: GET /api/v1/frontend/profiles/{user_id}/avatar
-//! covers: GET /api/v1/admin/auth/users/{id}/profile
-//! covers: PUT /api/v1/admin/auth/users/{id}/profile
-//! covers: POST /api/v1/admin/auth/users/{id}/avatar
+//! covers: GET /api/v1/admin/users/{id}/profile
+//! covers: PUT /api/v1/admin/users/{id}/profile
+//! covers: POST /api/v1/admin/users/{id}/avatar
 
 use crate::http_support;
 
@@ -54,11 +54,11 @@ fn avatar_path(id: &str) -> String {
 }
 
 fn admin_profile_path(id: &str) -> String {
-    format!("/api/v1/admin/auth/users/{id}/profile")
+    format!("/api/v1/admin/users/{id}/profile")
 }
 
 fn admin_avatar_path(id: &str) -> String {
-    format!("/api/v1/admin/auth/users/{id}/avatar")
+    format!("/api/v1/admin/users/{id}/avatar")
 }
 
 /// 会话主体的 user id(经 `/frontend/auth/me`)。
@@ -426,7 +426,7 @@ async fn by_id_access_is_platform_only() {
 
 /// 防接管:按 id 改**别人**的资料另要 `platform:superadmins`(只有系统所有者;本端点查不到目标角色,按最高一级收紧)。
 /// 平台管理员(持 `profiles:write:all`)改 superadmin / 普通账号的资料 → 403 且不落库;改自己(按 id)照常;
-/// 改普通账号走后台 `PUT /admin/auth/users/{id}/profile` 照常(那里按目标的平台角色分级判闸)。
+/// 改普通账号走后台 `PUT /admin/users/{id}/profile` 照常(那里按目标的平台角色分级判闸)。
 /// 超管经本端点改别人也 403(走后台接口);系统所有者改别人仍可。
 #[tokio::test]
 async fn platform_admin_cannot_put_others_profile_by_id() {

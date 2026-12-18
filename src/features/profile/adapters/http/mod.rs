@@ -18,7 +18,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(routes::get_user_avatar))
 }
 
-/// 后台资料管理(admin 组;路径在 /users/{id} 下,与 users::admin_router 并挂)。
+/// 后台资料管理(admin 组的 /users/{id} 下;归 app 进程 —— 资料和头像在 app 库)。
 pub fn admin_router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(routes::get_user_profile, routes::set_user_profile))

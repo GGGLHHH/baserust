@@ -6,9 +6,9 @@
 //! - 按 id 读 / 改任意人的资料用 `profiles:*`,它们是**平台级**权限(只有平台管理员有):租户管理员不能改
 //!   所有人的全局资料,租户成员也读不到别的租户的人的资料(含 phone)。PUT 的 ownership 用
 //!   `data_access(ProfileWriteAll)`,越权给 **403 而非 404**(持 `profiles:read` 的人本就可读,存在性不敏感)。
-//!   **按 id 改别人**另要 `platform:superadmins`(只有系统所有者):这个端点在 app 进程,app 里的 idm 仓储是内存占位,
-//!   查不到目标的平台角色,没法像后台那样按目标分级判防接管闸 —— 只好按最高一级一律收紧。平台管理员 / 超管改别人的资料
-//!   走后台 `PUT /admin/auth/users/{id}/profile`(idm 进程,有分级的 `guard_platform_account`)。
+//!   **按 id 改别人**另要 `platform:superadmins`(只有系统所有者):这个端点不按目标分级判防接管闸(不去查目标的平台
+//!   角色),按最高一级一律收紧。平台管理员 / 超管改别人的资料
+//!   走后台 `PUT /admin/users/{id}/profile`(按目标分级的 `guard_platform_account`,目标的角色经内部接口问 idm)。
 //!
 //! **头像是个人内容**(`ContentScope::Personal`,spec §4.4):不属于任何租户,只有本人(或后台 `users:admin`)
 //! 能上传 / 替换;头像端点对所有已登录用户可读、跨租户可见。租户作用域的内容不能当头像(绑定 422)。
@@ -84,7 +84,7 @@ pub async fn get_my_profile(
 }
 
 /// 按 id 全量替换 upsert 资料(`profiles:write`,**平台级**);改别人还要 `profiles:write:all` **和** `platform:superadmins`
-/// (只有系统所有者 —— 本端点查不到目标角色,按最高一级收紧;平台管理员 / 超管改别人走后台 `PUT /admin/auth/users/{id}/profile`)。
+/// (只有系统所有者 —— 本端点不查目标角色,按最高一级收紧;平台管理员 / 超管改别人走后台 `PUT /admin/users/{id}/profile`)。
 /// 未建 → 201,已有 → 200(PUT 即建即替,RFC 7231 本义;profile 无独立 POST)。本人改自己走 `PUT /profiles/me`。
 #[utoipa::path(
     put,
@@ -120,7 +120,7 @@ pub async fn put_profile(
         return Err(AppError::Forbidden.into());
     }
     // 防接管:改别人的资料另要 platform:superadmins(只有系统所有者)。不按目标的平台角色分级(后台那套
-    // guard_platform_account):本端点归 app 进程,app 里的 idm 仓储是内存占位,查不到目标 → 按最高一级收紧。
+    // guard_platform_account):按最高一级收紧,不用查目标。
     if user_id != user.0.id {
         state
             .policy
@@ -267,7 +267,7 @@ pub async fn get_user_avatar(
         .map_err(|e| AppError::Internal(e.into()).into())
 }
 
-// ── 后台资料管理(admin 组,路径仍在 /users/{id} 下、归 users:admin 授权面;
+// ── 后台资料管理(admin 组的 /admin/users/{id} 下,**归 app 进程**:资料和头像在 app 库;归 users:admin 授权面;
 //    handler 归 profile 模块:只编排 state.profiles/state.contents,与 users 模块零耦合;
 //    写操作对持平台角色的账号另要分级的 platform:roles / platform:superadmins —— 防接管闸经组合根 `AppState::guard_platform_account`;
 //    隐藏账号(系统所有者)一律 404,经 `AppState::reject_hidden_account`,先于任何闸和写)──
@@ -282,7 +282,8 @@ pub async fn get_user_avatar(
         (status = 200, description = "用户资料", body = ProfileResponse),
         (status = 401, description = "未认证", body = ErrorBody),
         (status = 403, description = "无 users:admin 权限", body = ErrorBody),
-        (status = 404, description = "资料未建 / 隐藏账号(系统所有者)", body = ErrorBody)
+        (status = 404, description = "资料未建 / 隐藏账号(系统所有者)", body = ErrorBody),
+        (status = 503, description = "查不到目标账号的平台角色(分进程时问不到 idm)", body = ErrorBody)
     )
 )]
 pub async fn get_user_profile(
@@ -311,7 +312,8 @@ pub async fn get_user_profile(
         (status = 401, description = "未认证", body = ErrorBody),
         (status = 403, description = "无 users:admin 权限 / 目标持平台角色而无对应的 platform:roles / platform:superadmins", body = ErrorBody),
         (status = 404, description = "隐藏账号(系统所有者)", body = ErrorBody),
-        (status = 422, description = "校验失败 / 头像非法", body = ErrorBody)
+        (status = 422, description = "校验失败 / 头像非法", body = ErrorBody),
+        (status = 503, description = "查不到目标账号的平台角色(分进程时问不到 idm)", body = ErrorBody)
     )
 )]
 pub async fn set_user_profile(
@@ -325,9 +327,8 @@ pub async fn set_user_profile(
     state
         .policy
         .require_scoped(&user.0, &scope.0, Permission::UsersAdmin)?;
-    // 隐藏账号(系统所有者)→ 404,先于防接管闸与任何写;防接管(分级):改平台管理员的资料要 platform:roles,
+    // 先于任何写:隐藏账号(系统所有者)→ 404;防接管(分级):改平台管理员的资料要 platform:roles,
     // 改超管的要 platform:superadmins
-    state.reject_hidden_account(id).await?;
     state.guard_platform_account(&user.0, &scope.0, id).await?;
     let PutProfileOutcome { profile: view, .. } =
         state.profiles.put(id, input.into(), &ctx).await?;
@@ -349,7 +350,8 @@ pub async fn set_user_profile(
         (status = 403, description = "无 users:admin 权限 / 目标持平台角色而无对应的 platform:roles / platform:superadmins", body = ErrorBody),
         (status = 404, description = "隐藏账号(系统所有者)", body = ErrorBody),
         (status = 413, description = "文件超过 10 MiB(payload_too_large)", body = ErrorBody),
-        (status = 422, description = "缺 file 部分 / 非 image", body = ErrorBody)
+        (status = 422, description = "缺 file 部分 / 非 image", body = ErrorBody),
+        (status = 503, description = "查不到目标账号的平台角色(分进程时问不到 idm)", body = ErrorBody)
     )
 )]
 pub async fn set_user_avatar(
@@ -363,8 +365,7 @@ pub async fn set_user_avatar(
     state
         .policy
         .require_scoped(&user.0, &scope.0, Permission::UsersAdmin)?;
-    // 隐藏账号 → 404(在读上传内容、任何写之前)
-    state.reject_hidden_account(id).await?;
+    // 隐藏账号 → 404、防接管闸:都在读上传内容、任何写之前
     state.guard_platform_account(&user.0, &scope.0, id).await?;
 
     let view = upload_and_bind_avatar(&state, id, &mut multipart, &ctx).await?;

@@ -24,7 +24,7 @@ use axum::http::{Request, StatusCode};
 use axum::response::Response;
 use tower::ServiceExt; // oneshot
 
-use baserust::app::adapters::InProcessProfileDirectory;
+use baserust::app::adapters::{InProcessProfileDirectory, RemoteAccountPlatformRoles};
 use baserust::app::{AppState, Mount, build_router};
 use baserust::features::auth::{AppTokenSigner, AppTokenVerifier};
 use baserust::features::phone_login::{CodeVerification, DevSmsSender, PhoneCodeService};
@@ -150,6 +150,7 @@ async fn tenancy_app(config: Config) -> Harness {
             CodeVerification::AnySixDigits,
         )),
         hidden_accounts: Arc::new(StaticHiddenAccounts::new_empty()),
+        account_platform_roles: Arc::new(RemoteAccountPlatformRoles::new(None)),
         probes: Default::default(),
         monitoring: Default::default(),
         cookie_secure: false,

@@ -4,6 +4,7 @@
 //! 覆盖:multipart 上传→下载往返、get/list、401(未认证)、403(缺 contents:write)、404(不存在)。
 
 use axum::body;
+use baserust::app::adapters::RemoteAccountPlatformRoles;
 use baserust::app::ops::OpsServices;
 use baserust::app::{AppAuthService, AppContentService};
 use baserust::features::auth::ScopedTenant;
@@ -107,6 +108,7 @@ fn test_app_with_store(store: Arc<dyn content::ObjectStore>) -> TestApp {
             CodeVerification::AnySixDigits,
         )),
         hidden_accounts: Arc::new(StaticHiddenAccounts::new_empty()),
+        account_platform_roles: Arc::new(RemoteAccountPlatformRoles::new(None)),
         probes: Default::default(),
         monitoring: Default::default(),
         cookie_secure: false,

@@ -34,7 +34,7 @@ use utoipa::OpenApi;
 use utoipa::openapi::OpenApi as OpenApiSpec;
 use utoipa_axum::router::OpenApiRouter;
 
-use crate::app::{AppState, client_errors, hidden_accounts, monitoring};
+use crate::app::{AppState, account_platform_roles, client_errors, hidden_accounts, monitoring};
 use crate::features::{auth, auth_audit, content, ops, profile, tenants, users, widget};
 use crate::health;
 use crate::infra::client_context::{self, TrustedHops};
@@ -88,25 +88,21 @@ pub fn build_router(state: AppState, config: &Config, mount: Mount) -> Router {
             .merge(authorization::router());
         admin = admin
             .merge(widget::admin_router())
+            // 后台改别人的资料 / 头像:写 app schema(profiles / contents),所以归 app 进程、不在 /admin/auth 下
+            // (nginx 把 /admin/auth 整段转给 idm)。账号的平台角色经 AppState::account_platform_roles 问 idm。
+            .merge(profile::admin_router())
             .merge(monitoring::admin_router())
             .merge(ops::admin_router());
     }
     if needs_idm {
         public = public.merge(auth::public_router());
         frontend = frontend.merge(auth::me_router());
-        // 后台资料/头像端点写 app schema(profiles/contents):只在同进程也连了 app 侧
-        // (Mount::Both)时挂 —— 纯 idm 进程的 profiles/contents 是内存占位 repo,挂上去
-        // 写操作会 200 却静默丢失、重启蒸发(fail-closed:不挂 → 404,镜像 auth_audit 未接线范式)。
-        // ponytail: 分进程拓扑要启用它,需给 idm 进程连 app 库,或把路径挪出 /admin/auth 前缀归 app 进程。
         // 租户成员管理(租户级)和账号管理同挂 /admin/auth;平台租户管理挂 /admin/platform —— 两者都是 idm 的
         // 租户 / 成员 / 会话原语,归 idm 进程(nginx 把 /api/v1/admin/platform/ 也转给 idm)。
-        let mut auth_admin = OpenApiRouter::new()
+        let auth_admin = OpenApiRouter::new()
             .merge(users::admin_router())
             .merge(tenants::members_router())
             .merge(auth_audit::admin_router());
-        if needs_app {
-            auth_admin = auth_admin.merge(profile::admin_router());
-        }
         admin = admin
             .merge(auth::admin_router())
             .nest("/auth", auth_admin)
@@ -129,11 +125,12 @@ pub fn build_router(state: AppState, config: &Config, mount: Mount) -> Router {
     let (router, mut api) = api_router.split_for_parts();
     // per-operation security 由单一来源表注入(必须 split 后做,modifier 跑时 paths 还空)。
     openapi::inject_operation_security(&mut api);
-    // 纯 idm 进程:给 app 用的内部端点 —— 汇总监控、隐藏账号名单(不进 OpenAPI、不鉴权;nginx 不转发 /internal,外部到不了)。
+    // 纯 idm 进程:给 app 用的内部端点 —— 汇总监控、隐藏账号名单、账号的平台角色(不进 OpenAPI、不鉴权;nginx 不转发 /internal,外部到不了)。
     let router = if matches!(mount, Mount::Idm) {
         router
             .merge(monitoring::internal_router())
             .merge(hidden_accounts::internal_router())
+            .merge(account_platform_roles::internal_router())
     } else {
         router
     };
@@ -290,6 +287,7 @@ pub fn api_spec() -> OpenApiSpec {
                     "/admin",
                     OpenApiRouter::new()
                         .merge(widget::admin_router())
+                        .merge(profile::admin_router())
                         .merge(monitoring::admin_router())
                         .merge(ops::admin_router())
                         .merge(auth::admin_router())
@@ -298,7 +296,6 @@ pub fn api_spec() -> OpenApiSpec {
                             OpenApiRouter::new()
                                 .merge(users::admin_router())
                                 .merge(tenants::members_router())
-                                .merge(profile::admin_router())
                                 .merge(auth_audit::admin_router()),
                         )
                         .nest("/platform", tenants::platform_router())

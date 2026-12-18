@@ -5,6 +5,7 @@
 //! 路由(`build_router`,内存 repo、无 DB)—— 等于"app 拥有 auth HTTP"的黑盒回归。
 
 use axum::body;
+use baserust::app::adapters::RemoteAccountPlatformRoles;
 use baserust::app::ops::OpsServices;
 use baserust::app::{AppAuthService, AppContentService};
 use baserust::features::profile::{InMemoryProfileRepo, ProfileService, StaticAvatarProbe};
@@ -74,6 +75,7 @@ fn test_app() -> Router {
             CodeVerification::AnySixDigits,
         )),
         hidden_accounts: Arc::new(StaticHiddenAccounts::new_empty()),
+        account_platform_roles: Arc::new(RemoteAccountPlatformRoles::new(None)),
         probes: Default::default(),
         monitoring: Default::default(),
         cookie_secure: false,

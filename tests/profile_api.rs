@@ -28,7 +28,7 @@ use axum::response::Response;
 use tower::ServiceExt; // oneshot
 use uuid::Uuid;
 
-use baserust::app::adapters::ContentAvatarProbe;
+use baserust::app::adapters::{ContentAvatarProbe, RemoteAccountPlatformRoles};
 use baserust::app::{AppState, Mount, build_router};
 use baserust::features::auth::{AppTokenSigner, AppTokenVerifier};
 use baserust::features::phone_login::{CodeVerification, DevSmsSender, PhoneCodeService};
@@ -127,6 +127,7 @@ fn test_app() -> TestApp {
             CodeVerification::AnySixDigits,
         )),
         hidden_accounts: Arc::new(StaticHiddenAccounts::new_empty()),
+        account_platform_roles: Arc::new(RemoteAccountPlatformRoles::new(None)),
         probes: Default::default(),
         monitoring: Default::default(),
         cookie_secure: false,
