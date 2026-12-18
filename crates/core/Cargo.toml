@@ -16,7 +16,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 garde = { version = "0.23", features = ["derive", "email"] }
 uuid = { version = "1", features = ["v7", "serde"] }
-time = { version = "0.3", features = ["serde-well-known"] }
+time = { version = "0.3", features = ["serde-well-known", "macros"] }
 thiserror = "2"
 anyhow = "1"
 async-trait = "0.1"
@@ -25,6 +25,10 @@ tokio = { version = "1", features = ["sync", "time", "macros", "rt"] }
 tracing = "0.1"
 # 短信验证码:只用操作系统的随机数源(和 idm 同一版本、同一组 feature,不新增依赖)。
 rand = { version = "0.10", default-features = false, features = ["sys_rng"] }
+# 运维(1Panel 批量建站):中文域名转 punycode、预览指纹、并发跑多个域名。
+idna = "1"
+sha2 = "0.10"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "test-util"] }

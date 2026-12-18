@@ -80,6 +80,39 @@ pub const OPERATION_PERMISSIONS: &[OperationAuthorization] = &[
         operation_id: "list_monitoring_logs",
         permission: PermissionRequirement::All(&[Permission::OpsRead]),
     },
+    // 运维:1Panel 面板设置与批量建站 ops:manage(系统所有者独占;拿得到面板就拿得到那台服务器)
+    OperationAuthorization {
+        operation_id: "get_panel_settings",
+        permission: PermissionRequirement::All(&[Permission::OpsManage]),
+    },
+    OperationAuthorization {
+        operation_id: "update_panel_settings",
+        permission: PermissionRequirement::All(&[Permission::OpsManage]),
+    },
+    OperationAuthorization {
+        operation_id: "test_panel_connection",
+        permission: PermissionRequirement::All(&[Permission::OpsManage]),
+    },
+    OperationAuthorization {
+        operation_id: "read_panel_certificate",
+        permission: PermissionRequirement::All(&[Permission::OpsManage]),
+    },
+    OperationAuthorization {
+        operation_id: "preview_site_batch",
+        permission: PermissionRequirement::All(&[Permission::OpsManage]),
+    },
+    OperationAuthorization {
+        operation_id: "create_site_batch",
+        permission: PermissionRequirement::All(&[Permission::OpsManage]),
+    },
+    OperationAuthorization {
+        operation_id: "list_site_batches",
+        permission: PermissionRequirement::All(&[Permission::OpsManage]),
+    },
+    OperationAuthorization {
+        operation_id: "get_site_batch",
+        permission: PermissionRequirement::All(&[Permission::OpsManage]),
+    },
     OperationAuthorization {
         operation_id: "widget_events",
         permission: PermissionRequirement::All(&[Permission::WidgetRead]),

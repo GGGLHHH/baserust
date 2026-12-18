@@ -2,6 +2,7 @@
 //! SmartIp 从 `X-Forwarded-For` 取 IP(oneshot 无 ConnectInfo,但带该 header 即可)。
 
 use axum::body;
+use baserust::app::ops::OpsServices;
 use baserust::app::{AppAuthService, AppContentService};
 use baserust::features::profile::{InMemoryProfileRepo, ProfileService, StaticAvatarProbe};
 use baserust::features::tenants::{StaticMemberProfiles, TenantAdminService};
@@ -95,6 +96,7 @@ fn rate_limited_app(per_second: u32, burst: u32) -> Router {
         app_system_pool: None,
         content_system_pool: None,
         search_system_pool: None,
+        ops: OpsServices::new_in_memory(),
     };
     let config = Config {
         rate_limit_enabled: true,
@@ -260,6 +262,7 @@ async fn rate_limit_off_by_default_lets_all_through() {
         app_system_pool: None,
         content_system_pool: None,
         search_system_pool: None,
+        ops: OpsServices::new_in_memory(),
     };
     let app = build_router(state, &Config::default(), Mount::Both);
     for _ in 0..10 {

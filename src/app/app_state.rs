@@ -13,6 +13,7 @@ use crate::app::adapters::{
     MemberSearchAdapter, SearchIndexAdapter,
 };
 use crate::app::monitoring::MonitoringSetup;
+use crate::app::ops::{OpsServices, OpsWorker};
 use crate::app::probes::{ProbePool, Probes};
 use crate::app::router::Mount;
 use crate::app::seed::{self, IdmSeedRepos, SeedData};
@@ -146,6 +147,8 @@ pub struct AppState {
     pub content_system_pool: Option<PgPool>,
     /// search 的 system 连接池(见 [`Self::app_system_pool`])。
     pub search_system_pool: Option<PgPool>,
+    /// 运维:1Panel 面板设置与批量建站(ops schema;接口只挂 app 进程)。测试里 `OpsServices::new_in_memory()`。
+    pub ops: OpsServices,
 }
 
 /// idm 仓储五件套,`AppState::try_new` 按有无 idm 库二选一装配。
@@ -176,6 +179,8 @@ pub struct BackgroundTasks {
     pub auth_retention: Option<AuthRetentionJob>,
     /// 发件箱、会话这些只增不减的表的保留期清理。
     pub table_retentions: Vec<TableRetention>,
+    /// 1Panel 批量建站的后台执行器(只在 app 进程起:提交的批次由收下它的进程执行)。
+    pub ops_worker: Option<OpsWorker>,
 }
 
 impl AppState {
@@ -604,6 +609,7 @@ impl AppState {
         .filter_map(|(name, pool)| pool.clone().map(|pool| ProbePool { name, pool }))
         .collect();
         let probes = Probes::new(probe_pools, probe_nats);
+        let (ops, ops_worker) = OpsServices::try_new(config, ops_pool.as_ref())?;
 
         Ok(AssembledApp {
             state: Self {
@@ -627,6 +633,7 @@ impl AppState {
                 app_system_pool,
                 content_system_pool,
                 search_system_pool,
+                ops,
             },
             background_tasks: BackgroundTasks {
                 relays: outbox_relays,
@@ -634,6 +641,7 @@ impl AppState {
                 auth_projector,
                 auth_retention,
                 table_retentions,
+                ops_worker: needs_app.then_some(ops_worker),
             },
         })
     }

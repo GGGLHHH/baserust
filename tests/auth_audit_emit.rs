@@ -4,6 +4,7 @@
 //! `idm::InMemoryOutboxRepo`,断言各生命周期端点确实把对应事件落进发件箱。
 
 use axum::body;
+use baserust::app::ops::OpsServices;
 use baserust::app::{AppAuthService, AppContentService};
 use baserust::features::profile::ProfileRepo;
 use baserust::features::tenants::{StaticMemberProfiles, TenantAdminService};
@@ -159,6 +160,7 @@ async fn tenancy_app(config: Config) -> Harness {
         app_system_pool: None,
         content_system_pool: None,
         search_system_pool: None,
+        ops: OpsServices::new_in_memory(),
     };
     let app = build_router(state, &config, Mount::Both);
     Harness {

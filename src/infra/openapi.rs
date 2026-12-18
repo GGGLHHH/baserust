@@ -50,7 +50,8 @@ use crate::kernel::authorization::{self, Permission};
         (name = "users", description = "后台账号管理(平台级):CRUD/平台角色/密码/资料/认证审计"),
         (name = "tenants", description = "平台租户管理(平台级):建 / 改名 / 停用租户,管理任意租户的成员"),
         (name = "members", description = "本租户成员管理(租户级):成员列表 / 按用户名加入已有账号 / 设租户角色 / 移出"),
-        (name = "monitoring", description = "系统监控:后台监控页(依赖健康/流量/数据库/后台任务/进程资源)与前端错误上报")
+        (name = "monitoring", description = "系统监控:后台监控页(依赖健康/流量/数据库/后台任务/进程资源)与前端错误上报"),
+        (name = "ops", description = "运维(系统所有者独占):1Panel 面板连接设置、批量建站")
     )
 )]
 pub struct ApiDoc;

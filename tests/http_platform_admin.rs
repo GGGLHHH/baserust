@@ -346,7 +346,7 @@ async fn platform_admin_cannot_see_monitoring_or_audit() {
     }
 
     let permissions = list_permissions(&platform_admin).await;
-    for absent in ["ops:read", "audit:read", "platform:roles"] {
+    for absent in ["ops:read", "ops:manage", "audit:read", "platform:roles"] {
         assert!(
             !permissions.contains(&absent.to_owned()),
             "平台管理员不该有 {absent}: {permissions:?}"
@@ -370,7 +370,7 @@ async fn platform_admin_cannot_see_monitoring_or_audit() {
             "superadmin 应有 {present}: {permissions:?}"
         );
     }
-    for absent in ["ops:read", "platform:superadmins"] {
+    for absent in ["ops:read", "ops:manage", "platform:superadmins"] {
         assert!(
             !permissions.contains(&absent.to_owned()),
             "superadmin 不该有所有者独占的 {absent}: {permissions:?}"
@@ -379,6 +379,7 @@ async fn platform_admin_cannot_see_monitoring_or_audit() {
     let permissions = list_permissions(&owner).await;
     for present in [
         "ops:read",
+        "ops:manage",
         "platform:superadmins",
         "audit:read",
         "platform:roles",
@@ -746,7 +747,7 @@ async fn owner_appoints_and_revokes_superadmins() {
         permissions.contains(&"audit:read".to_owned()),
         "{permissions:?}"
     );
-    for absent in ["platform:superadmins", "ops:read"] {
+    for absent in ["platform:superadmins", "ops:read", "ops:manage"] {
         assert!(
             !permissions.contains(&absent.to_owned()),
             "超管不该有 {absent}:{permissions:?}"

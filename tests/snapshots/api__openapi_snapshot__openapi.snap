@@ -305,6 +305,17 @@ expression: spec
         ],
         "type": "object"
       },
+      "CertificatePreviewChange": {
+        "description": "证书会怎么变。",
+        "enum": [
+          "request",
+          "replace",
+          "reuse",
+          "retry",
+          "wait"
+        ],
+        "type": "string"
+      },
       "ChangePasswordRequest": {
         "description": "修改密码。",
         "properties": {
@@ -575,6 +586,30 @@ expression: spec
         },
         "type": "object"
       },
+      "CreateSiteBatchRequest": {
+        "description": "提交一批。内容必须和确认过的那次预览一致,面板现状变了会被拒绝(409)。",
+        "properties": {
+          "domains": {
+            "type": "string"
+          },
+          "fingerprint": {
+            "description": "确认过的那次预览返回的 `fingerprint`。",
+            "type": "string"
+          },
+          "keep_certificate": {
+            "type": "boolean"
+          },
+          "proxy": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "domains",
+          "proxy",
+          "fingerprint"
+        ],
+        "type": "object"
+      },
       "CreateTenantRequest": {
         "description": "建租户。slug:1-63 个小写字母 / 数字 / 连字符,不以连字符开头或结尾,全局唯一(含已删的);name 1..=100。",
         "properties": {
@@ -728,6 +763,37 @@ expression: spec
           "name",
           "ok",
           "latency_ms"
+        ],
+        "type": "object"
+      },
+      "DomainPreviewItem": {
+        "properties": {
+          "certificate": {
+            "$ref": "#/components/schemas/CertificatePreviewChange"
+          },
+          "domain": {
+            "type": "string"
+          },
+          "shares_certificate_with": {
+            "description": "现在和哪些域名共用一张证书。",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "sites": {
+            "description": "现在挂着这个域名的网站。",
+            "items": {
+              "$ref": "#/components/schemas/SitePreviewItem"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "domain",
+          "sites",
+          "certificate",
+          "shares_certificate_with"
         ],
         "type": "object"
       },
@@ -1119,6 +1185,21 @@ expression: spec
           "combined"
         ],
         "type": "string"
+      },
+      "InvalidDomainItem": {
+        "properties": {
+          "raw": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "raw",
+          "reason"
+        ],
+        "type": "object"
       },
       "IpStat": {
         "properties": {
@@ -2057,6 +2138,73 @@ expression: spec
         ],
         "type": "object"
       },
+      "Page_SiteBatchSummaryItem": {
+        "description": "统一分页响应。utoipa 5 把 `Page<WidgetView>` 渲染成 schema `Page_WidgetView`(泛型自动命名),\npath 自动收集,无需 `#[aliases]`(v5 已移除)。由核心 `Page<T>` 经 [`Page::from_core`] 转来。",
+        "properties": {
+          "items": {
+            "items": {
+              "properties": {
+                "created_at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "failed": {
+                  "format": "int64",
+                  "type": "integer"
+                },
+                "finished_at": {
+                  "format": "date-time",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "id": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "proxy": {
+                  "type": "string"
+                },
+                "status": {
+                  "$ref": "#/components/schemas/SiteBatchStatus"
+                },
+                "submitted_by": {
+                  "type": "string"
+                },
+                "succeeded": {
+                  "format": "int64",
+                  "type": "integer"
+                },
+                "total": {
+                  "format": "int64",
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "id",
+                "submitted_by",
+                "proxy",
+                "status",
+                "created_at",
+                "total",
+                "succeeded",
+                "failed"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "page_info": {
+            "$ref": "#/components/schemas/PageInfo"
+          }
+        },
+        "required": [
+          "items",
+          "page_info"
+        ],
+        "type": "object"
+      },
       "Page_TenantView": {
         "description": "统一分页响应。utoipa 5 把 `Page<WidgetView>` 渲染成 schema `Page_WidgetView`(泛型自动命名),\npath 自动收集,无需 `#[aliases]`(v5 已移除)。由核心 `Page<T>` 经 [`Page::from_core`] 转来。",
         "properties": {
@@ -2175,6 +2323,124 @@ expression: spec
         ],
         "type": "object"
       },
+      "PanelApiKeyState": {
+        "description": "存着的面板密钥现在是什么状况。密钥本身永远不出现在响应里。",
+        "enum": [
+          "missing",
+          "set",
+          "unreadable"
+        ],
+        "type": "string"
+      },
+      "PanelCertificateResponse": {
+        "properties": {
+          "fingerprint": {
+            "description": "SHA-256,64 位小写十六进制。",
+            "type": "string"
+          }
+        },
+        "required": [
+          "fingerprint"
+        ],
+        "type": "object"
+      },
+      "PanelConnectionResponse": {
+        "description": "用存着的设置连一次面板的结果。",
+        "properties": {
+          "acme_account_email": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "connected": {
+            "type": "boolean"
+          },
+          "http_port": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "https_port": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "reason": {
+            "description": "用不了的原因;只在 `connected` 为 false 时有。",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "connected"
+        ],
+        "type": "object"
+      },
+      "PanelSettingsResponse": {
+        "description": "1Panel 连接设置(全系统一份)。",
+        "properties": {
+          "acme_account_email": {
+            "description": "空串 = 用 Let's Encrypt 账户。",
+            "type": "string"
+          },
+          "address": {
+            "description": "还没保存过时为空串。",
+            "type": "string"
+          },
+          "allowed_proxies": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "api_key_state": {
+            "$ref": "#/components/schemas/PanelApiKeyState"
+          },
+          "https_check_host": {
+            "type": "string"
+          },
+          "master_key_configured": {
+            "description": "服务端配了主密钥 `OPS_SECRET_KEY` 没有。没配时面板密钥存不了,批量建站用不了。",
+            "type": "boolean"
+          },
+          "trusted_certificate": {
+            "description": "只信任这张面板证书(SHA-256 指纹)。空串 = 按系统信任的机构正常校验。",
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updated_by": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "master_key_configured",
+          "address",
+          "trusted_certificate",
+          "api_key_state",
+          "https_check_host",
+          "acme_account_email",
+          "allowed_proxies"
+        ],
+        "type": "object"
+      },
       "Perm": {
         "description": "权限词表的**唯一真相**(封闭集)。handler 用变体 `Permission::WidgetWrite`,拼错=编译错。\nwire 串(TOML / JWT scope)经 `rename` 映射;未知串 → 反序列化失败 → 启动期挡住(fail-fast)。\n加权限 = 加一个变体 + `rename`,别处不动。",
         "enum": [
@@ -2191,6 +2457,7 @@ expression: spec
           "users:admin",
           "tenants:admin",
           "ops:read",
+          "ops:manage",
           "audit:read",
           "platform:roles",
           "platform:superadmins",
@@ -2347,6 +2614,27 @@ expression: spec
         "required": [
           "content",
           "object"
+        ],
+        "type": "object"
+      },
+      "PreviewSiteBatchRequest": {
+        "description": "预览一批:什么都不改,只查清面板现状。",
+        "properties": {
+          "domains": {
+            "description": "原样粘贴的文字:空白、逗号、分号、顿号分隔;单独的 IP 会被跳过。",
+            "type": "string"
+          },
+          "keep_certificate": {
+            "description": "已有可用证书时沿用,不重新申请(只建网站)。",
+            "type": "boolean"
+          },
+          "proxy": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "domains",
+          "proxy"
         ],
         "type": "object"
       },
@@ -2518,6 +2806,17 @@ expression: spec
             ]
           }
         },
+        "type": "object"
+      },
+      "ReadPanelCertificateRequest": {
+        "properties": {
+          "address": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "address"
+        ],
         "type": "object"
       },
       "ReadinessCheck": {
@@ -2805,6 +3104,310 @@ expression: spec
         ],
         "type": "string"
       },
+      "SharedCertificatePreviewItem": {
+        "properties": {
+          "domains": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "still_needed_by": {
+            "description": "还离不开它的域名。为空表示这批都成功后会删掉它。",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "domains",
+          "still_needed_by"
+        ],
+        "type": "object"
+      },
+      "SiteBatchCertificateOutcome": {
+        "enum": [
+          "issued",
+          "replaced",
+          "reused",
+          "failed"
+        ],
+        "type": "string"
+      },
+      "SiteBatchDomain": {
+        "properties": {
+          "certificate": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SiteBatchCertificateOutcome"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "domain": {
+            "type": "string"
+          },
+          "https": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SiteBatchHttpsOutcome"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "note": {
+            "description": "处理中是当前动作,结束后是给人看的说明或失败原因。",
+            "type": "string"
+          },
+          "site": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SiteBatchSiteOutcome"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/SiteBatchDomainStatus"
+          },
+          "step": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SiteBatchStep",
+                "description": "正在做的、或失败时停在的那一步。"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "domain",
+          "status",
+          "note"
+        ],
+        "type": "object"
+      },
+      "SiteBatchDomainStatus": {
+        "enum": [
+          "waiting",
+          "running",
+          "succeeded",
+          "failed"
+        ],
+        "type": "string"
+      },
+      "SiteBatchHttpsOutcome": {
+        "enum": [
+          "active",
+          "failed"
+        ],
+        "type": "string"
+      },
+      "SiteBatchPreviewResponse": {
+        "properties": {
+          "acme_account_email": {
+            "type": "string"
+          },
+          "domains": {
+            "items": {
+              "$ref": "#/components/schemas/DomainPreviewItem"
+            },
+            "type": "array"
+          },
+          "fingerprint": {
+            "description": "这次的输入加面板现状的摘要,提交时原样带回。",
+            "type": "string"
+          },
+          "invalid": {
+            "items": {
+              "$ref": "#/components/schemas/InvalidDomainItem"
+            },
+            "type": "array"
+          },
+          "proxy": {
+            "type": "string"
+          },
+          "shared_certificates": {
+            "items": {
+              "$ref": "#/components/schemas/SharedCertificatePreviewItem"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "proxy",
+          "domains",
+          "invalid",
+          "shared_certificates",
+          "acme_account_email",
+          "fingerprint"
+        ],
+        "type": "object"
+      },
+      "SiteBatchResponse": {
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "domains": {
+            "description": "按提交时的顺序。",
+            "items": {
+              "$ref": "#/components/schemas/SiteBatchDomain"
+            },
+            "type": "array"
+          },
+          "finished_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "keep_certificate": {
+            "type": "boolean"
+          },
+          "proxy": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/SiteBatchStatus"
+          },
+          "submitted_by": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "submitted_by",
+          "proxy",
+          "keep_certificate",
+          "status",
+          "created_at",
+          "domains"
+        ],
+        "type": "object"
+      },
+      "SiteBatchSiteOutcome": {
+        "enum": [
+          "created",
+          "replaced",
+          "split",
+          "failed"
+        ],
+        "type": "string"
+      },
+      "SiteBatchStatus": {
+        "enum": [
+          "running",
+          "completed",
+          "interrupted"
+        ],
+        "type": "string"
+      },
+      "SiteBatchStep": {
+        "description": "一个域名的三步:证书 → 网站 → HTTPS 实测。",
+        "enum": [
+          "certificate",
+          "site",
+          "https"
+        ],
+        "type": "string"
+      },
+      "SiteBatchSummaryItem": {
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "failed": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "finished_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "proxy": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/SiteBatchStatus"
+          },
+          "submitted_by": {
+            "type": "string"
+          },
+          "succeeded": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "total": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "submitted_by",
+          "proxy",
+          "status",
+          "created_at",
+          "total",
+          "succeeded",
+          "failed"
+        ],
+        "type": "object"
+      },
+      "SitePreviewChange": {
+        "description": "已有的网站会怎么变。",
+        "enum": [
+          "delete",
+          "split"
+        ],
+        "type": "string"
+      },
+      "SitePreviewItem": {
+        "properties": {
+          "change": {
+            "$ref": "#/components/schemas/SitePreviewChange"
+          },
+          "name": {
+            "type": "string"
+          },
+          "other_domains": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "name",
+          "change",
+          "other_domains"
+        ],
+        "type": "object"
+      },
       "SortOrder": {
         "description": "排序方向(线格式)。默认 `Desc`(最新/最大在前)。",
         "enum": [
@@ -3026,6 +3629,46 @@ expression: spec
         },
         "required": [
           "username"
+        ],
+        "type": "object"
+      },
+      "UpdatePanelSettingsRequest": {
+        "description": "保存 1Panel 连接设置(全量替换)。不 derive `Debug`:里面有明文密钥。",
+        "properties": {
+          "acme_account_email": {
+            "description": "用面板里哪个 ACME 账户签证书(按邮箱认)。留空 = Let's Encrypt 账户。",
+            "type": "string"
+          },
+          "address": {
+            "description": "面板地址,可以整段粘贴浏览器地址栏(安全入口那段路径会去掉)。",
+            "type": "string"
+          },
+          "allowed_proxies": {
+            "description": "批量建站允许的反代地址。",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "api_key": {
+            "description": "不传或留空 = 沿用存着的那把。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "https_check_host": {
+            "description": "留空 = 用面板地址的主机。",
+            "type": "string"
+          },
+          "trusted_certificate": {
+            "description": "只信任这个指纹的面板证书。留空 = 正常校验;地址不是 https 时不起作用。",
+            "type": "string"
+          }
+        },
+        "required": [
+          "address",
+          "allowed_proxies"
         ],
         "type": "object"
       },
@@ -3377,6 +4020,7 @@ expression: spec
               "contents:write:all": "write contents (all)",
               "members:admin": "admin members",
               "members:read": "read members",
+              "ops:manage": "manage ops",
               "ops:read": "read ops",
               "platform:roles": "roles platform",
               "platform:superadmins": "superadmins platform",
@@ -3825,6 +4469,11 @@ expression: spec
           },
           {
             "oauth2": [
+              "ops:manage"
+            ]
+          },
+          {
+            "oauth2": [
               "audit:read"
             ]
           },
@@ -4000,6 +4649,12 @@ expression: spec
           {
             "oauth2": [
               "members:read",
+              "ops:manage"
+            ]
+          },
+          {
+            "oauth2": [
+              "members:read",
               "audit:read"
             ]
           },
@@ -4141,6 +4796,12 @@ expression: spec
           {
             "oauth2": [
               "members:admin",
+              "ops:manage"
+            ]
+          },
+          {
+            "oauth2": [
+              "members:admin",
               "audit:read"
             ]
           },
@@ -4264,6 +4925,12 @@ expression: spec
             "oauth2": [
               "members:admin",
               "ops:read"
+            ]
+          },
+          {
+            "oauth2": [
+              "members:admin",
+              "ops:manage"
             ]
           },
           {
@@ -4419,6 +5086,12 @@ expression: spec
             "oauth2": [
               "members:admin",
               "ops:read"
+            ]
+          },
+          {
+            "oauth2": [
+              "members:admin",
+              "ops:manage"
             ]
           },
           {
@@ -5914,6 +6587,560 @@ expression: spec
         ]
       }
     },
+    "/api/v1/admin/ops/panel-settings": {
+      "get": {
+        "operationId": "get_panel_settings",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PanelSettingsResponse"
+                }
+              }
+            },
+            "description": "1Panel 连接设置"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "未认证"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "无 ops:manage 权限(系统所有者独占)"
+          }
+        },
+        "security": [
+          {
+            "oauth2": [
+              "ops:manage"
+            ]
+          }
+        ],
+        "summary": "读 1Panel 连接设置。密钥只给状态,不给内容。",
+        "tags": [
+          "ops"
+        ]
+      },
+      "put": {
+        "operationId": "update_panel_settings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdatePanelSettingsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PanelSettingsResponse"
+                }
+              }
+            },
+            "description": "保存后的设置"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "未认证"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "无 ops:manage 权限(系统所有者独占)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "服务端没配主密钥 OPS_SECRET_KEY,存不了面板密钥"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "面板地址 / 证书指纹 / 检测主机 / 反代地址不合法"
+          }
+        },
+        "security": [
+          {
+            "oauth2": [
+              "ops:manage"
+            ]
+          }
+        ],
+        "summary": "保存 1Panel 连接设置(全量替换;`api_key` 留空 = 沿用存着的那把)。",
+        "tags": [
+          "ops"
+        ]
+      }
+    },
+    "/api/v1/admin/ops/panel-settings/certificate": {
+      "post": {
+        "operationId": "read_panel_certificate",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReadPanelCertificateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PanelCertificateResponse"
+                }
+              }
+            },
+            "description": "面板出示的证书"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "未认证"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "无 ops:manage 权限(系统所有者独占)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "连不上面板,或握手失败"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "地址不合法,或不是 https"
+          }
+        },
+        "security": [
+          {
+            "oauth2": [
+              "ops:manage"
+            ]
+          }
+        ],
+        "summary": "读出这个地址的面板此刻出示的证书(只握手,不发任何请求、不交出密钥),给人核对指纹后再决定信不信任。",
+        "tags": [
+          "ops"
+        ]
+      }
+    },
+    "/api/v1/admin/ops/panel-settings/test": {
+      "post": {
+        "operationId": "test_panel_connection",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PanelConnectionResponse"
+                }
+              }
+            },
+            "description": "连接结果"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "未认证"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "无 ops:manage 权限(系统所有者独占)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "还没填面板地址 / 密钥,或主密钥没配、存着的密钥解不开"
+          }
+        },
+        "security": [
+          {
+            "oauth2": [
+              "ops:manage"
+            ]
+          }
+        ],
+        "summary": "用存着的设置真的连一次面板,顺带确认建站需要的条件(OpenResty、ACME 账户、网站分组)都在。\n连不上不算请求失败:200 + `connected: false` + 原因。",
+        "tags": [
+          "ops"
+        ]
+      }
+    },
+    "/api/v1/admin/ops/site-batches": {
+      "get": {
+        "operationId": "list_site_batches",
+        "parameters": [
+          {
+            "description": "1-based。",
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "size",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page_SiteBatchSummaryItem"
+                }
+              }
+            },
+            "description": "批次分页列表"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "未认证"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "无 ops:manage 权限(系统所有者独占)"
+          }
+        },
+        "security": [
+          {
+            "oauth2": [
+              "ops:manage"
+            ]
+          }
+        ],
+        "summary": "提交过的批次,新的在前。",
+        "tags": [
+          "ops"
+        ]
+      },
+      "post": {
+        "operationId": "create_site_batch",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateSiteBatchRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SiteBatchResponse"
+                }
+              }
+            },
+            "description": "已收下,后台执行中"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "未认证"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "无 ops:manage 权限(系统所有者独占)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "预览过期、已有一批在跑,或面板没配好"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "没有可用的域名、超过 100 个,或反代地址不在允许的清单里"
+          }
+        },
+        "security": [
+          {
+            "oauth2": [
+              "ops:manage"
+            ]
+          }
+        ],
+        "summary": "提交一批:收下就返回,实际在后台执行。同一时间只能跑一批;面板现状和预览时不一样就拒绝。",
+        "tags": [
+          "ops"
+        ]
+      }
+    },
+    "/api/v1/admin/ops/site-batches/preview": {
+      "post": {
+        "operationId": "preview_site_batch",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PreviewSiteBatchRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SiteBatchPreviewResponse"
+                }
+              }
+            },
+            "description": "这批会改什么"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "未认证"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "无 ops:manage 权限(系统所有者独占)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "面板没配好、连不上,或面板缺建站条件"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "没有可用的域名、超过 100 个,或反代地址不在允许的清单里"
+          }
+        },
+        "security": [
+          {
+            "oauth2": [
+              "ops:manage"
+            ]
+          }
+        ],
+        "summary": "预览一批:逐个域名列出现状和要做的事(删除重建的要标红),什么都不改。",
+        "tags": [
+          "ops"
+        ]
+      }
+    },
+    "/api/v1/admin/ops/site-batches/{id}": {
+      "get": {
+        "operationId": "get_site_batch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SiteBatchResponse"
+                }
+              }
+            },
+            "description": "批次详情"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "未认证"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "无 ops:manage 权限(系统所有者独占)"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "没有这一批"
+          }
+        },
+        "security": [
+          {
+            "oauth2": [
+              "ops:manage"
+            ]
+          }
+        ],
+        "summary": "一批的进度与每个域名的结果。",
+        "tags": [
+          "ops"
+        ]
+      }
+    },
     "/api/v1/admin/platform/tenants": {
       "get": {
         "operationId": "list_tenants",
@@ -6682,6 +7909,12 @@ expression: spec
             "oauth2": [
               "widgets:read",
               "ops:read"
+            ]
+          },
+          {
+            "oauth2": [
+              "widgets:read",
+              "ops:manage"
             ]
           },
           {
@@ -9614,6 +10847,10 @@ expression: spec
     {
       "description": "系统监控:后台监控页(依赖健康/流量/数据库/后台任务/进程资源)与前端错误上报",
       "name": "monitoring"
+    },
+    {
+      "description": "运维(系统所有者独占):1Panel 面板连接设置、批量建站",
+      "name": "ops"
     }
   ]
 }
