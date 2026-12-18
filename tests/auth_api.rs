@@ -14,6 +14,8 @@ use baserust::features::users::{StaticProfileDirectory, UserAdminService};
 use baserust::features::widget::{EventBus, MemoryEventBus};
 use baserust::infra::config::Config;
 use baserust::kernel::authorization::Policy;
+use baserust::kernel::cache::Cache;
+use baserust::kernel::in_memory_cache_store::InMemoryCacheStore;
 use baserust::kernel::static_hidden_accounts::StaticHiddenAccounts;
 use idm::{InMemoryMemberRepo, InMemoryTenantRepo};
 use std::sync::Arc;
@@ -79,6 +81,8 @@ fn test_app() -> Router {
         probes: Default::default(),
         monitoring: Default::default(),
         cookie_secure: false,
+        cache: Cache::new(Arc::new(InMemoryCacheStore::new())),
+        redis: None,
         policy: Arc::new(Policy::default()), // 这套契约不测授权
         token_signer: Some(signer),
         token_verifier: verifier,

@@ -100,10 +100,10 @@ jobs:
           PGUSER: baserust
           PGPASSWORD: baserust
 
-  # 打真 NATS(JetStream)/ MinIO / Postgres 的其余几组:事件总线契约、对象存储冒烟、事件从写库到落流、投影到读模型。
+  # 打真 NATS(JetStream)/ Redis / MinIO / Postgres 的其余几组:事件总线契约、验证码 / 缓存 / 限流、对象存储冒烟、事件从写库到落流、投影到读模型。
   # 依赖用本仓库的 docker-compose.yml 起(建库脚本、-js、建桶都在里面),端口是它的默认值,和 justfile 的默认值一致。
   integration:
-    name: NATS · MinIO · durable events
+    name: NATS · Redis · MinIO · durable events
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -111,12 +111,14 @@ jobs:
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@just
-      - name: Start Postgres, NATS and MinIO
+      - name: Start Postgres, NATS, Redis and MinIO
         run: |
-          docker compose up -d --wait pg nats minio
+          docker compose up -d --wait pg nats redis minio
           docker compose run --rm minio-init
       - name: Event bus and JetStream
         run: just test-nats
+      - name: Phone codes, cache and rate limit on Redis
+        run: just test-redis
       - name: Object storage
         run: just test-s3
       - name: Durable events end to end

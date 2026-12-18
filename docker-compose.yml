@@ -1,5 +1,5 @@
 # baserust 本地容器栈:nginx(反代) → app(Rust 服务) + idm(认证服务) + pg(Postgres)
-#                    + minio(对象存储) + nats(事件总线) + dbhub(数据库 MCP)。
+#                    + minio(对象存储) + nats(事件总线) + redis(共享缓存 / 限流 / 验证码) + dbhub(数据库 MCP)。
 #
 # 环境变量(都有默认值、可在同目录 .env 覆盖):
 #   POSTGRES_USER / POSTGRES_PASSWORD / POSTGRES_DB   pg 凭据与库名(默认 baserust)
@@ -11,8 +11,9 @@
 #   NGINX_PORT(80) · APP_PORT(6453) · IDM_PORT(6454) · DBHUB_PORT(3777) · PG_PORT(5821)   主机端口
 #   MINIO_PORT(9862, S3 API) · MINIO_CONSOLE_PORT(9863, 控制台)         minio 主机端口
 #   NATS_PORT(2224)                                   nats 主机端口(widget 事件总线;容器内仍 4222)
+#   REDIS_PORT(2225)                                  redis 主机端口(容器内仍 6379)
 #   DEV_BIND(127.0.0.1)                               上面这些端口(nginx 除外)绑在主机的哪个地址。缺省只绑回环:
-#                                                     pg / minio / nats / dbhub 都是默认口令或没有鉴权,dbhub 还是拿数据库超级用户
+#                                                     pg / minio / nats / redis / dbhub 都是默认口令或没有鉴权,dbhub 还是拿数据库超级用户
 #                                                     连的,绑 0.0.0.0 等于对同一个局域网敞开。要让别的机器连就设 0.0.0.0。
 #   RUST_LOG                                          app 日志级别
 #
@@ -71,6 +72,9 @@ services:
       # widget 事件总线走 NATS(app 启动 fail-fast 连接,必须先 healthy)。
       nats:
         condition: service_healthy
+      # redis 连不上也能起(各处有降级,后台自动重连),只要先拉起来。
+      redis:
+        condition: service_started
     environment:
       BIND_ADDR: 0.0.0.0:8080
       RUST_LOG: ${RUST_LOG:-info,baserust=info,sqlx::query=warn}
@@ -102,6 +106,8 @@ services:
       OPS_DB_PASSWORD: ${OPS_DB_PASSWORD:-pwd}
       # 事件总线选择链最高优先:设了 NATS_URL → widget 事件走 NATS(去掉则回退 PG LISTEN/NOTIFY → 内存)。
       NATS_URL: nats://nats:4222
+      # 多实例共用的缓存 / 限流计数(去掉则都在进程内存)。
+      REDIS_URL: redis://redis:6379/0
       # 对象存储:设了 S3_ENDPOINT → content 字节走 minio/S3(去掉则走内存 backend)。
       # **单域名方案**(presign 签名含 Host,签出的 URL 浏览器要能打):app 与浏览器用同一个
       # `minio.localhost:MINIO_PORT` —— 浏览器按 RFC 6761 把 *.localhost 解析到 127.0.0.1,经主机端口映射进 minio;
@@ -153,8 +159,12 @@ services:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
+      redis:
+        condition: service_started
     environment:
       BIND_ADDR: 0.0.0.0:8080
+      # 短信验证码和发送限额、按 IP 限流的计数(去掉则都在进程内存,只能跑一个 idm)。
+      REDIS_URL: redis://redis:6379/0
       RUST_LOG: ${RUST_LOG:-info,baserust=info,sqlx::query=warn}
       APP_ENV: ${APP_ENV:-dev}
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
@@ -307,6 +317,20 @@ services:
       - "${DEV_BIND:-127.0.0.1}:${NATS_PORT:-2224}:4222"
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "-", "http://localhost:8222/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Redis:多实例共用的缓存、按 IP 限流的计数、短信验证码(设 REDIS_URL 即用)。开发环境不落盘、不设密码。
+  # 内存满时只淘汰带有效期的键(缓存、计数),没设有效期的(待落库的数据)不会被淘汰 —— 和生产一致。
+  redis:
+    logging: *logging
+    image: redis:8.12.2-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "256mb", "--maxmemory-policy", "volatile-lru"]
+    ports:
+      - "${DEV_BIND:-127.0.0.1}:${REDIS_PORT:-2225}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       timeout: 3s
       retries: 10

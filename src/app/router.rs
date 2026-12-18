@@ -10,20 +10,17 @@
 use std::any::Any;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::{ConnectInfo, MatchedPath, Request};
-use axum::http::header::CONTENT_TYPE;
+use axum::http::header::{CONTENT_TYPE, RETRY_AFTER};
 use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json, Router};
 use idm::AuthUser;
 use tokio::time;
-use tower_governor::governor::GovernorConfigBuilder;
-use tower_governor::key_extractor::KeyExtractor;
-use tower_governor::{GovernorError, GovernorLayer};
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::cors::{self, CorsLayer};
 use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer};
@@ -41,6 +38,7 @@ use crate::infra::client_context::{self, TrustedHops};
 use crate::infra::config::Config;
 use crate::infra::http::error::{ErrorBody, ErrorCode};
 use crate::infra::openapi::{self, ApiDoc};
+use crate::infra::request_limiter::{RequestDecision, RequestLimiter, RequestQuota, SharedQuota};
 use crate::infra::{authorization, monitor};
 
 /// 请求处理超时上限,超过返回 408 + 统一错误契约。
@@ -58,19 +56,29 @@ pub enum Mount {
     Both,
 }
 
+impl Mount {
+    /// 进程角色名(限流计数按它分开:各角色各有各的额度)。
+    fn role_name(self) -> &'static str {
+        match self {
+            Self::App => "app",
+            Self::Idm => "idm",
+            Self::Both => "both",
+        }
+    }
+}
+
 /// 组装路由。按 `mount` 决定挂哪些模块;业务模块(含 auth)按 public(无闸)/ frontend(需登录)/
 /// admin(admin:login 准入)三组分别 merge,各组统一 nest 到 /api/v1 下再上组闸。
 /// 两次 nest 同前缀会 panic,故**先 merge 再 nest 一次**。
 ///
 /// # Panics
 ///
-/// 限流配置非法时 panic。`period` / `burst` 已用 `max(1)` 兜成非零,实际不会发生。
-///
 /// 路由冲突时 `nest` / `merge` 也会 panic(同一路径 + 方法注册两次、同一前缀 nest 两次等)。
 /// 路由表是写死的,冲突属于编程错误,任何一次启动或路由测试都会立刻暴露。
 pub fn build_router(state: AppState, config: &Config, mount: Mount) -> Router {
     let needs_app = matches!(mount, Mount::App | Mount::Both);
     let needs_idm = matches!(mount, Mount::Idm | Mount::Both);
+    let redis = state.redis.clone();
 
     // health 在根(/livez 等不带 /api/v1);业务模块按 mount 装配进三组,统一 nest /api/v1。
     let mut api_router = OpenApiRouter::with_openapi(ApiDoc::openapi()).merge(health::router());
@@ -190,36 +198,31 @@ pub fn build_router(state: AppState, config: &Config, mount: Mount) -> Router {
         .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid));
 
     // 限流(opt-in,RATE_LIMIT_ENABLED):按 IP 令牌桶,超限 429 + 统一 ErrorBody。
-    // 加在最外(请求最先过),IP 滥用在鉴权/业务前就挡;429 经 error_handler 出错误契约。
-    // 键提取复用 resolve_client_ip 的"信 N 层反代"语义 —— SmartIpKeyExtractor 信 XFF 最左
-    // (客户端可伪造,每请求换一个假 IP 即绕过限流),不可用。
+    // 加在最外(请求最先过),IP 滥用在鉴权/业务前就挡。配了 Redis 时同一角色的多个实例共用一份额度。
     let router = if config.rate_limit_enabled {
-        // `period` = **补一个令牌的间隔**,不是速率 —— `per_second(n)` 是 `period = n 秒`(补一个/n 秒),
-        // 与 `RATE_LIMIT_PER_SEC`("每秒补 n 个")正好互为倒数:直接喂会慢 n² 倍(默认 10 → 0.1 req/s)。
-        // 故取倒数 `1s / n`。`max(1)`:period/burst 为零时 `finish()` 返 None → 启动 panic;
-        // 配 0 应退化成"最严但能跑",不是炸进程。
-        let per_second = config.rate_limit_per_second.max(1);
-        let governor_config = GovernorConfigBuilder::default()
-            .period(Duration::from_secs(1) / per_second)
-            .burst_size(config.rate_limit_burst.max(1))
-            .key_extractor(TrustedIpKeyExtractor {
-                trusted_hops: config.trusted_proxy_hops,
-            })
-            .finish()
-            .expect("限流配置应合法");
-        let limiter = governor_config.limiter().clone();
-        let last_cleanup = Arc::new(Mutex::new(Instant::now()));
-        router
-            .layer(GovernorLayer::new(governor_config).error_handler(rate_limit_response))
-            // 每个 IP 在限流表里占一项,库自己不清:不管的话,公网上来过的 IP 会一直攒在内存里。由请求顺带清(至多
-            // 每分钟一次),表只在有请求时才长,不用另起后台任务。
-            .layer(middleware::from_fn(move |request: Request, next: Next| {
-                if is_cleanup_due(&last_cleanup) {
-                    limiter.retain_recent();
-                    limiter.shrink_to_fit();
+        let quota = RequestQuota::new(config.rate_limit_per_second, config.rate_limit_burst);
+        let shared = redis.map(|client| SharedQuota {
+            client,
+            scope: mount.role_name(),
+        });
+        let limiter = Arc::new(RequestLimiter::new(quota, shared));
+        let trusted_hops = config.trusted_proxy_hops;
+        router.layer(middleware::from_fn(move |request: Request, next: Next| {
+            let limiter = limiter.clone();
+            async move {
+                let Some(ip) = trusted_client_ip(&request, trusted_hops) else {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        ErrorCode::BadRequest,
+                        "Could not identify request source",
+                    );
+                };
+                match limiter.check(ip).await {
+                    RequestDecision::Allowed => next.run(request).await,
+                    RequestDecision::Limited { retry_after } => rate_limit_response(retry_after),
                 }
-                next.run(request)
-            }))
+            }
+        }))
     } else {
         router
     };
@@ -307,22 +310,6 @@ pub fn api_spec() -> OpenApiSpec {
     api
 }
 
-/// 限流表多久清一次。
-const RATE_LIMIT_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
-
-/// 距上次清理满一个间隔就返回 `true` 并重新计时;并发的请求里只有一个拿到 `true`。
-fn is_cleanup_due(last_cleanup: &Mutex<Instant>) -> bool {
-    // 别的请求正拿着锁 = 它在处理这件事,不等。
-    let Ok(mut last) = last_cleanup.try_lock() else {
-        return false;
-    };
-    if last.elapsed() < RATE_LIMIT_CLEANUP_INTERVAL {
-        return false;
-    }
-    *last = Instant::now();
-    true
-}
-
 /// CORS 层:prod 用配置白名单(空则等于不放行任何跨源);dev/staging 走 permissive(任意源,便于联调)。
 fn cors_layer(config: &Config) -> CorsLayer {
     if config.app_environment.is_production() {
@@ -398,52 +385,31 @@ fn error_response(status: StatusCode, code: ErrorCode, message: &str) -> Respons
 }
 
 /// 限流键 = 可信客户端 IP(与审计同源:`resolve_client_ip` 按"信任 N 层反代"取
-/// `XFF[len-N]`,拒最左伪造值;缺头回退 X-Real-IP → socket peer)。取不到键 → 400。
-#[derive(Clone)]
-struct TrustedIpKeyExtractor {
-    trusted_hops: usize,
+/// `XFF[len-N]`,拒最左伪造值 —— 信最左的话,每个请求换一个假 IP 就绕过了限流;缺头回退 X-Real-IP → socket peer)。
+/// 取不到 → 400。
+fn trusted_client_ip(request: &Request, trusted_hops: usize) -> Option<IpAddr> {
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|connection| connection.0.ip());
+    client_context::client_ip_from_headers(request.headers(), peer, trusted_hops)
 }
 
-impl KeyExtractor for TrustedIpKeyExtractor {
-    type Key = IpAddr;
-
-    fn extract<B>(&self, request: &Request<B>) -> Result<Self::Key, GovernorError> {
-        let peer = request
-            .extensions()
-            .get::<ConnectInfo<SocketAddr>>()
-            .map(|ci| ci.0.ip());
-        client_context::client_ip_from_headers(request.headers(), peer, self.trusted_hops)
-            .ok_or(GovernorError::UnableToExtractKey)
-    }
-}
-
-/// 限流超限 → 统一 `ErrorBody`,透传 governor 的 retry-after 等 header(错误契约也覆盖限流)。
-fn rate_limit_response(error: GovernorError) -> Response {
-    match error {
-        GovernorError::TooManyRequests { headers, .. } => {
-            let mut response = error_response(
-                StatusCode::TOO_MANY_REQUESTS,
-                ErrorCode::RateLimited,
-                "Too many requests, please try again later",
-            );
-            if let Some(governor_headers) = headers {
-                response.headers_mut().extend(governor_headers);
-            }
-            response
-        }
-        GovernorError::UnableToExtractKey => error_response(
-            StatusCode::BAD_REQUEST,
-            ErrorCode::BadRequest,
-            "Could not identify request source",
-        ),
-        GovernorError::Other { code, headers, .. } => {
-            let mut response = error_response(code, ErrorCode::Internal, "Rate limit error");
-            if let Some(governor_headers) = headers {
-                response.headers_mut().extend(governor_headers);
-            }
-            response
-        }
-    }
+/// 限流超限 → 统一 `ErrorBody`,带 `retry-after`(错误契约也覆盖限流)。
+fn rate_limit_response(retry_after: Duration) -> Response {
+    let mut response = error_response(
+        StatusCode::TOO_MANY_REQUESTS,
+        ErrorCode::RateLimited,
+        "Too many requests, please try again later",
+    );
+    let seconds = HeaderValue::from(retry_after.as_secs());
+    let headers = response.headers_mut();
+    headers.insert(
+        HeaderName::from_static("x-ratelimit-after"),
+        seconds.clone(),
+    );
+    headers.insert(RETRY_AFTER, seconds);
+    response
 }
 
 /// 探针 / 抓取路径:不建 span(编排健康检查每 10s、指标抓取每 15s,记下来只是噪音)。
@@ -513,17 +479,6 @@ mod tests {
     use axum::body::{self, Body};
     use axum::routing::get;
     use tower::ServiceExt;
-
-    /// 限流表的清理:满一个间隔才清,清过重新计时。
-    #[test]
-    fn rate_limit_cleanup_runs_at_most_once_per_interval() {
-        let long_ago = Instant::now()
-            .checked_sub(RATE_LIMIT_CLEANUP_INTERVAL * 2)
-            .expect("系统运行时间够长");
-        let last_cleanup = Mutex::new(long_ago);
-        assert!(is_cleanup_due(&last_cleanup));
-        assert!(!is_cleanup_due(&last_cleanup), "刚清过");
-    }
 
     /// panic 必须被兜成统一的 ErrorBody JSON,且原始 panic 信息不泄露给客户端。
     #[tokio::test]

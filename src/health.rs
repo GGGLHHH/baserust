@@ -11,6 +11,7 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
 use crate::app::app_state::AppState;
+use crate::app::probes::Necessity;
 
 /// 探针路由:`/livez`、`/readyz`、`/health`,挂在根路径(不带 `/api/v1` 前缀)。
 pub fn router() -> OpenApiRouter<AppState> {
@@ -36,9 +37,10 @@ async fn health() -> &'static str {
 /// 就绪报告:整体状态 + 每项依赖的检查结果。
 #[derive(Serialize, ToSchema)]
 pub struct ReadinessReport {
-    /// `ok`:全部依赖可用;`unavailable`:至少一项不可用(此时 HTTP 503)。
+    /// `ok`:必需的依赖都可用;`unavailable`:至少一项必需的不可用(此时 HTTP 503)。`redis` 不是必需的(挂了各处有降级),
+    /// 它不可用只体现在 `checks` 里。
     pub status: String,
-    /// 每项依赖(`db_app` / `db_idm` / `db_content` / `db_search` / `nats`;内存模式为空)。
+    /// 每项依赖(`db_app` / `db_idm` / `db_content` / `db_search` / `nats` / `redis`;内存模式为空)。
     pub checks: BTreeMap<String, ReadinessCheck>,
 }
 
@@ -53,20 +55,22 @@ pub struct ReadinessCheck {
     pub error: Option<String>,
 }
 
-/// 就绪探针:并发检查本进程的全部依赖(各 schema 连接池 `select 1`、NATS 连接状态,每项 2s 超时),
-/// 任一项不可用 → 503。失败只让流量绕开本实例(不重启),与 livez 分工不同。
+/// 就绪探针:检查本进程的全部依赖(各 schema 连接池 `select 1`、NATS 连接状态、Redis `PING`,每项最多 2s),
+/// 任一项必需的不可用 → 503(Redis 不是必需的:它挂了就让全部实例下线,等于把降级变成整站不可用)。失败只让流量绕开本实例(不重启),与 livez 分工不同。
 #[utoipa::path(
     get,
     path = "/readyz",
     tag = "health",
     responses(
-        (status = 200, description = "全部依赖可用", body = ReadinessReport),
-        (status = 503, description = "至少一项依赖不可用", body = ReadinessReport)
+        (status = 200, description = "必需的依赖都可用", body = ReadinessReport),
+        (status = 503, description = "至少一项必需的依赖不可用", body = ReadinessReport)
     )
 )]
 async fn readyz(State(state): State<AppState>) -> (StatusCode, Json<ReadinessReport>) {
     let results = state.probes.check().await;
-    let all_ok = results.iter().all(|r| r.ok);
+    let ready = results
+        .iter()
+        .all(|r| r.ok || r.necessity == Necessity::Optional);
     let failed = results.iter().filter(|r| !r.ok);
     for check in failed {
         tracing::warn!(check = %check.name, error = ?check.error, "readyz: 依赖不可用");
@@ -84,7 +88,7 @@ async fn readyz(State(state): State<AppState>) -> (StatusCode, Json<ReadinessRep
             )
         })
         .collect();
-    let (code, status) = if all_ok {
+    let (code, status) = if ready {
         (StatusCode::OK, "ok")
     } else {
         (StatusCode::SERVICE_UNAVAILABLE, "unavailable")

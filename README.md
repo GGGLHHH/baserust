@@ -163,8 +163,9 @@ just test-http     # 只跑黑盒 HTTP 验收(tests/http_*.rs:真实端口 + req
 just pg-test-grant # 一次性:给 app_owner(sqlx::test 建库 / 迁移的账号)授 CREATEDB + CREATE ON DATABASE
 just test-pg       # repo conformance 打真 PG(sqlx::test 临时库以 app_owner 迁移、仓储走运行时账号 app;再加 RLS 审计)
 just test-nats     # 事件总线契约 + JetStream 冒烟打真 NATS
+just test-redis    # 短信验证码契约、缓存存储、按 IP 限流、断线恢复打真 Redis
 just test-s3       # S3ObjectStore 打真 minio(上传 / 读回 / presign 的 URL 真能用;动了 aws-sdk 的 feature 之后跑)
-just test-all      # 内存 + PG + NATS + minio
+just test-all      # 内存 + PG + NATS + Redis + minio
 just deny          # 依赖的漏洞公告 / 许可证 / 来源(cargo-deny,配置在 deny.toml;动了依赖之后跑,CI 每次都跑)
 ```
 
@@ -192,4 +193,4 @@ just lint / fmt / fix / clean
 
 ## 栈
 
-axum 0.8 · sea-query 1.0 + sqlx 0.9 · utoipa 6(+ Scalar) · async-nats(事件总线) · figment · tracing · garde · thiserror/anyhow · tokio · time · base64。版本见 `Cargo.toml`。
+axum 0.8 · sea-query 1.0 + sqlx 0.9 · utoipa 6(+ Scalar) · async-nats(事件总线) · redis(共享缓存 / 限流 / 验证码) · figment · tracing · garde · thiserror/anyhow · tokio · time · base64。版本见 `Cargo.toml`。

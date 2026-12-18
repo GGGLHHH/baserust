@@ -9,6 +9,8 @@ use baserust::features::auth::ScopedTenant;
 use baserust::features::auth_audit::StaticHiddenAccountDirectory;
 use baserust::features::tenants::{StaticMemberProfiles, TenantAdminService};
 use baserust::infra::config::Config;
+use baserust::kernel::cache::Cache;
+use baserust::kernel::in_memory_cache_store::InMemoryCacheStore;
 use baserust::kernel::static_hidden_accounts::StaticHiddenAccounts;
 use baserust::kernel::tenant_id::DEFAULT_TENANT_ID;
 use idm::{InMemoryMemberRepo, InMemoryTenantRepo, NewRole, RoleScope, SessionRepo, UserRepo};
@@ -136,6 +138,8 @@ async fn test_app() -> TestApp {
         probes: Default::default(),
         monitoring: Default::default(),
         cookie_secure: false,
+        cache: Cache::new(Arc::new(InMemoryCacheStore::new())),
+        redis: None,
         policy: Arc::new(policy),
         token_signer: Some(signer.clone()),
         token_verifier: verifier,
@@ -531,6 +535,8 @@ async fn no_auth_events_backend_is_404_not_panic() {
         probes: Default::default(),
         monitoring: Default::default(),
         cookie_secure: false,
+        cache: Cache::new(Arc::new(InMemoryCacheStore::new())),
+        redis: None,
         policy: Arc::new(policy),
         token_signer: Some(signer.clone()),
         token_verifier: verifier,

@@ -34,6 +34,7 @@ const FORBIDDEN_PACKAGES: &[&str] = &[
     "aws-config",
     "reqwest",
     "jsonwebtoken",
+    "redis",
 ];
 
 /// 核心源码里禁止出现的路径前缀(按 Rust crate 名,如 `axum::`、`use sqlx`)。
@@ -56,6 +57,7 @@ const FORBIDDEN_CRATES: &[&str] = &[
     "aws_config",
     "reqwest",
     "jsonwebtoken",
+    "redis",
 ];
 
 fn manifest_dir() -> PathBuf {

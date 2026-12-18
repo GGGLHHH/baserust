@@ -2889,14 +2889,14 @@ expression: spec
             "additionalProperties": {
               "$ref": "#/components/schemas/ReadinessCheck"
             },
-            "description": "每项依赖(`db_app` / `db_idm` / `db_content` / `db_search` / `nats`;内存模式为空)。",
+            "description": "每项依赖(`db_app` / `db_idm` / `db_content` / `db_search` / `nats` / `redis`;内存模式为空)。",
             "propertyNames": {
               "type": "string"
             },
             "type": "object"
           },
           "status": {
-            "description": "`ok`:全部依赖可用;`unavailable`:至少一项不可用(此时 HTTP 503)。",
+            "description": "`ok`:必需的依赖都可用;`unavailable`:至少一项必需的不可用(此时 HTTP 503)。`redis` 不是必需的(挂了各处有降级),\n它不可用只体现在 `checks` 里。",
             "type": "string"
           }
         },
@@ -10681,6 +10681,16 @@ expression: spec
               }
             },
             "description": "发送太频繁(`rate_limited`):同一号码 60 秒一次、24 小时最多 10 次;同一 IP 每小时最多 30 次"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "验证码存储(Redis)暂时不可用(`unavailable`),稍后重试"
           }
         },
         "tags": [
@@ -10731,6 +10741,16 @@ expression: spec
               }
             },
             "description": "校验失败(手机号不是 E.164、验证码不是 6 位数字)"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "验证码存储(Redis)暂时不可用(`unavailable`),稍后重试"
           }
         },
         "tags": [
@@ -10916,7 +10936,7 @@ expression: spec
                 }
               }
             },
-            "description": "全部依赖可用"
+            "description": "必需的依赖都可用"
           },
           "503": {
             "content": {
@@ -10926,10 +10946,10 @@ expression: spec
                 }
               }
             },
-            "description": "至少一项依赖不可用"
+            "description": "至少一项必需的依赖不可用"
           }
         },
-        "summary": "就绪探针:并发检查本进程的全部依赖(各 schema 连接池 `select 1`、NATS 连接状态,每项 2s 超时),\n任一项不可用 → 503。失败只让流量绕开本实例(不重启),与 livez 分工不同。",
+        "summary": "就绪探针:检查本进程的全部依赖(各 schema 连接池 `select 1`、NATS 连接状态、Redis `PING`,每项最多 2s),\n任一项必需的不可用 → 503(Redis 不是必需的:它挂了就让全部实例下线,等于把降级变成整站不可用)。失败只让流量绕开本实例(不重启),与 livez 分工不同。",
         "tags": [
           "health"
         ]

@@ -275,6 +275,15 @@ pub struct Config {
     #[serde(default)]
     pub nats_url: Option<String>,
 
+    /// Redis 地址,`REDIS_URL`(如 `redis://:密码@redis:6379/0`)—— 多个实例共用的缓存、按 IP 限流的计数、短信验证码。
+    /// 不设 → 都在进程内存(**只能跑单实例**:验证码在哪个实例发的就只能到哪个实例验,限额按实例数放大)。
+    /// 设了但连不上 → 照常启动,各处按降级处理(见 `infra::redis_client`);地址格式不对 → 启动失败。
+    #[serde(default)]
+    pub redis_url: Option<String>,
+    /// Redis 里所有键的前缀,`REDIS_KEY_PREFIX`,默认 `baserust`。几个项目 / 环境共用一个 Redis 时各设各的。
+    #[serde(default = "default_redis_key_prefix")]
+    pub redis_key_prefix: String,
+
     /// S3/minio 对象存储 —— content 模块的字节后端(元数据进 PG,字节进 S3)。
     /// **presence = use S3**:设了 `S3_ENDPOINT` → content 用 minio/S3 backend;不设 → 内存 backend
     /// (脚手架默认,零外部依赖)。其余字段镜像 db 的「全有默认」约定。
@@ -302,6 +311,9 @@ pub struct Config {
 
 fn default_bind_addr() -> SocketAddr {
     "0.0.0.0:8080".parse().expect("默认监听地址应合法")
+}
+fn default_redis_key_prefix() -> String {
+    "baserust".into()
 }
 fn default_db_port() -> u16 {
     5432
@@ -440,6 +452,8 @@ impl Default for Config {
             ops_db_sslmode: default_db_sslmode(),
             ops_secret_key: None,
             nats_url: None,
+            redis_url: None,
+            redis_key_prefix: default_redis_key_prefix(),
             s3_endpoint: None,
             s3_bucket: default_s3_bucket(),
             s3_access_key: default_s3_access_key(),

@@ -25,7 +25,7 @@ Go→Rust 后端**脚手架**:提供可复用的**范式**(不是业务逻辑)�
 ## 固定架构(稳定骨架,改动要慎重)
 
 - **六边形(端口与适配器),依赖只向内指**:
-  - **核心** = 独立 crate **`baserust-core`(`crates/core`)**:`kernel/`(共享内核:`AppError` / 分页 `PageParams`·`Page` / `SortOrder` / 审计 `Actor`·`AuditContext` / 权限 `Permission`·`Policy`)+ `features/<m>/` 的 `model.rs`(领域模型 + garde 校验)、`ports.rs`(trait 端口)、`<m>_service.rs`(用例)、`<m>_event.rs`、`in_memory_<m>_repo.rs` 等(内存适配器:默认实现 + 核心单测的假适配器;文件按主要条目命名,见下文「代码风格」)。**依赖规则由编译器保证**:核心 crate 的 `Cargo.toml` 里没有 axum / tower / utoipa / sqlx / sea-query / NATS / S3 / JWT;`tests/architecture.rs` 再守依赖清单不许加回这些、核心模块之间不许直接互相 import(协作走端口)、主 crate 不许再长出核心代码。
+  - **核心** = 独立 crate **`baserust-core`(`crates/core`)**:`kernel/`(共享内核:`AppError` / 分页 `PageParams`·`Page` / `SortOrder` / 审计 `Actor`·`AuditContext` / 权限 `Permission`·`Policy`)+ `features/<m>/` 的 `model.rs`(领域模型 + garde 校验)、`ports.rs`(trait 端口)、`<m>_service.rs`(用例)、`<m>_event.rs`、`in_memory_<m>_repo.rs` 等(内存适配器:默认实现 + 核心单测的假适配器;文件按主要条目命名,见下文「代码风格」)。**依赖规则由编译器保证**:核心 crate 的 `Cargo.toml` 里没有 axum / tower / utoipa / sqlx / sea-query / NATS / Redis / S3 / JWT;`tests/architecture.rs` 再守依赖清单不许加回这些、核心模块之间不许直接互相 import(协作走端口)、主 crate 不许再长出核心代码。
   - **主 crate** 的 `src/features/<m>/mod.rs` 按名重新导出核心(`crate::features::<m>::model` 等路径不变,不用 glob),本模块只放 `adapters/`。
   - **适配器** = `features/<m>/adapters/`:`http/{dto,routes,mod}.rs`(线格式 DTO + `ToSchema` + handler,与领域模型互转)、`pg_<m>_repo.rs`(PG 仓储实现,PG 行结构 `FromRow` 只在这;内存实现在核心 crate,`adapters` 按名重新导出)、`bus.rs` / `projector.rs` 等。HTTP 侧都在 `src/infra/http/`:handler 返回 `Result<_, ApiError>`(包一层核心 `AppError`,service 的错误经 `?` 自动转;映射在 `HttpErrorExt`)、审计提取器 `Audit(ctx): Audit`、分页查询参数解析与 cursor 编码、核心闭集枚举的 schema(`closed_enum_to_schema!(XSchema => X, …)` 生成标记类型,DTO 字段 `#[schema(value_type = XSchema)]`)。这些包装都是孤儿规则所需:核心类型在别的 crate,不能直接给它们实现 axum / utoipa 的 trait。`SortOrder` → sea-query 在 `infra/pg.rs`。
   - **HTTP DTO 与领域模型分开**:DTO 保持原 Rust 类型名 → OpenAPI schema 名与生成的前端类型不变;领域模型可以自由演进。
@@ -50,8 +50,13 @@ Go→Rust 后端**脚手架**:提供可复用的**范式**(不是业务逻辑)�
   前台、后台**各一个会话**(`access_token` / `refresh_token` 与 `admin_access_token` / `admin_refresh_token`),同一个浏览器里两边各登各的账号、互不覆盖;
   一个请求用哪一对按 `x-auth-surface` 请求头 → `/api/v1/admin` 路径 → 来源页 Referer 认(`features/auth/adapters/http/auth_surface.rs`),
   读写 cookie 的 handler 收 `AuthSurface` 提取器,别再写死 cookie 名。测试里后台会话用 `TestServer::login_admin` / `admin_browser`(自动带头)。
-  手机号 + 短信验证码登录(`/public/auth/phone/{code,login}` + `/frontend/auth/me/password/initial`)归 idm 进程:验证码发放 / 校验 / 限流在核心 `phone_login::PhoneCodeService`(进程内存),
+  手机号 + 短信验证码登录(`/public/auth/phone/{code,login}` + `/frontend/auth/me/password/initial`)归 idm 进程:验证码发放 / 校验 / 限流在核心 `phone_login::PhoneCodeService`(状态走端口 `PhoneCodeStore`:Redis / 进程内存),
   短信通道是端口 `SmsSender`,按 `SMS_PROVIDER` 在组合根装配(闭集,缺省 `dev` = 不发短信、任意 6 位数字验证码都通过,prod 配它启动 WARN);idm 只认「已验证的」号码,所有权只由验证码证明。
+- **Redis**(`REDIS_URL`;多实例共用的缓存、按 IP 限流的计数、短信验证码):不设 = 都在进程内存,**只能跑单实例**。只放丢了能重来的数据;钱、权限的最终判定只认数据库。
+  - **挂了不拖垮业务**(`infra::redis_client`):启动连不上只 WARN;命令最多等 500 ms;出过连接问题后 1 秒内直接失败、到点只放一个去试。各处的降级:缓存 → 去源头取;限流 → 本机计数(`infra::request_limiter`);验证码 → 503,**绝不放行**。所以 `/readyz` 里 `redis` 是可选项(`probes::Necessity::Optional`),不通只报告、不下线。
+  - **普通缓存**用 `AppState.cache`(`kernel::cache::Cache`):`get_or_load(&key, ttl, 取数的 future)`,写库成功后 `invalidate`。键用 `CacheKey::new_with_tenant` / `new_global`(带组织,防串租户);`kind` 带版本号,缓存的结构变了就升。**别缓存带签名的地址**(缓存原始 key,取出来再签)。每个请求都要用整份的大列表不适合放 Redis(每次都要传一遍再解析),留在进程内存。
+  - **要自己用 Redis 数据结构**(计数、去重、待落库的数据)的适配器拿 `AppState.redis`:键一律经 `RedisClient::key`,多步操作写成 Lua 脚本;写明 Redis 不可用时怎么办;契约测试内存 / Redis 各跑一遍(`just test-redis`)。
+  - 淘汰策略是 `volatile-lru`:**带有效期的键会被淘汰,没设有效期的不会** —— 还没写进数据库的数据不要设有效期,缓存必须设。不支持 Redis Cluster(脚本会同时动几个键)。
 - **后台任务**:都在 `app/runtime.rs` 的 `spawn_background_tasks` 里经 `app::supervisor::Supervisor` 起,不直接 `tokio::spawn`:任务写成「循环到 shutdown 置位为止」(`run(self: Arc<Self>, shutdown)`),panic 或提前返回由看管者记 error、退避重启,不带走整个进程。关停分两步:先停收请求、排空最多 10 秒,再停后台任务、等收尾最多 5 秒(加起来要小于 compose 的 `stop_grace_period`)。
 - **连接池按用途建**(`infra::pg::PoolUsage`):请求路径等连接 5 秒就放弃(→ 503 `unavailable`)、语句时限 35 秒;后台任务 / 运维工具不设语句时限。新的长任务用 system 池或 `connect_for_schema_as(.., PoolUsage::Background)`,别跑在请求路径的池上。
 - **只增不减的表要有保留期**:已发布的 outbox 7 天、失效会话 30 天(`infra::table_retention`,最新一行 outbox 永远留着当 `rebuild_search` 的水位)、登录日志 90 天、ops 各表见下。新加这类表时一起加清理。
@@ -70,8 +75,8 @@ RESTful。写操作用 **PUT 全量替换、禁 PATCH**(更新 DTO 别为"部分
 | 路径 | 是什么 | 稳定度 |
 |---|---|---|
 | `src/app/` | composition root:装配 / 路由 / 启动 / 跨模块适配器 | 稳定 |
-| `crates/core/` | **核心 crate `baserust-core`**:`kernel/`(app_error / pagination / sort_order / audit / authorization(目录模块:permission / role_name / policy / access)/ tenant_id)+ `features/<m>/`(model / ports / `<m>_service` / 事件 / 内存适配器) | 稳定(kernel)/ 易变(features) |
-| `src/infra/` | 适配器侧横切:config / **http**(错误→HTTP、提取器、分页查询、审计提取器、闭集 schema)/ authorization(TokenScope 提取器 + 登录中间件)/ openapi / operation_permissions / pg / outbox / jet_stream_publisher / s3_object_store | 稳定 |
+| `crates/core/` | **核心 crate `baserust-core`**:`kernel/`(app_error / pagination / sort_order / audit / authorization(目录模块:permission / role_name / policy / access)/ tenant_id / cache)+ `features/<m>/`(model / ports / `<m>_service` / 事件 / 内存适配器) | 稳定(kernel)/ 易变(features) |
+| `src/infra/` | 适配器侧横切:config / **http**(错误→HTTP、提取器、分页查询、审计提取器、闭集 schema)/ authorization(TokenScope 提取器 + 登录中间件)/ openapi / operation_permissions / pg / redis_client / redis_cache_store / request_limiter / outbox / jet_stream_publisher / s3_object_store | 稳定 |
 | `src/features/<name>/` | 业务模块的适配器:`mod.rs`(重新导出核心)+ `adapters/`(http / `pg_<m>_repo` / bus / projector …;auth、content 只有 HTTP 边界,核心在 idm / content 领域库) | **易变,细节看代码** |
 | `src/bin/` | `idm`(分进程入口)、`seed` | 稳定 |
 | `migrations/{app,idm,content,search,ops}/` · `tests/` | 各 schema 独立 role;`http_*` 黑盒 HTTP 验收(真实端口 + reqwest,不认识 web 框架,换底座只改 `http_support::serve`)+ `*_api`(axum oneshot)+ `*_conformance` 内存↔PG 对拍 + `openapi_snapshot` + `architecture` | — |
@@ -80,7 +85,7 @@ RESTful。写操作用 **PUT 全量替换、禁 PATCH**(更新 DTO 别为"部分
 
 ## 命令
 
-全集见 `justfile`。常用:`just dev`(单进程起) · `just test`(全量,`--workspace`) · `just test-http`(只跑黑盒) · `just test-pg`(PG conformance) · `just test-s3`(minio 冒烟,动了 aws-sdk 的 feature 之后跑) · `just lint` · `just fmt` · `just deny`(依赖的漏洞 / 许可证检查,动了依赖之后跑) · `just openapi-snapshot-accept` · `just seed`。
+全集见 `justfile`。常用:`just dev`(单进程起) · `just test`(全量,`--workspace`) · `just test-http`(只跑黑盒) · `just test-pg`(PG conformance) · `just test-redis`(Redis 契约) · `just test-s3`(minio 冒烟,动了 aws-sdk 的 feature 之后跑) · `just lint` · `just fmt` · `just deny`(依赖的漏洞 / 许可证检查,动了依赖之后跑) · `just openapi-snapshot-accept` · `just seed`。
 
 `just lint` / `just fmt` 除了稳定版工具链还要 nightly 的 rustfmt(只用它的格式化,不用 nightly 编译):
 `rustup toolchain install nightly --profile minimal --component rustfmt`。
@@ -121,7 +126,7 @@ RESTful。写操作用 **PUT 全量替换、禁 PATCH**(更新 DTO 别为"部分
 
 - **`Arc<dyn Port>` 注入端口** —— 两条条款都不构成违反:
   - 「Generics versus `dyn Trait`」原文 *"In libraries, prefer accepting generics … over `dyn Trait`"* 只约束库;按「Apply API design rules in context」,
-    baserust(含 `baserust-core`)是 *"Application code — Intended for use in a single application"*,不是库。另外仓储 / 总线要在启动时按配置(`*_DB_HOST` / `NATS_URL`)
+    baserust(含 `baserust-core`)是 *"Application code — Intended for use in a single application"*,不是库。另外仓储 / 总线要在启动时按配置(`*_DB_HOST` / `NATS_URL` / `REDIS_URL`)
     二选一,运行期多态本来就要 `dyn`。
   - 「Avoid `Rc` and `Arc`」的例外 *"Use `Rc` and `Arc` when the alternative ownership and borrowing structure would be unreasonably complex to write,
     understand, or maintain."* 成立:axum 的 `State<AppState>` 要求 `Clone + 'static`,每个请求 / SSE 流 / `tokio::spawn` 的后台任务都要拿到 `'static` 的端口;同一个实例被

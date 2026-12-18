@@ -9,6 +9,8 @@ use baserust::app::{AppAuthService, AppContentService};
 use baserust::features::profile::ProfileRepo;
 use baserust::features::tenants::{StaticMemberProfiles, TenantAdminService};
 use baserust::infra::config::Config;
+use baserust::kernel::cache::Cache;
+use baserust::kernel::in_memory_cache_store::InMemoryCacheStore;
 use baserust::kernel::static_hidden_accounts::StaticHiddenAccounts;
 use idm::{
     InMemoryMemberRepo, InMemoryTenantRepo, MemberKey, MemberRepo, NewRole, NewTenant, RoleGrant,
@@ -154,6 +156,8 @@ async fn tenancy_app(config: Config) -> Harness {
         probes: Default::default(),
         monitoring: Default::default(),
         cookie_secure: false,
+        cache: Cache::new(Arc::new(InMemoryCacheStore::new())),
+        redis: None,
         policy: Arc::new(policy),
         token_signer: Some(signer),
         token_verifier: verifier,

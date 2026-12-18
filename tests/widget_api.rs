@@ -12,6 +12,8 @@ use baserust::features::tenants::{StaticMemberProfiles, TenantAdminService};
 use baserust::features::users::{StaticProfileDirectory, UserAdminService};
 use baserust::features::widget::{EventBus, MemoryEventBus, StaticUserDirectory};
 use baserust::infra::config::Config;
+use baserust::kernel::cache::Cache;
+use baserust::kernel::in_memory_cache_store::InMemoryCacheStore;
 use baserust::kernel::static_hidden_accounts::StaticHiddenAccounts;
 use baserust::kernel::tenant_id::DEFAULT_TENANT_ID;
 use idm::{InMemoryMemberRepo, InMemoryTenantRepo};
@@ -94,6 +96,8 @@ fn test_app() -> (Router, String) {
         probes: Default::default(),
         monitoring: Default::default(),
         cookie_secure: false,
+        cache: Cache::new(Arc::new(InMemoryCacheStore::new())),
+        redis: None,
         policy: Arc::new(test_policy()),
         token_signer: Some(signer),
         token_verifier: verifier,

@@ -2,7 +2,7 @@
 # scripts/prod/build.sh 在本机构建打包,服务器上执行部署包(deploy.sh)载入镜像后,本文件叠加 stack 的
 # compose.web.yml(前端)up -d。
 #
-# 拓扑:nginx 反代 → app(Mount::App,只公钥) + idm(Mount::Idm,私钥+公钥)分进程 + pg + minio + nats。
+# 拓扑:nginx 反代 → app(Mount::App,只公钥) + idm(Mount::Idm,私钥+公钥)分进程 + pg + minio + nats + redis。
 # SSL 由外层(LB / 面板 / certbot)终止,nginx 只服 HTTP:80;prod cookie 带 Secure,故外层必须 HTTPS。
 # 全部 secret / 端口 / 密钥路径来自同目录 .env(由 .env.prod 生成)。
 # 自家镜像名带项目名(COMPOSE_PROJECT_NAME):同一台服务器上多个项目的镜像互不覆盖。
@@ -75,6 +75,7 @@ services:
       migrate: { condition: service_completed_successfully }
       minio-init: { condition: service_completed_successfully }
       nats: { condition: service_healthy }
+      redis: { condition: service_started }   # 连不上也能起:各处有降级,后台自动重连
     env_file: [.env]
     environment:
       <<: *no-admin-credentials
@@ -100,6 +101,7 @@ services:
       SEARCH_DB_PASSWORD: ""
       SEARCH_DB_SYSTEM_PASSWORD: ""
       NATS_URL: nats://nats:4222
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
       # presign 相对 URL 拓扑(只开 80):app 用内网 host 签、返回相对 URL,浏览器经 nginx→minio。
       # S3_ENDPOINT 指内网 minio(app 内部 HEAD/PUT 直连它 + presign 用它的 host 签);
       # nginx /content/ 把 Host 固定回 minio:9000(= 签名 host)。minio 无需公开端口。
@@ -130,6 +132,7 @@ services:
     depends_on:
       pg: { condition: service_healthy }
       migrate: { condition: service_completed_successfully }
+      redis: { condition: service_started }
     env_file: [.env]
     environment:
       <<: *no-admin-credentials
@@ -150,6 +153,8 @@ services:
       # 分进程拓扑下 **idm relay 归本进程**(app_state.rs 的 build_outbox_relays:设了 NATS_URL 且
       # 持有该 schema 的 pool 才起)。少了 NATS_URL → 0 个 relay,idm.outbox 只进不出。
       NATS_URL: nats://nats:4222
+      # 短信验证码和发送限额、按 IP 限流的计数。
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
       # search pool:auth_audit 读句柄 + auth_event 投影器都要它(app_state.rs 的 auth_audit 有 search pool
       # 就 Some;auth_events_bus 要 needs_idm && NATS_URL && search pool 三者齐才 Some)。
       # 少了它 → /admin/auth/auth-events 返回 404「审计后端未接线」,前端 auth-log 页空转。
@@ -327,6 +332,43 @@ services:
       - ./data/nats:/data
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "-", "http://localhost:8222/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # 多实例共用的缓存、按 IP 限流的计数、短信验证码。挂了不会让整站不可用:缓存退回查库、限流退回本机计数,
+  # 只有手机号登录会报 503(验证码没法核对,绝不放行)。
+  redis:
+    logging: *logging
+    image: redis:8.12.2-alpine
+    restart: unless-stopped
+    # 要比 REDIS_MAXMEMORY 大:重写 AOF 时会 fork,期间改动的页要多占一份。
+    mem_limit: ${REDIS_MEM_LIMIT:-512m}
+    stop_grace_period: 30s   # AOF 落盘收尾
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD}   # 给 healthcheck 和手动 redis-cli 用
+    # --maxmemory-policy volatile-lru:满了只淘汰**带有效期**的键(缓存、计数);没设有效期的(项目放进来、还没写进
+    #   数据库的数据)不淘汰,写不下就报错 —— 换成 allkeys-* 会悄悄丢数据。
+    # --appendfsync everysec:断电最多丢最后约 1 秒。--save "":有 AOF,不再另存快照。
+    # 落 ./data/redis。备份和迁移不带它;恢复备份时清空(缓存的是另一个时间点的数据,见 scripts/prod/lib.sh 的 reset_redis)。
+    command:
+      - redis-server
+      - --requirepass
+      - ${REDIS_PASSWORD:?.env 里没有 REDIS_PASSWORD - 在本机执行 ./scripts/prod/init.sh --add-missing 再重新打包}
+      - --maxmemory
+      - ${REDIS_MAXMEMORY:-256mb}
+      - --maxmemory-policy
+      - volatile-lru
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - everysec
+      - --save
+      - ""
+    volumes:
+      - ./data/redis:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
       interval: 5s
       timeout: 3s
       retries: 10

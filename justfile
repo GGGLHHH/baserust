@@ -21,10 +21,10 @@ env-check:
 
 # 起本地依赖栈(除 app/idm:这俩留给 `just dev` / `just run` 在本机进程跑)。
 # nginx 也不起 —— 它反代的就是 app/idm 容器、且 depends_on 它们 healthy,本机跑模式下用不上。
-# 含:pg + migrate(建表后退出)+ minio + minio-init(建桶后退出)+ dbhub。停栈:`docker compose down`。
+# 含:pg + migrate(建表后退出)+ minio + minio-init(建桶后退出)+ nats + redis + dbhub。停栈:`docker compose down`。
 # 透传额外 flag:改了迁移/代码后 `just up --build` 重建镜像(migrate 跑的就是这镜像,确保用最新)。
 up *flags:
-    docker compose up -d {{flags}} pg migrate minio minio-init nats dbhub
+    docker compose up -d {{flags}} pg migrate minio minio-init nats redis dbhub
 
 # 编译/clippy 实时反馈面板(改代码即时看红线,不跑服务;bacon 默认键位:面板内按 c 切 clippy、t 切 test、d 开文档)
 watch:
@@ -63,6 +63,11 @@ test-pg: pg-test-grant
 test-nats:
     NATS_URL="nats://localhost:{{env_var_or_default('NATS_PORT','2224')}}" cargo test --features nats-conformance --test conformance -- --nocapture event_bus_conformance:: jetstream_smoke::
 
+# Redis conformance(短信验证码契约、缓存存储、按 IP 限流、断线恢复,打真 Redis;先 `just up` 起 redis)。
+# 每次用随机的键前缀,不动已有的数据。
+test-redis:
+    REDIS_URL="{{env_var_or_default('REDIS_URL', 'redis://localhost:' + env_var_or_default('REDIS_PORT', '2225') + '/0')}}" cargo test --features redis-conformance --test conformance -- --nocapture redis_conformance:: phone_code_store_conformance::
+
 # minio / S3 对象存储后端冒烟(S3ObjectStore 打真 minio;先 `just up` 起 minio 并建好桶)
 test-s3:
     S3_ENDPOINT="{{env_var_or_default('S3_ENDPOINT', 'http://localhost:' + env_var_or_default('MINIO_PORT', '9862'))}}" cargo test --features s3-conformance --test conformance -- --nocapture s3_object_store_smoke::
@@ -75,9 +80,9 @@ test-http:
 openapi-snapshot-accept:
     INSTA_UPDATE=always cargo test --test api openapi_snapshot
 
-# 全量:内存层(单测/api/内存 conformance) + app schema 的 PG conformance + NATS 契约 + minio 冒烟
+# 全量:内存层(单测/api/内存 conformance) + app schema 的 PG conformance + NATS 契约 + Redis 契约 + minio 冒烟
 # (idm 仓储 conformance 随 idm 抽成独立 rust-idm crate 后已迁出本仓)
-test-all: test test-pg test-nats test-s3
+test-all: test test-pg test-nats test-redis test-s3
 
 # P1 durable-events 端到端(真用户写 → 真事件落 JetStream 流)。需**全栈**:先 `just up` 起 pg + nats,
 # `.env` 配好 pg + NATS_URL(测试自读 .env)。双 feature 门,单线程串跑。**刻意不进 test-all**:
