@@ -136,6 +136,8 @@ services:
       APP_DB_SYSTEM_PASSWORD: ""
       CONTENT_DB_PASSWORD: ""
       CONTENT_DB_SYSTEM_PASSWORD: ""
+      # 运维(1Panel)只挂在 app 进程:面板密钥的主密钥 idm 用不到。
+      OPS_SECRET_KEY: ""
       # idm 签发:持私钥 + 公钥(自验)。
       JWT_PRIVATE_KEY_FILE: /keys/prod-ed25519.pem
       JWT_PUBLIC_KEY_FILE: /keys/prod-ed25519.pub.pem
@@ -186,6 +188,7 @@ services:
     env_file: [.env]
     environment:
       <<: *no-admin-credentials
+      OPS_SECRET_KEY: ""
       APP_ENV: prod
       IDM_DB_HOST: pg
       IDM_DB_PORT: "5432"
@@ -205,6 +208,7 @@ services:
     env_file: [.env]
     environment:
       PG_HOST: pg
+      OPS_SECRET_KEY: ""   # 运维主密钥只给 app
     restart: "no"
 
   pg:
@@ -293,6 +297,8 @@ services:
     image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z
     depends_on: [minio]
     env_file: [.env]
+    environment:
+      OPS_SECRET_KEY: ""   # 运维主密钥只给 app
     entrypoint: >
       /bin/sh -c "
       until mc alias set local http://minio:9000 $${MINIO_USER} $${MINIO_PASSWORD}; do echo 'waiting for minio'; sleep 1; done;
