@@ -118,7 +118,12 @@ COPY --from=builder /out/rebuild_search /usr/local/bin/rebuild_search
 USER app
 
 # 容器内不写文件日志:不设 LOG_FILE → 只输出 stdout,由 docker/k8s 收集。
+#
+# MALLOC_MMAP_THRESHOLD_:大于它的内存块用完直接还给系统。argon2 每算一次密码要一块约 19 MiB 的内存,glibc 缺省会在释放过
+# 大块之后把这个阈值自动抬高,之后每条线程各留一块不还 —— 实测 64 个并发登录就超过 idm 的 1 GB 上限被杀。设了就固定在
+# 初始值 128 KiB、不再自动抬高(mallopt(3) 的 M_MMAP_THRESHOLD);代价是每次重新向系统要内存,登录吞吐低约两成。
 ENV BIND_ADDR=0.0.0.0:8080 \
-    RUST_LOG=info,baserust=info
+    RUST_LOG=info,baserust=info \
+    MALLOC_MMAP_THRESHOLD_=131072
 EXPOSE 8080
 ENTRYPOINT ["baserust"]
