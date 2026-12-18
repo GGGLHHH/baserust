@@ -15,6 +15,9 @@
    ```
 
    面板 API 密钥用它加密后存进 `ops` 库。不配也能启动,只是设置页显示「未启用」,存不了 / 用不了面板密钥。
+   生产部署不用手配:`.env.prod` 模板里是 `OPS_SECRET_KEY={{random_base64:32}}`,baserust-stack 的 `scripts/prod/init.sh`
+   生成时换成随机值;老的 `.env.prod` 没有这一行,本机 `./scripts/prod/init.sh --add-missing` 补上再重新打包部署。
+   compose 里只有 app 容器拿得到它(idm 等清空)。主密钥之外的一切(面板地址、API 密钥……)都在后台页面里填。
    **换了它,就要到「面板设置」把面板密钥重新填一次。** 填了但格式不对,后端启动失败。
 2. **配 ops 库**(`OPS_DB_HOST` 等,和系统监控共用)并跑迁移 `just migrate-ops`。不配的话设置和批次只在进程内存里,重启就没了
    (执行到一半的批次也接不上)。
