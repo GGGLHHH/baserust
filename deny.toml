@@ -37,6 +37,7 @@ allow = [
     "Unicode-3.0",         # icu_* 一族(url → idna 的 Unicode 数据)
     "Zlib",                # foldhash
     "CDLA-Permissive-2.0", # webpki-roots(Mozilla 根证书数据)
+    "BSL-1.0",             # xxhash-rust(redis 依赖它);Boost 许可证,和 MIT 一样宽松
 ]
 confidence-threshold = 0.8
 

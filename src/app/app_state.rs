@@ -23,7 +23,11 @@ use crate::features::auth_audit::adapters::auth_event_projector::AuthEventProjec
 use crate::features::auth_audit::{
     AuthAuditService, AuthEventBus, AuthEventRepo, AuthRetentionJob, PgAuthEventRepo,
 };
-use crate::features::phone_login::{CodeVerification, DevSmsSender, PhoneCodeService, SmsSender};
+use crate::features::phone_login::adapters::RedisPhoneCodeStore;
+use crate::features::phone_login::{
+    CodeVerification, DevSmsSender, InMemoryPhoneCodeStore, PhoneCodeService, PhoneCodeStore,
+    SmsSender,
+};
 use crate::features::profile::{
     AvatarProbe, InMemoryProfileRepo, PgAppOutbox, PgProfileRepo, ProfileRepo, ProfileService,
 };
@@ -44,11 +48,15 @@ use crate::infra::monitor::pg_ops_store::PgOpsStore;
 use crate::infra::monitor::store::{MemoryOpsStore, OpsStore};
 use crate::infra::outbox::{EventPublisher, OutboxRelay, OutboxSource};
 use crate::infra::pg::{self, PoolTuning, PoolUsage};
+use crate::infra::redis_cache_store::RedisCacheStore;
+use crate::infra::redis_client::RedisClient;
 use crate::infra::s3_object_store::{PresignUrlStyle, S3ObjectStore, S3Settings};
 use crate::infra::table_retention::{RetainedTable, TableRetention};
 use crate::kernel::account_platform_roles::AccountPlatformRoles;
 use crate::kernel::authorization::Policy;
+use crate::kernel::cache::{Cache, CacheStore};
 use crate::kernel::hidden_accounts::HiddenAccounts;
+use crate::kernel::in_memory_cache_store::InMemoryCacheStore;
 use content::{
     ContentRepo, ContentService, InMemoryContentRepo, InMemoryObjectRepo, InMemoryObjectStore,
     ObjectRepo, ObjectStore, PgContentRepo, PgObjectRepo,
@@ -112,8 +120,8 @@ pub struct AppState {
     /// 认证(idm:登录 / 刷新 / 会话 / 切换租户)。仅 needs_idm 进程连真 idm 库。
     /// `AuthService` 不 `Clone`,共享一个实例(`Arc`,理由同上)。
     pub auth: Arc<AppAuthService>,
-    /// 手机号登录的短信验证码(发放限流 + 校验,进程内状态)。通道按 `SMS_PROVIDER` 装配;只有挂了 auth 路由的
-    /// needs_idm 进程真用到它(和 `auth` 同理,纯 app 进程里是闲置的一份)。`PhoneCodeService` 持锁住的状态、不 `Clone`。
+    /// 手机号登录的短信验证码(发放限流 + 校验)。通道按 `SMS_PROVIDER`、状态按 `REDIS_URL`(Redis / 进程内存)装配;
+    /// 只有挂了 auth 路由的 needs_idm 进程真用到它(和 `auth` 同理,纯 app 进程里是闲置的一份)。
     pub phone_codes: Arc<PhoneCodeService>,
     /// 后台用户管理(idm 身份原语 + app.profiles 富化)。仅 needs_idm 进程装真实现。
     pub user_admin: UserAdminService,
@@ -128,6 +136,13 @@ pub struct AppState {
     /// 账号现有的平台角色(防接管闸、按 id 的隐藏账号 404 用,见 [`crate::app::account_guard`])。来源按拓扑在启动时选:
     /// idm 直读 / 分进程的 app 经 `IDM_INTERNAL_URL` 问 idm,问不到 → 503。
     pub account_platform_roles: Arc<dyn AccountPlatformRoles>,
+    /// 读多写少的数据的缓存:配了 `REDIS_URL` 在 Redis(多个实例共用),没配在进程内存。用例持它的克隆,
+    /// 改了数据调 `Cache::invalidate`。只放丢了能重新取的数据,见 [`crate::kernel::cache`]。
+    /// 测试里 `Cache::new(Arc::new(InMemoryCacheStore::new()))`。
+    pub cache: Cache,
+    /// Redis 连接(`REDIS_URL`),给要自己用 Redis 数据结构的适配器(计数、去重、待落库的数据……);没配 → `None`。
+    /// 普通缓存用上面的 `cache`。
+    pub redis: Option<RedisClient>,
     /// 依赖探针(`/readyz` 逐项检查 + 连接池指标):本进程持有的各 schema 连接池 + NATS 连接。
     /// 内存模式为空(恒就绪)。测试里直接 `Default::default()`。
     pub probes: Probes,
@@ -536,7 +551,12 @@ impl AppState {
             .refresh_ttl(Duration::seconds(config.idm_refresh_ttl_seconds))
             .build();
 
-        let phone_codes = Arc::new(build_phone_codes(config, needs_idm));
+        let redis = connect_redis(config).await?;
+        let cache_store: Arc<dyn CacheStore> = match &redis {
+            Some(client) => Arc::new(RedisCacheStore::new(client.clone())),
+            None => Arc::new(InMemoryCacheStore::new()),
+        };
+        let phone_codes = Arc::new(build_phone_codes(config, needs_idm, redis.as_ref()));
 
         let outbox_relays = build_outbox_relays(
             config,
@@ -625,7 +645,7 @@ impl AppState {
         .into_iter()
         .filter_map(|(name, pool)| pool.clone().map(|pool| ProbePool { name, pool }))
         .collect();
-        let probes = Probes::new(probe_pools, probe_nats);
+        let probes = Probes::new(probe_pools, probe_nats, redis.clone());
         let (ops, ops_worker) = OpsServices::try_new(config, ops_pool.as_ref())?;
 
         Ok(AssembledApp {
@@ -640,6 +660,8 @@ impl AppState {
                 tenant_admin,
                 hidden_accounts,
                 account_platform_roles,
+                cache: Cache::new(cache_store),
+                redis,
                 probes,
                 monitoring: MonitoringSetup::new(config, mount).with_store(ops_store),
                 cookie_secure: config.app_environment.is_production(),
@@ -668,7 +690,12 @@ impl AppState {
 
 /// 手机号登录的验证码用例:按 `SMS_PROVIDER` 选短信通道,验证码的校验方式跟着通道走(开发通道不真发短信,
 /// 只能任意 6 位数字都放行)。prod 配了开发通道(needs_idm 进程)→ 启动时打 WARN:那等于拿到号码就能登录任意手机号账号。
-fn build_phone_codes(config: &Config, needs_idm: bool) -> PhoneCodeService {
+/// 验证码状态:配了 Redis 放 Redis(多个 idm 实例共用),没配放进程内存。
+fn build_phone_codes(
+    config: &Config,
+    needs_idm: bool,
+    redis: Option<&RedisClient>,
+) -> PhoneCodeService {
     let (sender, verification): (Arc<dyn SmsSender>, CodeVerification) = match config.sms_provider {
         SmsProvider::Development => {
             if needs_idm && config.app_environment.is_production() {
@@ -680,7 +707,26 @@ fn build_phone_codes(config: &Config, needs_idm: bool) -> PhoneCodeService {
             (Arc::new(DevSmsSender), CodeVerification::AnySixDigits)
         }
     };
-    PhoneCodeService::new(sender, verification)
+    let store: Arc<dyn PhoneCodeStore> = match redis {
+        Some(client) => Arc::new(RedisPhoneCodeStore::new(client.clone())),
+        None => Arc::new(InMemoryPhoneCodeStore::new()),
+    };
+    PhoneCodeService::new_with_store(sender, verification, store)
+}
+
+/// 按 `REDIS_URL` 准备 Redis 连接;没配 → `None`。连不上不拦启动:记 WARN,后台继续重连。
+async fn connect_redis(config: &Config) -> anyhow::Result<Option<RedisClient>> {
+    let Some(url) = &config.redis_url else {
+        if config.app_environment.is_production() {
+            tracing::warn!("未设 REDIS_URL:缓存、限流计数、短信验证码都在进程内存,只能跑单实例");
+        }
+        return Ok(None);
+    };
+    let client = RedisClient::try_new(url, &config.redis_key_prefix)?;
+    if let Err(reason) = client.ping().await {
+        tracing::warn!(reason, "启动时连不上 Redis:先按降级处理,后台继续重连");
+    }
+    Ok(Some(client))
 }
 
 /// 装配 outbox relay(JetStream 交付腿)。规则:设了 `NATS_URL` 且本进程持有对应 schema 的 pg pool

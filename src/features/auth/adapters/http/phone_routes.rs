@@ -1,6 +1,6 @@
 //! 手机号 + 短信验证码登录的端点(public:发码 / 登录;frontend:给手机号注册的账号设第一份密码)。
 //!
-//! 验证码的发放 / 校验 / 限流在 `phone_login::PhoneCodeService`(进程内,idm 进程);验证码对了才调 idm 的
+//! 验证码的发放 / 校验 / 限流在 `phone_login::PhoneCodeService`(idm 进程);验证码对了才调 idm 的
 //! `login_with_verified_phone` / `register_with_verified_phone` —— idm 不验所有权,所有权只由这里的验证码证明。
 //! cookie、审计事件同 `routes` 里的密码登录 / 注册。
 
@@ -34,6 +34,7 @@ use crate::kernel::app_error::AppError;
         (status = 204, description = "验证码已发出(5 分钟有效,新发的顶掉旧的)。`SMS_PROVIDER=dev` 时不发短信,验证码只写进服务日志,任意 6 位数字都能登录"),
         (status = 422, description = "手机号不是 E.164", body = ErrorBody),
         (status = 429, description = "发送太频繁(`rate_limited`):同一号码 60 秒一次、24 小时最多 10 次;同一 IP 每小时最多 30 次", body = ErrorBody),
+        (status = 503, description = "验证码存储(Redis)暂时不可用(`unavailable`),稍后重试", body = ErrorBody),
     )
 )]
 pub async fn send_phone_code(
@@ -53,6 +54,7 @@ pub async fn send_phone_code(
         (status = 200, description = "登录成功,token 写入 httponly cookie。号码没有账号时自动注册(`created = true`,用户名自动生成、没有密码),同样 200", body = PhoneLoginResponse),
         (status = 401, description = "验证码不对 / 过期 / 没发过 / 错满 5 次(`invalid_credentials`,不细分)", body = ErrorBody),
         (status = 422, description = "校验失败(手机号不是 E.164、验证码不是 6 位数字)", body = ErrorBody),
+        (status = 503, description = "验证码存储(Redis)暂时不可用(`unavailable`),稍后重试", body = ErrorBody),
     )
 )]
 pub async fn phone_login(
@@ -63,7 +65,11 @@ pub async fn phone_login(
     Json(request): Json<PhoneLoginRequest>,
 ) -> Result<(CookieJar, Json<PhoneLoginResponse>), ApiError> {
     request.validate()?;
-    match state.phone_codes.verify_code(&request.phone, &request.code) {
+    match state
+        .phone_codes
+        .verify_code(&request.phone, &request.code)
+        .await
+    {
         Ok(()) => {}
         Err(AppError::InvalidCredentials) => {
             emit_auth_event(

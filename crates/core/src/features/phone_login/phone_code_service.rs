@@ -1,17 +1,14 @@
-//! 短信验证码的发放(限流)与校验(有效期 / 错误次数)。状态只在进程内存里 —— 归 idm 进程,
-//! 按单实例设计(多个 idm 实例各算各的,限额相应放大);重启即清空(已发出的验证码作废、限额重新计)。
+//! 短信验证码的发放(限流)与校验(有效期 / 错误次数)。状态在 [`PhoneCodeStore`] 里:配了 Redis 时多个 idm 实例共用,
+//! 没配时在进程内存。
 
-use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 
+use super::in_memory_phone_code_store::InMemoryPhoneCodeStore;
 use super::model::{CodeVerification, PhoneCodeLimits, is_e164_phone, is_verification_code};
+use super::phone_code_store::{CodeReservation, PhoneCodeStore};
 use super::sms_sender::SmsSender;
 use crate::kernel::app_error::AppError;
-
-/// 过期的验证码、滑出窗口的发送记录多久清一次(由发送请求顺带清,不另起后台任务)。
-const PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 
 /// 手机号格式不对时 `Validation` 的消息(同 garde 的「字段: 规则」写法,不带值)。
 const INVALID_PHONE: &str = "phone: must be E.164, + followed by 8 to 15 digits";
@@ -23,48 +20,32 @@ pub struct PhoneCodeService {
     sender: Arc<dyn SmsSender>,
     verification: CodeVerification,
     limits: PhoneCodeLimits,
-    state: Mutex<CodeState>,
-}
-
-/// 进程内状态。各表的键数都有界:发送记录只留窗口内的(每个键最多 `per_*_sends` 条),验证码只留没过期的,
-/// 过期的由 [`CodeState::prune_if_due`] 定时清掉。
-#[derive(Default)]
-struct CodeState {
-    /// 号码 → 当前有效的验证码(新发的顶掉旧的)。
-    issued: HashMap<String, IssuedCode>,
-    /// 号码 → 窗口内的发送时刻(旧的在前)。
-    sends_by_phone: HashMap<String, VecDeque<Instant>>,
-    /// 限流键(IPv4 地址 / IPv6 的 /64)→ 窗口内的发送时刻。
-    sends_by_ip: HashMap<IpAddr, VecDeque<Instant>>,
-    last_pruned: Option<Instant>,
-}
-
-/// 发出去的一个验证码。
-struct IssuedCode {
-    code: String,
-    expires_at: Instant,
-    failed_attempts: u32,
+    store: Arc<dyn PhoneCodeStore>,
 }
 
 impl PhoneCodeService {
-    /// 默认限额([`PhoneCodeLimits::default`])的用例。
+    /// 默认限额([`PhoneCodeLimits::default`])、状态在进程内存的用例。
     #[must_use]
     pub fn new(sender: Arc<dyn SmsSender>, verification: CodeVerification) -> Self {
-        Self::new_with_limits(sender, verification, PhoneCodeLimits::default())
+        Self::new_with_store(
+            sender,
+            verification,
+            Arc::new(InMemoryPhoneCodeStore::new()),
+        )
     }
 
-    /// 指定限额的用例。
+    /// 指定状态存储的用例(限额同 [`Self::new`])。
     #[must_use]
-    pub fn new_with_limits(
+    pub fn new_with_store(
         sender: Arc<dyn SmsSender>,
         verification: CodeVerification,
-        limits: PhoneCodeLimits,
+        store: Arc<dyn PhoneCodeStore>,
     ) -> Self {
         Self {
             sender,
             verification,
-            limits,
-            state: Mutex::new(CodeState::default()),
+            limits: PhoneCodeLimits::default(),
+            store,
         }
     }
 
@@ -80,14 +61,31 @@ impl PhoneCodeService {
     ///
     /// # Errors
     ///
-    /// 号码不是 E.164 → `Validation`;超出任一限额 → `RateLimited`;短信通道失败 → 通道的错误
-    /// (这次的验证码作废,但仍计入限额 —— 不让反复失败的发送绕过频率限制)。
+    /// 号码不是 E.164 → `Validation`;超出任一限额 → `RateLimited`;状态存储不可用 → `Unavailable`;
+    /// 短信通道失败 → 通道的错误(这次的验证码作废,但仍计入限额 —— 不让反复失败的发送绕过频率限制)。
     ///
     /// # Panics
     ///
     /// 操作系统的随机数源不可用时 panic(那种机器上不该发出任何验证码)。
     pub async fn send_code(&self, phone: &str, client_ip: Option<IpAddr>) -> Result<(), AppError> {
-        self.send_code_at(phone, client_ip, Instant::now()).await
+        if !is_e164_phone(phone) {
+            return Err(AppError::Validation(INVALID_PHONE.to_owned()));
+        }
+        let code = random_code();
+        let reservation = CodeReservation {
+            phone,
+            ip_key: limit_key(client_ip),
+            code: &code,
+        };
+        self.store.reserve(reservation, &self.limits).await?;
+        if let Err(error) = self.sender.send_code(phone, &code).await {
+            // 作废不了也回通道的错误(那才是原因);没送出去的码没人知道,到期自己失效。
+            if let Err(discard_error) = self.store.discard(phone, &code).await {
+                tracing::warn!(error = ?discard_error, "作废没发出去的验证码失败");
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// 校验 `phone` 的验证码。对了就用掉(一个验证码只能登录一次)。
@@ -95,91 +93,8 @@ impl PhoneCodeService {
     /// # Errors
     ///
     /// 号码 / 验证码格式不对 → `Validation`;没发过、过期、不对、错满次数 → `InvalidCredentials`
-    /// (同一个错误,不告诉对方是哪一种)。
-    pub fn verify_code(&self, phone: &str, code: &str) -> Result<(), AppError> {
-        self.verify_code_at(phone, code, Instant::now())
-    }
-
-    async fn send_code_at(
-        &self,
-        phone: &str,
-        client_ip: Option<IpAddr>,
-        now: Instant,
-    ) -> Result<(), AppError> {
-        if !is_e164_phone(phone) {
-            return Err(AppError::Validation(INVALID_PHONE.to_owned()));
-        }
-        let code = random_code();
-        self.reserve(phone, limit_key(client_ip), &code, now)?;
-        // 锁在 reserve 里已经放掉了:发短信是网络调用,不能拿着锁等。
-        if let Err(error) = self.sender.send_code(phone, &code).await {
-            self.discard(phone, &code)?;
-            return Err(error);
-        }
-        Ok(())
-    }
-
-    /// 过三道限额,记一次发送,存下验证码。
-    fn reserve(
-        &self,
-        phone: &str,
-        ip_key: IpAddr,
-        code: &str,
-        now: Instant,
-    ) -> Result<(), AppError> {
-        let limits = &self.limits;
-        let mut guard = self.lock()?;
-        let state = &mut *guard;
-        state.prune_if_due(now, limits);
-        if count_within(state.sends_by_ip.get(&ip_key), now, limits.per_ip_window)
-            >= limits.per_ip_sends
-        {
-            return Err(AppError::RateLimited);
-        }
-        let phone_sends = state.sends_by_phone.get(phone);
-        let sent_recently = phone_sends
-            .and_then(VecDeque::back)
-            .is_some_and(|last| now.duration_since(*last) < limits.resend_interval);
-        if sent_recently
-            || count_within(phone_sends, now, limits.per_phone_window) >= limits.per_phone_sends
-        {
-            return Err(AppError::RateLimited);
-        }
-        record(
-            state.sends_by_ip.entry(ip_key).or_default(),
-            now,
-            limits.per_ip_window,
-        );
-        record(
-            state.sends_by_phone.entry(phone.to_owned()).or_default(),
-            now,
-            limits.per_phone_window,
-        );
-        state.issued.insert(
-            phone.to_owned(),
-            IssuedCode {
-                code: code.to_owned(),
-                expires_at: now + limits.code_ttl,
-                failed_attempts: 0,
-            },
-        );
-        Ok(())
-    }
-
-    /// 短信没发出去:作废这次的验证码(只在它还是当前那个时;发送记录照留)。
-    fn discard(&self, phone: &str, code: &str) -> Result<(), AppError> {
-        let mut state = self.lock()?;
-        if state
-            .issued
-            .get(phone)
-            .is_some_and(|issued| issued.code == code)
-        {
-            state.issued.remove(phone);
-        }
-        Ok(())
-    }
-
-    fn verify_code_at(&self, phone: &str, code: &str, now: Instant) -> Result<(), AppError> {
+    /// (同一个错误,不告诉对方是哪一种);状态存储不可用 → `Unavailable`(绝不放行)。
+    pub async fn verify_code(&self, phone: &str, code: &str) -> Result<(), AppError> {
         if !is_e164_phone(phone) {
             return Err(AppError::Validation(INVALID_PHONE.to_owned()));
         }
@@ -189,80 +104,11 @@ impl PhoneCodeService {
         match self.verification {
             CodeVerification::AnySixDigits => Ok(()),
             CodeVerification::IssuedCodeOnly => {
-                let mut state = self.lock()?;
-                let Some(issued) = state.issued.get_mut(phone) else {
-                    return Err(AppError::InvalidCredentials);
-                };
-                if now >= issued.expires_at {
-                    state.issued.remove(phone);
-                    return Err(AppError::InvalidCredentials);
-                }
-                if same_code(&issued.code, code) {
-                    state.issued.remove(phone);
-                    return Ok(());
-                }
-                issued.failed_attempts += 1;
-                if issued.failed_attempts >= self.limits.max_attempts {
-                    state.issued.remove(phone);
-                }
-                Err(AppError::InvalidCredentials)
+                self.store
+                    .redeem(phone, code, self.limits.max_attempts)
+                    .await
             }
         }
-    }
-
-    /// 锁中毒(只可能来自临界区里的 panic,而临界区里只有集合操作)时不读里面的数据:状态管着限流和验证码,
-    /// 丢了等于放开限额 —— 宁可让发码 / 验码都失败(500,细节进日志)。
-    fn lock(&self) -> Result<MutexGuard<'_, CodeState>, AppError> {
-        self.state
-            .lock()
-            .map_err(|_| AppError::Internal(anyhow::anyhow!("短信验证码状态的锁中毒了")))
-    }
-}
-
-impl CodeState {
-    /// 距上次清理满 [`PRUNE_INTERVAL`] 就清掉过期的验证码和滑出窗口的发送记录(空了的键整个删掉)。
-    fn prune_if_due(&mut self, now: Instant, limits: &PhoneCodeLimits) {
-        if self
-            .last_pruned
-            .is_some_and(|last| now.duration_since(last) < PRUNE_INTERVAL)
-        {
-            return;
-        }
-        self.last_pruned = Some(now);
-        self.issued.retain(|_, issued| now < issued.expires_at);
-        self.sends_by_phone.retain(|_, sends| {
-            drop_expired(sends, now, limits.per_phone_window);
-            !sends.is_empty()
-        });
-        self.sends_by_ip.retain(|_, sends| {
-            drop_expired(sends, now, limits.per_ip_window);
-            !sends.is_empty()
-        });
-    }
-}
-
-/// 窗口内的发送次数。
-fn count_within(sends: Option<&VecDeque<Instant>>, now: Instant, window: Duration) -> usize {
-    sends.map_or(0, |sends| {
-        sends
-            .iter()
-            .filter(|sent| now.duration_since(**sent) < window)
-            .count()
-    })
-}
-
-/// 记一次发送,顺带丢掉滑出窗口的旧记录。
-fn record(sends: &mut VecDeque<Instant>, now: Instant, window: Duration) {
-    drop_expired(sends, now, window);
-    sends.push_back(now);
-}
-
-fn drop_expired(sends: &mut VecDeque<Instant>, now: Instant, window: Duration) {
-    while sends
-        .front()
-        .is_some_and(|sent| now.duration_since(*sent) >= window)
-    {
-        sends.pop_front();
     }
 }
 
@@ -274,16 +120,6 @@ fn limit_key(ip: Option<IpAddr>) -> IpAddr {
         Some(v4 @ IpAddr::V4(_)) => v4,
         None => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
     }
-}
-
-/// 逐字节比完再下结论(不因第一个不同的字节提前返回)。两边都已校验过是 6 位数字。
-fn same_code(expected: &str, given: &str) -> bool {
-    expected.len() == given.len()
-        && expected
-            .bytes()
-            .zip(given.bytes())
-            .fold(0u8, |difference, (left, right)| difference | (left ^ right))
-            == 0
 }
 
 /// 6 位数字的验证码(操作系统随机数)。拒绝采样:只收小于 4_294_000_000(10^6 的整数倍)的值再取模,

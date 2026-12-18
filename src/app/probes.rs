@@ -1,4 +1,4 @@
-//! 依赖探针:本进程持有的各 schema 连接池 + NATS 连接。`/readyz` 与后台监控页用它逐项检查依赖、
+//! 依赖探针:本进程持有的各 schema 连接池 + NATS 连接 + Redis 连接。`/readyz` 与后台监控页用它逐项检查依赖、
 //! 读连接池占用(`app::monitoring`)。内存模式下为空(恒就绪)。
 
 use std::time::{Duration, Instant};
@@ -10,13 +10,24 @@ use sqlx::PgPool;
 use tokio::time;
 
 use crate::infra::monitor::report::PoolStatus;
+use crate::infra::redis_client::RedisClient;
+
+/// 这项依赖挂了,本实例还能不能接流量。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Necessity {
+    /// 不能:就绪检查不通过。
+    Required,
+    /// 能,各处有降级:只报告,不影响就绪。
+    Optional,
+}
 
 /// 单项检查结果。
 #[derive(Debug, Clone)]
 pub struct ProbeResult {
-    /// 依赖名(`db_<schema>` / `nats`)。
+    /// 依赖名(`db_<schema>` / `nats` / `redis`)。
     pub name: String,
     pub ok: bool,
+    pub necessity: Necessity,
     /// 检查耗时(毫秒)。
     pub latency_ms: u64,
     /// 失败原因(成功时为 `None`)。
@@ -30,11 +41,12 @@ pub struct ProbePool {
     pub pool: PgPool,
 }
 
-/// 本进程持有的全部依赖(各 schema 连接池 + 可选的 NATS 连接);`Default` = 内存模式(什么都不查)。
+/// 本进程持有的全部依赖(各 schema 连接池 + 可选的 NATS、Redis 连接);`Default` = 内存模式(什么都不查)。
 #[derive(Clone, Default)]
 pub struct Probes {
     pools: Vec<ProbePool>,
     nats: Option<Client>,
+    redis: Option<RedisClient>,
 }
 
 /// 单项检查超时:依赖慢到这个程度,对放流量来说就等于挂了。
@@ -42,11 +54,11 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 impl Probes {
     #[must_use]
-    pub fn new(pools: Vec<ProbePool>, nats: Option<Client>) -> Self {
-        Self { pools, nats }
+    pub fn new(pools: Vec<ProbePool>, nats: Option<Client>, redis: Option<RedisClient>) -> Self {
+        Self { pools, nats, redis }
     }
 
-    /// 并发检查全部依赖:每个连接池 `select 1`、NATS 连接状态。每项 2s 超时。
+    /// 检查全部依赖:每个连接池 `select 1`(并发)、NATS 连接状态、Redis `PING`。每项最多 2s。
     pub async fn check(&self) -> Vec<ProbeResult> {
         let pools = self
             .pools
@@ -63,6 +75,7 @@ impl Probes {
                 ProbeResult {
                     name: format!("db_{name}"),
                     ok: error.is_none(),
+                    necessity: Necessity::Required,
                     latency_ms: started.elapsed().as_millis() as u64,
                     error,
                 }
@@ -74,8 +87,20 @@ impl Probes {
             out.push(ProbeResult {
                 name: "nats".to_owned(),
                 ok,
+                necessity: Necessity::Required,
                 latency_ms: 0,
                 error: (!ok).then(|| format!("{state:?}")),
+            });
+        }
+        if let Some(client) = &self.redis {
+            let started = Instant::now();
+            let error = client.ping().await.err();
+            out.push(ProbeResult {
+                name: "redis".to_owned(),
+                ok: error.is_none(),
+                necessity: Necessity::Optional,
+                latency_ms: started.elapsed().as_millis() as u64,
+                error,
             });
         }
         out
