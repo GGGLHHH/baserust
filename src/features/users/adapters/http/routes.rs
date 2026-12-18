@@ -8,6 +8,9 @@
 //! - **防接管(分级)**(`Policy::require_platform_role_authority`):授出平台角色、或目标账号**现有**平台角色(未过滤原始名)
 //!   → 有 owner / superadmin 要 `platform:superadmins`(只有系统所有者),有平台管理员要 `platform:roles`(超管与所有者)。
 //!   所以平台管理员碰不到任何持平台角色的账号,超管之间也不能互相管。
+//!
+//! **隐藏账号**(持 `HIDDEN_PLATFORM_ROLES` 的,即系统所有者):列表永远不含它(`role=owner` 筛出空页),按 id 的接口
+//! 一律 404(先于上面两道闸、先于任何写),对任何调用者都一样;它自己的账号走 `/me`。角色目录也从不列 owner。
 
 use std::slice;
 
@@ -202,7 +205,7 @@ pub async fn create_user(
         (status = 200, description = "找到", body = AdminUserView),
         (status = 401, description = "未认证", body = ErrorBody),
         (status = 403, description = "无 users:admin 权限", body = ErrorBody),
-        (status = 404, description = "不存在 / 已软删", body = ErrorBody)
+        (status = 404, description = "不存在 / 已软删 / 隐藏账号(系统所有者)", body = ErrorBody)
     )
 )]
 pub async fn get_user(
@@ -244,6 +247,8 @@ pub async fn update_user(
     state
         .policy
         .require_scoped(&user.0, &scope.0, Permission::UsersAdmin)?;
+    // 隐藏账号(系统所有者)对后台不存在:在任何闸和写之前 → 404(对任何调用者,包括它自己)。
+    state.user_admin.reject_hidden(id).await?;
     // 目标现有角色闸(同 delete / reset_password / set_roles):改身份字段也是对目标动手 ——
     // 改掉系统所有者 / 超管的 username 就等于把它锁在门外(登录靠 username/email)。
     // 本模块四个写端点口径统一:够得着目标的全部权,才动得了它;目标持平台角色还要按分级的权限(防接管)。
@@ -286,6 +291,8 @@ pub async fn delete_user(
     state
         .policy
         .require_scoped(&user.0, &scope.0, Permission::UsersAdmin)?;
+    // 隐藏账号(系统所有者)对后台不存在:在任何闸和写之前 → 404(对任何调用者,包括它自己)。
+    state.user_admin.reject_hidden(id).await?;
     // 自锁:不能删自己的账号。
     assert_not_self(user.0.id, id)?;
     // 提权闸(同 reset_password,闸目标现有角色):中间管理员不该能删掉比自己权大的账号。
@@ -330,6 +337,8 @@ pub async fn set_user_roles(
     state
         .policy
         .require_scoped(&user.0, &scope.0, Permission::UsersAdmin)?;
+    // 隐藏账号(系统所有者)对后台不存在:在任何闸和写之前 → 404(对任何调用者,包括它自己)。
+    state.user_admin.reject_hidden(id).await?;
     // 提权闸 + 自锁:不能授超出自己的权;改自己的角色不能丢 users:admin。
     // 名字经未过滤目录解析(未知 id 此处即 422,先于自锁 409,错误码不串台)。
     let role_names = state.user_admin.role_names_by_ids(&request.roles).await?;
@@ -426,6 +435,8 @@ pub async fn reset_user_password(
     state
         .policy
         .require_scoped(&user.0, &scope.0, Permission::UsersAdmin)?;
+    // 隐藏账号(系统所有者)对后台不存在:在任何闸和写之前 → 404(对任何调用者,包括它自己)。
+    state.user_admin.reject_hidden(id).await?;
     // 提权闸,闸的是**目标现有的角色**(不是被授的角色):改谁的密码 = 能以谁的身份登录,
     // 所以必须"自己已持有目标的全部权"才准改。少了这道闸,"有 users:admin 但非满权"的中间
     // 管理员(role→权限运行期可改,见 `kernel::authorization`)虽被 set_roles 挡着授不出超管,却能直接

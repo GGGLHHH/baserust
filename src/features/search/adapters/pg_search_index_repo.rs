@@ -178,6 +178,12 @@ enum AccountIndex {
     Table,
 }
 
+/// 成员列表排除平台角色时,子查询里账号目录的别名(`holder`)—— 和外层成员索引的同名列分开。
+#[derive(Iden)]
+enum Holder {
+    Table,
+}
+
 /// 动态查询查哪张表:某租户的成员索引,或全局账号目录。
 #[derive(Clone, Copy)]
 enum Target {
@@ -268,7 +274,7 @@ fn ilike_contains(term: &str) -> String {
 }
 
 /// 动态 filter 套到 select 上。主查询与 `COUNT` 查询共用,保证 total 与 rows 同一过滤口径。
-fn apply_query_filters(query: &mut SelectStatement, filter: &IndexQuery) {
+fn apply_query_filters(query: &mut SelectStatement, target: Target, filter: &IndexQuery) {
     use sea_query::extension::postgres::PgExpr;
 
     if let Some(term) = filter
@@ -314,6 +320,37 @@ fn apply_query_filters(query: &mut SelectStatement, filter: &IndexQuery) {
     }
     if let Some(to) = filter.created_to {
         query.and_where(Expr::col(AdminUserIndex::CreatedAt).lte(to));
+    }
+    if !filter.exclude_platform_roles.is_empty() {
+        let excluded = Expr::val(roles_array(&filter.exclude_platform_roles));
+        match target {
+            // 成员索引的 roles 是租户角色:按 user_id 去账号目录(同一个 search schema)看平台角色 ——
+            // `NOT EXISTS (SELECT 1 FROM account_index holder WHERE holder.user_id = admin_user_index.user_id
+            // AND holder.roles && $n)`。账号目录全局、不开 RLS,租户事务里的运行时账号也读得到。
+            Target::Members(_) => {
+                let holders = Query::select()
+                    .expr(Expr::val(1))
+                    .from_as(AccountIndex::Table, Holder::Table)
+                    .and_where(
+                        Expr::col((Holder::Table, AdminUserIndex::UserId))
+                            .equals((AdminUserIndex::Table, AdminUserIndex::UserId)),
+                    )
+                    .and_where(
+                        Expr::col((Holder::Table, AdminUserIndex::Roles))
+                            .binary(PgBinOper::Overlap, excluded),
+                    )
+                    .take();
+                query.and_where(Expr::not_exists(holders));
+            }
+            // 账号目录:本行就是账号,直接比 roles(同 roles_none)。
+            Target::Accounts => {
+                query.and_where(
+                    Expr::col(AdminUserIndex::Roles)
+                        .binary(PgBinOper::Overlap, excluded)
+                        .not(),
+                );
+            }
+        }
     }
 }
 
@@ -398,7 +435,7 @@ where
     let direction: Order = pg::order(order);
     let mut query = base_select(target);
     query.columns(columns.iter().copied());
-    apply_query_filters(&mut query, filter);
+    apply_query_filters(&mut query, target, filter);
     match page {
         PageParams::Offset {
             page,
@@ -422,7 +459,7 @@ where
             let total = if *with_total {
                 // COUNT(user_id) 同 filter,去 limit/offset/order,保证与 rows 同口径。
                 let mut count_query = base_select(target);
-                apply_query_filters(&mut count_query, filter);
+                apply_query_filters(&mut count_query, target, filter);
                 count_query.expr(Func::count(Expr::col(AdminUserIndex::UserId)));
                 let (count_sql, count_values) = count_query.build_sqlx(PostgresQueryBuilder);
                 let count: i64 = sqlx::query_scalar_with(AssertSqlSafe(count_sql), count_values)

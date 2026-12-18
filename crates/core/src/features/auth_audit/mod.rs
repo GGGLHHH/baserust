@@ -5,15 +5,19 @@ mod auth_audit_service;
 pub mod auth_event_bus;
 pub mod auth_event_repo;
 pub mod auth_retention_job;
+pub mod hidden_account_directory;
 pub mod in_memory_auth_event_repo;
 pub mod model;
+pub mod static_hidden_account_directory;
 
 pub use auth_audit_service::AuthAuditService;
 pub use auth_event_bus::AuthEventBus;
 pub use auth_event_repo::AuthEventRepo;
 pub use auth_retention_job::AuthRetentionJob;
+pub use hidden_account_directory::{HiddenAccount, HiddenAccountDirectory};
 pub use in_memory_auth_event_repo::InMemoryAuthEventRepo;
 pub use model::{
-    AuthChannel, AuthEventQuery, AuthEventRow, AuthEventType, AuthOutcome, AuthStats,
-    FailureReason, NewAuthEvent,
+    AuthChannel, AuthEventExclusion, AuthEventQuery, AuthEventRow, AuthEventType, AuthOutcome,
+    AuthStats, FailureReason, NewAuthEvent,
 };
+pub use static_hidden_account_directory::StaticHiddenAccountDirectory;

@@ -6,6 +6,9 @@
 //! 而它们与账号模块(users)彼此零 import —— 跨模块只经 `AppState`。
 //!
 //! 只在挂了 idm 的进程上有意义(账号目录在 idm);调用它的端点(`/admin/auth/*`、`/admin/platform/*`)都归 idm 进程。
+//!
+//! **隐藏账号**(持 `HIDDEN_PLATFORM_ROLES` 的,即系统所有者)对后台不存在:[`AppState::reject_hidden_account`] 给按 id 的
+//! 后台接口在任何写之前判 404;防接管闸也先判它(隐藏账号 → 404,而不是按它的角色判 403)。
 
 use idm::AuthUser;
 use uuid::Uuid;
@@ -23,6 +26,8 @@ impl AppState {
         scope: &[Permission],
         target: Uuid,
     ) -> Result<(), AppError> {
+        // 隐藏账号 → 404(不是「查不到所以放行」)。
+        self.reject_hidden_account(target).await?;
         let roles = match self.user_admin.raw_role_names(target).await {
             Ok(roles) => roles,
             Err(AppError::NotFound) => return Ok(()),
@@ -30,5 +35,11 @@ impl AppState {
         };
         self.policy
             .require_platform_role_authority(actor, scope, &roles)
+    }
+
+    /// 目标是隐藏账号(系统所有者)→ 404(`NotFound`);其余(含不存在的 id)放行。后台按账号 id 的接口(资料 / 头像 /
+    /// 成员 …)在任何写之前调,对任何调用者(包括隐藏账号自己)都一样。
+    pub async fn reject_hidden_account(&self, target: Uuid) -> Result<(), AppError> {
+        self.user_admin.reject_hidden(target).await
     }
 }

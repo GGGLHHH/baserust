@@ -17,6 +17,7 @@ fn platform_role<'fields>(name: &'fields str, display_name: &'fields str) -> New
 use super::*;
 use crate::features::users::ports::{ProfileBrief, UserSearchPage, UserSearchRow, UserSearchSort};
 use crate::features::users::static_profile_directory::StaticProfileDirectory;
+use crate::kernel::pagination::PageInfo;
 
 /// 内存装配:user/role repo **共享** RoleStore(否则新号角色对 list/roles_for_user 不可见);
 /// seed 角色 superadmin/admin/user(闭集);FakeHasher + 空富化目录。
@@ -485,4 +486,223 @@ async fn set_roles_fails_closed_on_legacy_role_strip() {
         )
         .await
         .unwrap();
+}
+
+/// 隐藏账号(系统所有者)的装配:目录里多一个 owner 角色;建一个所有者 `boss` 和一个普通号 `alice`。
+async fn service_with_owner() -> (UserAdminService, Uuid, Uuid) {
+    let memory_users = InMemoryUserRepo::new();
+    let memory_roles = InMemoryRoleRepo::new_shared_with(&memory_users);
+    let owner_role = memory_roles
+        .upsert(platform_role("owner", "Owner"), None)
+        .await
+        .unwrap();
+    memory_roles
+        .upsert(platform_role("superadmin", "Superadmin"), None)
+        .await
+        .unwrap();
+    let service = UserAdminService::new(
+        Arc::new(memory_users),
+        Arc::new(memory_roles),
+        Arc::new(InMemorySessionRepo::new()),
+        Arc::new(FakeHasher),
+        Arc::new(StaticProfileDirectory::new()),
+        None,
+    );
+    let create = |username: &str, roles: Vec<Uuid>| CreateUser {
+        username: username.into(),
+        email: Some(format!("{username}@x.io")),
+        password: "password123".into(),
+        roles,
+    };
+    let boss = service
+        .create(create("boss", vec![owner_role]), None)
+        .await
+        .unwrap()
+        .id;
+    let alice = service
+        .create(create("alice", vec![]), None)
+        .await
+        .unwrap()
+        .id;
+    (service, boss, alice)
+}
+
+/// 隐藏账号在 idm 直查路的列表里永不出现(total 跟着对);`role=owner` 单独筛 → 空页(offset total 0 / cursor 无下一页),
+/// 和别的角色一起筛 → 只按别的角色;按 id 的详情 / 改 / 删 / 设角色 / 重置密码 → 404 且不写。原始角色名(给闸用)照常。
+#[tokio::test]
+async fn hidden_owner_excluded_from_list_and_404_by_id() {
+    let (service, boss, alice) = service_with_owner().await;
+
+    let page = service
+        .list(&ListUsers::default(), offset_page())
+        .await
+        .unwrap();
+    assert_eq!(
+        page.items.iter().map(|u| u.id).collect::<Vec<_>>(),
+        vec![alice]
+    );
+    assert!(matches!(
+        page.page_info,
+        PageInfo::Offset { total: Some(1), .. }
+    ));
+    let only_owner = ListUsers {
+        role: vec![RoleName::Owner],
+        ..Default::default()
+    };
+    let page = service.list(&only_owner, offset_page()).await.unwrap();
+    assert!(page.items.is_empty());
+    assert!(matches!(
+        page.page_info,
+        PageInfo::Offset { total: Some(0), .. }
+    ));
+    let page = service
+        .list(
+            &only_owner,
+            PageParams::Cursor {
+                after: None,
+                limit: 10,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(page.items.is_empty());
+    assert!(matches!(
+        page.page_info,
+        PageInfo::Cursor {
+            has_more: false,
+            ..
+        }
+    ));
+    let mixed = ListUsers {
+        role: vec![RoleName::Owner, RoleName::Superadmin],
+        ..Default::default()
+    };
+    assert!(
+        service
+            .list(&mixed, offset_page())
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
+
+    assert!(matches!(service.get(boss).await, Err(AppError::NotFound)));
+    let update = UpdateUser {
+        username: "renamed".into(),
+        email: None,
+    };
+    assert!(matches!(
+        service.update(boss, update, None).await,
+        Err(AppError::NotFound)
+    ));
+    assert!(matches!(
+        service.delete(boss, None).await,
+        Err(AppError::NotFound)
+    ));
+    assert!(matches!(
+        service
+            .set_roles(boss, SetRoles { roles: vec![] }, None)
+            .await,
+        Err(AppError::NotFound)
+    ));
+    assert!(matches!(
+        service
+            .reset_password(
+                boss,
+                ResetPassword {
+                    new_password: "taken-over".into()
+                }
+            )
+            .await,
+        Err(AppError::NotFound)
+    ));
+    assert!(matches!(
+        service.reject_hidden(boss).await,
+        Err(AppError::NotFound)
+    ));
+    assert!(service.reject_hidden(alice).await.is_ok());
+    assert!(service.reject_hidden(Uuid::now_v7()).await.is_ok());
+
+    // 什么都没写:还在、名字没变、还是 owner(原始角色名照常给闸用)
+    let hidden = service.hidden_accounts().await.unwrap();
+    assert_eq!(hidden.len(), 1);
+    assert_eq!((hidden[0].id, hidden[0].username.as_str()), (boss, "boss"));
+    assert_eq!(
+        service.raw_role_names(boss).await.unwrap(),
+        vec!["owner".to_owned()]
+    );
+    // 普通号照常
+    assert!(service.get(alice).await.is_ok());
+}
+
+/// 投影路:隐藏角色恒进 `roles_none`、从 `roles_any` 去掉;只按隐藏角色筛 → 不查投影,直接空页。
+#[tokio::test]
+async fn projection_list_always_excludes_hidden_roles() {
+    let seen: Arc<Mutex<Vec<UserSearchFilter>>> = Arc::default();
+    let memory_users = InMemoryUserRepo::new();
+    let memory_roles = InMemoryRoleRepo::new_shared_with(&memory_users);
+    let service = UserAdminService::new(
+        Arc::new(memory_users),
+        Arc::new(memory_roles),
+        Arc::new(InMemorySessionRepo::new()),
+        Arc::new(FakeHasher),
+        Arc::new(StaticProfileDirectory::new()),
+        Some(Arc::new(FilterLog(seen.clone()))),
+    );
+    service
+        .list(&ListUsers::default(), offset_page())
+        .await
+        .unwrap();
+    service
+        .list(
+            &ListUsers {
+                role: vec![RoleName::Owner, RoleName::Superadmin],
+                role_not: vec![RoleName::Owner],
+                ..Default::default()
+            },
+            offset_page(),
+        )
+        .await
+        .unwrap();
+    let page = service
+        .list(
+            &ListUsers {
+                role: vec![RoleName::Owner],
+                ..Default::default()
+            },
+            offset_page(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        page.page_info,
+        PageInfo::Offset { total: Some(0), .. }
+    ));
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2, "只按隐藏角色筛不查投影");
+    assert_eq!(seen[0].roles_none, vec!["owner".to_owned()]);
+    assert!(seen[0].roles_any.is_empty());
+    assert_eq!(seen[1].roles_any, vec!["superadmin".to_owned()]);
+    assert_eq!(seen[1].roles_none, vec!["owner".to_owned()], "不重复加");
+}
+
+/// 假 search 后端:记下每次的过滤条件,回空页。
+struct FilterLog(Arc<Mutex<Vec<UserSearchFilter>>>);
+
+#[async_trait::async_trait]
+impl UserSearchIndex for FilterLog {
+    async fn query(
+        &self,
+        filter: &UserSearchFilter,
+        _sort: UserSearchSort,
+        _order: SortOrder,
+        _page: &PageParams,
+    ) -> Result<UserSearchPage, AppError> {
+        self.0.lock().unwrap().push(filter.clone());
+        Ok(UserSearchPage {
+            rows: Vec::new(),
+            total: Some(0),
+            next_after: None,
+        })
+    }
 }

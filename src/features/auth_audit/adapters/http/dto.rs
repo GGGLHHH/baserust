@@ -11,7 +11,8 @@ use uuid::Uuid;
 
 // `model::AuthEventRow` / `model::AuthStats` 与本文件的同名 DTO 撞名,故这两个经 `model::` 限定。
 use crate::features::auth_audit::model::{
-    self, AuthChannel, AuthEventQuery, AuthEventType, AuthOutcome, FailureReason,
+    self, AuthChannel, AuthEventExclusion, AuthEventQuery, AuthEventType, AuthOutcome,
+    FailureReason,
 };
 
 crate::closed_enum_to_schema!(
@@ -123,6 +124,8 @@ impl From<AuthEventFilter> for AuthEventQuery {
             ip: filter.ip,
             from: filter.from,
             to: filter.to,
+            // 隐藏账号的排除名单由用例填(不来自请求)。
+            exclude: AuthEventExclusion::default(),
         }
     }
 }

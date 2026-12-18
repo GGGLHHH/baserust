@@ -6,6 +6,9 @@
 //! - 租户从哪来是调用方(HTTP 边界)的事:租户管理员的接口只用 token 的当前租户(`CurrentTenant`),
 //!   平台接口用路径里的租户 id(先经 [`TenantAdminService::tenant_scope`] 确认存在)。这里只收 `TenantId`。
 //! - 只授**租户角色**:成员关系上授平台角色(superadmin)不生效 → 422(平台角色经账号管理授予)。
+//! - **隐藏账号**(持 `HIDDEN_PLATFORM_ROLES` 的,即系统所有者)对这里的用例都不存在:成员列表两条路都排除它
+//!   (total 跟着对);按成员 user_id 的接口 → 404;按用户名加成员找到它 → 和查不到一样 `AccountNotFound`。
+//!   都在任何写之前判定,对任何调用者(包括它自己)都一样。
 
 use std::collections::{HashMap, HashSet};
 use std::slice;
@@ -25,7 +28,8 @@ use super::model::{
 use super::ports::{MemberProfiles, MemberSearchIndex};
 use crate::kernel::app_error::AppError;
 use crate::kernel::authorization::{
-    Permission, RoleName, holds_platform_role, platform_authority_required,
+    Permission, RoleName, hidden_role_names, holds_platform_role, is_hidden_account,
+    platform_authority_required,
 };
 use crate::kernel::pagination::{CursorAnchor, OffsetPosition, Page, PageParams};
 use crate::kernel::tenant_id::TenantId;
@@ -181,10 +185,12 @@ impl TenantAdminService {
         }
         match &self.search {
             Some(search) => {
+                // 隐藏账号在投影查询里排除(账号目录的平台角色 not exists),total 同口径。
                 let listing = search
                     .query(
                         tenant,
                         query,
+                        &hidden_role_names(),
                         filter.sort_by.to_search(),
                         filter.order,
                         &page,
@@ -231,7 +237,30 @@ impl TenantAdminService {
                     .members
                     .list_by_tenant(tenant.as_uuid(), &list_page(&page))
                     .await?;
-                let ids: Vec<Uuid> = listing.rows.iter().map(|m| m.user_id).collect();
+                // 隐藏账号:idm 直查没有按平台角色排除的参数,先按角色名查出它们的 id(寥寥几个),本页滤掉;
+                // total 减去其中是本租户成员的个数(本页里那一行少了,和下面「已删账号跳过」同样少一行)。
+                let hidden = self.hidden_account_ids().await?;
+                let mut total = listing.total;
+                if total.is_some() {
+                    let mut hidden_members = 0u64;
+                    for hidden_id in &hidden {
+                        if self
+                            .members
+                            .get(member_key(tenant, *hidden_id))
+                            .await?
+                            .is_some()
+                        {
+                            hidden_members += 1;
+                        }
+                    }
+                    total = total.map(|count| count.saturating_sub(hidden_members));
+                }
+                let rows: Vec<_> = listing
+                    .rows
+                    .into_iter()
+                    .filter(|member| !hidden.contains(&member.user_id))
+                    .collect();
+                let ids: Vec<Uuid> = rows.iter().map(|m| m.user_id).collect();
                 let users: HashMap<Uuid, User> = self
                     .users
                     .find_by_ids(&ids)
@@ -241,8 +270,7 @@ impl TenantAdminService {
                     .collect();
                 let profiles = self.profiles.batch(&ids).await?;
                 let platform = self.platform_roles_of(&ids).await?;
-                let items = listing
-                    .rows
+                let items = rows
                     .into_iter()
                     .filter_map(|member| {
                         // 账号已删(成员行还在)→ 跳过,同投影路的基线过滤
@@ -263,8 +291,50 @@ impl TenantAdminService {
                     })
                     .collect();
                 let next_after = listing.next_after.map(CursorAnchor::new);
-                Ok(into_page(items, page, listing.total, next_after))
+                Ok(into_page(items, page, total, next_after))
             }
+        }
+    }
+
+    /// 目标是隐藏账号(持 `HIDDEN_PLATFORM_ROLES`)→ 404(`NotFound`,和不是成员一样);其余放行。
+    /// 按成员 user_id 的接口在任何写之前调(HTTP 边界在别的闸之前也先调一次)。
+    pub async fn reject_hidden(&self, user_id: Uuid) -> Result<(), AppError> {
+        if is_hidden_account(&self.roles.roles_for_user(user_id).await?) {
+            Err(AppError::NotFound)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// 全部存活隐藏账号的 id(按隐藏角色名列 idm 账号;系统所有者最多一个)。
+    async fn hidden_account_ids(&self) -> Result<Vec<Uuid>, AppError> {
+        const BATCH: u64 = 200;
+        let filter = UserListFilter {
+            roles_any: hidden_role_names(),
+            ..Default::default()
+        };
+        let mut ids = Vec::new();
+        let mut offset = 0;
+        loop {
+            let page = self
+                .users
+                .list(
+                    &filter,
+                    UserSortBy::CreatedAt,
+                    SortDirection::Ascending,
+                    &ListPage::Offset {
+                        offset,
+                        limit: BATCH,
+                        with_total: false,
+                    },
+                )
+                .await?;
+            let fetched = page.rows.len() as u64;
+            ids.extend(page.rows.into_iter().map(|user| user.id));
+            if fetched < BATCH {
+                return Ok(ids);
+            }
+            offset += BATCH;
         }
     }
 
@@ -302,6 +372,10 @@ impl TenantAdminService {
             .map(|u| u.user)
             .filter(|u| u.username == username)
             .ok_or(AppError::AccountNotFound)?;
+        // 隐藏账号(系统所有者)和查不到一样:不让租户管理员借「加成员」确认它的用户名、也不让它被加进来。
+        if is_hidden_account(&self.roles.roles_for_user(user.id).await?) {
+            return Err(AppError::AccountNotFound);
+        }
         Ok(ResolvedMember {
             user_id: user.id,
             role_ids,
@@ -319,6 +393,7 @@ impl TenantAdminService {
         // 先确认账号存活(不存在 / 已删 → 404),再写成员关系 —— 否则会给不存在的账号落一行成员关系,
         // 最后取视图时才 404,而写已经生效了。
         self.users.find_by_id(user_id).await?;
+        self.reject_hidden(user_id).await?;
         let role_ids = self.tenant_role_ids(roles).await?;
         let key = member_key(tenant, user_id);
         let joined = match self.members.get(key).await? {
@@ -344,6 +419,7 @@ impl TenantAdminService {
         roles: &[RoleName],
         by: Option<&str>,
     ) -> Result<MemberView, AppError> {
+        self.reject_hidden(user_id).await?;
         let role_ids = self.tenant_role_ids(roles).await?;
         self.members
             .set_roles(member_key(tenant, user_id), &role_ids, by)
@@ -361,6 +437,8 @@ impl TenantAdminService {
         user_id: Uuid,
         by: Option<&str>,
     ) -> Result<(), AppError> {
+        // 隐藏账号 → 404,不移出、也不吊销(在任何写之前)。
+        self.reject_hidden(user_id).await?;
         let key = member_key(tenant, user_id);
         let removed = match self.members.remove(key, by).await {
             Ok(()) => Ok(()),
@@ -377,6 +455,7 @@ impl TenantAdminService {
         tenant: TenantId,
         user_id: Uuid,
     ) -> Result<Vec<String>, AppError> {
+        self.reject_hidden(user_id).await?;
         Ok(self
             .members
             .get(member_key(tenant, user_id))

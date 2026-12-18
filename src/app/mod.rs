@@ -6,6 +6,7 @@ pub mod adapters;
 pub mod app_state;
 pub mod avatar_repair;
 pub mod client_errors;
+pub mod hidden_accounts;
 pub mod mock_data;
 pub mod monitoring;
 pub mod ops;

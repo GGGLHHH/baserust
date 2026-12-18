@@ -8,6 +8,7 @@ use baserust::features::profile::{InMemoryProfileRepo, ProfileService, StaticAva
 use baserust::features::tenants::{StaticMemberProfiles, TenantAdminService};
 use baserust::features::users::{StaticProfileDirectory, UserAdminService};
 use baserust::features::widget::{EventBus, MemoryEventBus};
+use baserust::kernel::static_hidden_accounts::StaticHiddenAccounts;
 use idm::{InMemoryMemberRepo, InMemoryTenantRepo};
 use std::sync::Arc;
 use std::time::Duration;
@@ -84,6 +85,7 @@ fn rate_limited_app(per_second: u32, burst: u32) -> Router {
             Arc::new(DevSmsSender),
             CodeVerification::AnySixDigits,
         )),
+        hidden_accounts: Arc::new(StaticHiddenAccounts::new_empty()),
         probes: Default::default(),
         monitoring: Default::default(),
         cookie_secure: false,
@@ -250,6 +252,7 @@ async fn rate_limit_off_by_default_lets_all_through() {
             Arc::new(DevSmsSender),
             CodeVerification::AnySixDigits,
         )),
+        hidden_accounts: Arc::new(StaticHiddenAccounts::new_empty()),
         probes: Default::default(),
         monitoring: Default::default(),
         cookie_secure: false,

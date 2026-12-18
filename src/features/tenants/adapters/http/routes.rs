@@ -8,6 +8,9 @@
 //! 防接管(2026-11-26):改角色 / 移出一个**持平台角色**的成员,按分级要 `platform:roles`(成员是平台管理员;超管与系统所有者有)
 //! 或 `platform:superadmins`(成员是超管 / 系统所有者;只有系统所有者有)—— 组织角色比较拦不住(超管在默认组织里也只是 admin)。经 `AppState::guard_platform_account`
 //! 看目标的原始平台角色名;组织内接口先确认是本租户成员再判(别的租户的人仍 404,不借 403 泄露他是谁)。
+//!
+//! **隐藏账号**(系统所有者):成员列表不含它;按成员 user_id 的接口 → 404(先于上面的闸、先于任何写);按用户名加成员
+//! 找到它 → 和查不到一样 404 `account_not_found`。对任何调用者(包括它自己)都一样。
 
 use std::slice;
 
@@ -274,6 +277,8 @@ pub async fn put_tenant_member(
     state
         .policy
         .require_scoped(&user.0, &scope.0, Permission::TenantsAdmin)?;
+    // 隐藏账号(系统所有者)对后台不存在 → 404,先于别的闸和任何写(对任何调用者,包括它自己)
+    state.tenant_admin.reject_hidden(user_id).await?;
     let tenant = state.tenant_admin.tenant_scope(id).await?;
     // 防接管:已是成员时这是「改角色」,目标持平台角色要分级的权限(把他加进新组织不算动他,放行)
     match state.tenant_admin.member_role_names(tenant, user_id).await {
@@ -320,6 +325,8 @@ pub async fn remove_tenant_member(
     state
         .policy
         .require_scoped(&user.0, &scope.0, Permission::TenantsAdmin)?;
+    // 隐藏账号(系统所有者)对后台不存在 → 404,先于别的闸和任何写(对任何调用者,包括它自己)
+    state.tenant_admin.reject_hidden(user_id).await?;
     let tenant = state.tenant_admin.tenant_scope(id).await?;
     // 防接管:移出持平台角色的账号要分级的权限
     state
@@ -448,6 +455,8 @@ pub async fn set_member_roles(
     state
         .policy
         .require_scoped(&user.0, &scope.0, Permission::MembersAdmin)?;
+    // 隐藏账号(系统所有者)对后台不存在 → 404,先于别的闸和任何写(对任何调用者,包括它自己)
+    state.tenant_admin.reject_hidden(user_id).await?;
     let granted = role_names(&request.roles);
     assert_self_keeps_members_admin(&state.policy, user.0.id, user_id, &granted)?;
     assert_can_grant(&state.policy, &user.0, &scope.0, &granted)?;
@@ -496,6 +505,8 @@ pub async fn remove_member(
     state
         .policy
         .require_scoped(&user.0, &scope.0, Permission::MembersAdmin)?;
+    // 隐藏账号(系统所有者)对后台不存在 → 404,先于别的闸和任何写(对任何调用者,包括它自己)
+    state.tenant_admin.reject_hidden(user_id).await?;
     assert_not_self(user.0.id, user_id)?;
     // 目标现有角色闸。已不是本租户成员(含别的租户的人)→ 没有可比的角色,交给 service:它照样补吊销
     // 该人在本租户的会话(上次移出成功、吊销失败的重试靠这个补上)再回 404。

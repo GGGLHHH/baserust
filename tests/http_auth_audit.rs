@@ -19,7 +19,7 @@ use baserust::features::auth_audit::model::to_row;
 use baserust::features::auth_audit::{AuthEventRepo, NewAuthEvent};
 use baserust::kernel::authorization::Permission;
 use http_support::{
-    ADMIN, Client, DEFAULT_TENANT, PASSWORD, SUPERADMIN, TestServer, expect, expect_error,
+    ADMIN, Client, DEFAULT_TENANT, OWNER, PASSWORD, SUPERADMIN, TestServer, expect, expect_error,
     expect_json, mint, next_sse_event, user_token,
 };
 use reqwest::StatusCode;
@@ -34,6 +34,7 @@ use uuid::Uuid;
 const EVENTS: &str = "/api/v1/admin/auth/auth-events";
 const STATS: &str = "/api/v1/admin/auth/auth-events/stats";
 const STREAM: &str = "/api/v1/admin/auth/auth-events/stream";
+const FRONT_ME: &str = "/api/v1/frontend/auth/me";
 
 fn user_events(id: impl Display) -> String {
     format!("/api/v1/admin/auth/users/{id}/auth-events")
@@ -1541,4 +1542,159 @@ async fn no_event_bus_stream_is_404_after_authz() {
     expect_error(admin.get(STREAM).await, StatusCode::FORBIDDEN, "forbidden").await;
     // 列表 / 统计不依赖总线,照常可用。
     expect(superadmin(&server).get(EVENTS).await, StatusCode::OK).await;
+}
+
+// ───────────────────────────── 隐藏账号(系统所有者) ─────────────────────────────
+
+/// 系统所有者的认证事件不出现在任何登录日志里,对任何调用者(超管、它自己)都一样:全局列表(含 `q` 搜它的名字)、
+/// 统计的每个数字、实时流;按 user_id 的(它登录、刷新…)和按「尝试的账号名」的(别人拿它的用户名 / 邮箱试密码,
+/// 不分大小写,没有 user_id)都排除。按它的 id 查认证记录 → 404;别人的照常。
+#[tokio::test]
+async fn hidden_owner_events_never_listed_counted_or_streamed() {
+    let server = TestServer::start().await;
+    let owner = server.login_admin(OWNER, PASSWORD).await;
+    let owner_id: Uuid = expect_json(owner.get(FRONT_ME).await, StatusCode::OK).await["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let other = Uuid::now_v7();
+    let base = floor_hour(OffsetDateTime::now_utc()) - Duration::hours(2);
+    let at = |minutes: i64| base + Duration::minutes(minutes);
+    let owner_login = NewAuthEvent {
+        user_id: Some(owner_id),
+        actor: Some(OWNER.into()),
+        occurred_at: at(1),
+        ip: Some("198.51.100.1".parse().unwrap()),
+        ..event(1)
+    };
+    let guess_name = NewAuthEvent {
+        identifier_attempted: Some("OWNER".into()),
+        actor: Some("OWNER".into()),
+        occurred_at: at(2),
+        ip: Some("198.51.100.2".parse().unwrap()),
+        ..failed(2, "bad_password")
+    };
+    let guess_email = NewAuthEvent {
+        identifier_attempted: Some("Owner@Local".into()),
+        actor: Some("Owner@Local".into()),
+        occurred_at: at(3),
+        ..failed(3, "unknown_user")
+    };
+    let visible_login = NewAuthEvent {
+        user_id: Some(other),
+        actor: Some("alice".into()),
+        occurred_at: at(4),
+        ip: Some("198.51.100.4".parse().unwrap()),
+        ..event(4)
+    };
+    let visible_failure = NewAuthEvent {
+        identifier_attempted: Some("alice".into()),
+        actor: Some("alice".into()),
+        occurred_at: at(5),
+        ip: Some("198.51.100.4".parse().unwrap()),
+        ..failed(5, "bad_password")
+    };
+    seed(
+        &server,
+        &[
+            owner_login.clone(),
+            guess_name.clone(),
+            guess_email.clone(),
+            visible_login.clone(),
+            visible_failure.clone(),
+        ],
+    )
+    .await;
+    let visible = id_strings(&[visible_failure.id, visible_login.id]);
+
+    for client in [superadmin(&server), owner.clone()] {
+        let page = expect_json(client.get(EVENTS).await, StatusCode::OK).await;
+        assert_eq!(ids(&page), visible, "{page}");
+        assert_eq!(page["page_info"]["total"], 2);
+        let cursor_page = expect_json(
+            client.get(&format!("{EVENTS}?cursor=&size=10")).await,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(ids(&cursor_page), visible);
+        for query in ["q=owner", "outcome=failure&q=OWNER", "ip=198.51.100.1"] {
+            let page = expect_json(
+                client.get(&format!("{EVENTS}?{query}")).await,
+                StatusCode::OK,
+            )
+            .await;
+            assert!(
+                ids(&page).iter().all(|id| visible.contains(id)),
+                "{query}: {page}"
+            );
+        }
+        expect_error(
+            client.get(&user_events(owner_id)).await,
+            StatusCode::NOT_FOUND,
+            "not_found",
+        )
+        .await;
+        let others = expect_json(client.get(&user_events(other)).await, StatusCode::OK).await;
+        assert_eq!(ids(&others), id_strings(&[visible_login.id]));
+
+        let stats = expect_json(
+            client
+                .get(&format!(
+                    "{STATS}?from={}&to={}",
+                    query_timestamp(base),
+                    query_timestamp(base + Duration::hours(1))
+                ))
+                .await,
+            StatusCode::OK,
+        )
+        .await;
+        let kpi = &stats["kpi"];
+        assert_eq!(kpi["total_events"], 2, "{stats}");
+        assert_eq!(kpi["failed_count"], 1);
+        assert_eq!(kpi["unique_ips"], 1);
+        let bucket_total: i64 = stats["activity"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["success"].as_i64().unwrap() + b["failure"].as_i64().unwrap())
+            .sum();
+        assert_eq!(bucket_total, 2, "{stats}");
+        let type_total: i64 = stats["types"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["count"].as_i64().unwrap())
+            .sum();
+        assert_eq!(type_total, 2, "{stats}");
+        assert_eq!(
+            stats["reasons"],
+            serde_json::json!([{ "key": "bad_password", "count": 1 }]),
+            "{stats}"
+        );
+        let top_ips: Vec<&str> = stats["top_ips"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|ip| ip["ip"].as_str().unwrap())
+            .collect();
+        assert_eq!(top_ips, vec!["198.51.100.4"], "{stats}");
+    }
+
+    // 实时流:所有者的帧被跳过,下一条别人的帧照常到达
+    let response = superadmin(&server).get(STREAM).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut stream = response.bytes_stream();
+    let mut buffer = String::new();
+    for hidden in [&owner_login, &guess_name, &guess_email] {
+        server.auth_bus.publish(to_row(hidden).unwrap());
+    }
+    server.auth_bus.publish(to_row(&visible_failure).unwrap());
+    let (name, data) = parse_frame(&next_sse_event(&mut stream, &mut buffer).await);
+    assert_eq!(name, "auth_event");
+    assert_eq!(
+        data["id"],
+        visible_failure.id.to_string(),
+        "所有者的帧应被跳过"
+    );
 }

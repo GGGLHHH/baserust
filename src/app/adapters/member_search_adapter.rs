@@ -39,12 +39,14 @@ impl MemberSearchIndex for MemberSearchAdapter {
         &self,
         tenant: TenantId,
         query_text: Option<&str>,
+        exclude_platform_roles: &[String],
         sort: MemberSearchSort,
         order: SortOrder,
         page: &PageParams,
     ) -> Result<MemberSearchPage, AppError> {
         let query = IndexQuery {
             query: query_text.map(str::to_owned),
+            exclude_platform_roles: exclude_platform_roles.to_vec(),
             ..Default::default()
         };
         let result = self
@@ -127,7 +129,7 @@ mod tests {
         };
         let sort = MemberSearchSort::CreatedAt;
         let got = adapter
-            .query(DEFAULT_TENANT_ID, None, sort, SortOrder::Desc, &page)
+            .query(DEFAULT_TENANT_ID, None, &[], sort, SortOrder::Desc, &page)
             .await
             .unwrap();
         assert_eq!(got.total, Some(1));
@@ -138,7 +140,14 @@ mod tests {
         assert_eq!(row.added_at, Some(joined));
         // q 透传
         let none = adapter
-            .query(DEFAULT_TENANT_ID, Some("bob"), sort, SortOrder::Desc, &page)
+            .query(
+                DEFAULT_TENANT_ID,
+                Some("bob"),
+                &[],
+                sort,
+                SortOrder::Desc,
+                &page,
+            )
             .await
             .unwrap();
         assert!(none.rows.is_empty());
@@ -188,7 +197,7 @@ mod tests {
         let ids = |page: MemberSearchPage| page.rows.iter().map(|r| r.user_id).collect::<Vec<_>>();
         let sort = MemberSearchSort::AddedAt;
         let got = adapter
-            .query(DEFAULT_TENANT_ID, None, sort, SortOrder::Asc, &offset)
+            .query(DEFAULT_TENANT_ID, None, &[], sort, SortOrder::Asc, &offset)
             .await
             .unwrap();
         assert_eq!(ids(got), ascending);
@@ -197,6 +206,7 @@ mod tests {
             .query(
                 DEFAULT_TENANT_ID,
                 None,
+                &[],
                 sort,
                 SortOrder::Desc,
                 &PageParams::Cursor {
@@ -212,6 +222,7 @@ mod tests {
             .query(
                 DEFAULT_TENANT_ID,
                 None,
+                &[],
                 sort,
                 SortOrder::Desc,
                 &PageParams::Cursor {

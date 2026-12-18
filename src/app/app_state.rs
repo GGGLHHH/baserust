@@ -9,15 +9,15 @@ use sqlx::PgPool;
 use time::Duration;
 
 use crate::app::adapters::{
-    ContentAvatarProbe, IdmOutboxSource, InProcessProfileDirectory, InProcessUserDirectory,
-    MemberSearchAdapter, SearchIndexAdapter,
+    ContentAvatarProbe, IdmHiddenAccounts, IdmOutboxSource, InProcessProfileDirectory,
+    InProcessUserDirectory, MemberSearchAdapter, SearchIndexAdapter,
 };
 use crate::app::monitoring::MonitoringSetup;
 use crate::app::ops::{OpsServices, OpsWorker};
 use crate::app::probes::{ProbePool, Probes};
 use crate::app::router::Mount;
 use crate::app::seed::{self, IdmSeedRepos, SeedData};
-use crate::app::{avatar_repair, mock_data, policy_repo};
+use crate::app::{avatar_repair, hidden_accounts, mock_data, policy_repo};
 use crate::features::auth::{AppTokenSigner, AppTokenVerifier, NoopSigner};
 use crate::features::auth_audit::adapters::auth_event_projector::AuthEventProjector;
 use crate::features::auth_audit::{
@@ -47,6 +47,7 @@ use crate::infra::pg::{self, PoolTuning, PoolUsage};
 use crate::infra::s3_object_store::{PresignUrlStyle, S3ObjectStore, S3Settings};
 use crate::infra::table_retention::{RetainedTable, TableRetention};
 use crate::kernel::authorization::Policy;
+use crate::kernel::hidden_accounts::HiddenAccounts;
 use content::{
     ContentRepo, ContentService, InMemoryContentRepo, InMemoryObjectRepo, InMemoryObjectStore,
     ObjectRepo, ObjectStore, PgContentRepo, PgObjectRepo,
@@ -117,6 +118,12 @@ pub struct AppState {
     pub user_admin: UserAdminService,
     /// 租户 / 成员管理(idm 租户、成员、会话原语 + search 成员索引 + app.profiles 富化)。仅 needs_idm 进程挂路由。
     pub tenant_admin: TenantAdminService,
+    /// **隐藏账号**(系统所有者)的 id 名单,任何进程、任何模块都能用(含派生项目在 app 进程里的模块):列表 / 搜索 /
+    /// 选择器 / 统计按它排除,按账号 id 的接口目标在其中 → 404。来源按拓扑在启动时选(idm 直读 / 经
+    /// `IDM_INTERNAL_URL` 问 idm,带缓存、失败即关 / 都没有 → 空 + WARN),见 [`crate::app::hidden_accounts`]。
+    /// 用法:用例持 `Arc<dyn HiddenAccounts>`,组合根注入 `state.hidden_accounts.clone()`。
+    /// 测试里 `Arc::new(StaticHiddenAccounts::new_empty())`。
+    pub hidden_accounts: Arc<dyn HiddenAccounts>,
     /// 依赖探针(`/readyz` 逐项检查 + 连接池指标):本进程持有的各 schema 连接池 + NATS 连接。
     /// 内存模式为空(恒就绪)。测试里直接 `Default::default()`。
     pub probes: Probes,
@@ -544,11 +551,15 @@ impl AppState {
             .as_ref()
             .map(|p| Arc::new(PgOutboxRepo::new(p.clone())) as Arc<dyn OutboxRepo>);
         // auth_event 是平台级表(spec §6.1:只给平台管理员看,含无租户的行):读写都走 search 的 system 池。
+        // 登录日志排除隐藏账号(系统所有者)的事件:id / 用户名 / 邮箱由 idm 实现的端口给(本进程挂了 idm 才有 auth_audit)。
         let auth_audit = search_system_pool.as_ref().map(|pool| {
             AuthAuditService::new(
-                Arc::new(PgAuthEventRepo::new(pool.clone())) as Arc<dyn AuthEventRepo>
+                Arc::new(PgAuthEventRepo::new(pool.clone())) as Arc<dyn AuthEventRepo>,
+                Arc::new(IdmHiddenAccounts::new(user_admin.clone())),
             )
         });
+        // 通用的隐藏账号名单(按拓扑选来源,见 app::hidden_accounts)。
+        let hidden_accounts = hidden_accounts::hidden_accounts_for(config, mount, &user_admin);
         // SSE 总线:唯一发布者是下面的 auth_projector,只有它真装起来了总线才该对外暴露 ——
         // 否则 needs_idm 但 nats/search 未配时,`/stream` 会 200 挂着却永不推送(sibling 端点已 404)。
         // 装配顺序在组装 `probes` 之前 —— 之后还要 `.clone()` 一份塞进 projector。
@@ -621,6 +632,7 @@ impl AppState {
                 phone_codes,
                 user_admin,
                 tenant_admin,
+                hidden_accounts,
                 probes,
                 monitoring: MonitoringSetup::new(config, mount).with_store(ops_store),
                 cookie_secure: config.app_environment.is_production(),

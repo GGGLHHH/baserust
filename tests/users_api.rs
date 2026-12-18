@@ -10,6 +10,7 @@ use baserust::features::auth::ScopedTenant;
 use baserust::features::tenants::{StaticMemberProfiles, TenantAdminService};
 use baserust::infra::config::Config;
 use baserust::kernel::authorization::PermissionScope;
+use baserust::kernel::static_hidden_accounts::StaticHiddenAccounts;
 use baserust::kernel::tenant_id::DEFAULT_TENANT_ID;
 use idm::{InMemoryMemberRepo, InMemoryTenantRepo, NewRole, RoleScope, SessionRepo, UserRepo};
 use serde_json::Value;
@@ -131,6 +132,7 @@ async fn test_app() -> TestApp {
             Arc::new(DevSmsSender),
             CodeVerification::AnySixDigits,
         )),
+        hidden_accounts: Arc::new(StaticHiddenAccounts::new_empty()),
         probes: Default::default(),
         monitoring: Default::default(),
         cookie_secure: false,

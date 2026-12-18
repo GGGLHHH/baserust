@@ -512,10 +512,10 @@ async fn create_user_error_cases() {
         .unwrap();
     expect_error(response, StatusCode::BAD_REQUEST, "bad_request").await;
 
-    // 以上全部失败 → 只剩 seed 的 4 个号;失败的用户名也登不进
+    // 以上全部失败 → 只剩 seed 的 4 个号(列表里看得到 3 个:系统所有者隐藏);失败的用户名也登不进
     let page = list(&owner, "").await;
     assert_eq!(
-        page["page_info"]["total"], 4,
+        page["page_info"]["total"], 3,
         "失败的建号不应留下数据: {page}"
     );
     for name in ["ghost", "half", "shortpw", "fresh"] {
@@ -529,8 +529,8 @@ async fn create_user_error_cases() {
 
 // ───────────────────────────── 4. 列表 ─────────────────────────────
 
-/// 默认:offset 第 1 页、size 20、带 total;只有 seed 的 4 个号;按 created_at 倒序(新的在前);
-/// 富化 display_name(seed 给 owner / superadmin / admin 建了初始资料,user 没有 → null)。
+/// 默认:offset 第 1 页、size 20、带 total;seed 的 4 个号里列出 3 个(系统所有者隐藏,连它自己看也一样);
+/// 按 created_at 倒序(新的在前);富化 display_name(seed 给 superadmin / admin 建了初始资料,user 没有 → null)。
 #[tokio::test]
 async fn list_default_offset_desc_and_enriched() {
     let (_server, owner) = start().await;
@@ -538,10 +538,10 @@ async fn list_default_offset_desc_and_enriched() {
     assert_eq!(page["page_info"]["mode"], "offset");
     assert_eq!(page["page_info"]["page"], 1);
     assert_eq!(page["page_info"]["size"], 20);
-    assert_eq!(page["page_info"]["total"], 4);
+    assert_eq!(page["page_info"]["total"], 3);
     assert_eq!(page["page_info"]["total_pages"], 1);
     let names: HashSet<String> = usernames(&page).into_iter().collect();
-    let expected: HashSet<String> = [OWNER, SUPERADMIN, ADMIN, USER]
+    let expected: HashSet<String> = [SUPERADMIN, ADMIN, USER]
         .iter()
         .map(|s| s.to_string())
         .collect();
@@ -558,8 +558,6 @@ async fn list_default_offset_desc_and_enriched() {
     assert_eq!(row(SUPERADMIN)["display_name"], "Super Admin");
     assert_eq!(row(SUPERADMIN)["email"], "superadmin@local");
     assert_eq!(row(SUPERADMIN)["roles"], json!(["superadmin"]));
-    assert_eq!(row(OWNER)["display_name"], "System Owner");
-    assert_eq!(row(OWNER)["roles"], json!(["owner"]));
     assert_eq!(row(ADMIN)["display_name"], "Admin");
     assert_eq!(row(USER)["display_name"], Value::Null);
     assert_eq!(row(USER)["email"], Value::Null);
@@ -581,7 +579,7 @@ async fn list_is_platform_account_list_including_accounts_in_no_tenant() {
 
     let page = list(&owner, "size=100").await;
     let names = usernames(&page);
-    for expected in ["lonely_acct", OWNER, SUPERADMIN, ADMIN, USER] {
+    for expected in ["lonely_acct", SUPERADMIN, ADMIN, USER] {
         assert!(
             names.iter().any(|n| n == expected),
             "{expected} 应在平台账号列表里(不属于任何租户的账号也在): {names:?}"
@@ -594,6 +592,10 @@ async fn list_is_platform_account_list_including_accounts_in_no_tenant() {
         .find(|i| i["id"] == lonely.as_str())
         .expect("新账号在列表里");
     assert_eq!(item["roles"], json!([]), "不属于任何租户、没有平台角色");
+    assert!(
+        !names.iter().any(|n| n == OWNER),
+        "系统所有者是隐藏账号,不在平台账号列表里: {names:?}"
+    );
     // seed 的 admin / user 是租户角色:平台账号列表的角色列不显示它们。
     let admin = page["items"]
         .as_array()
@@ -677,8 +679,9 @@ async fn list_filter_roles_any_none_and_combined() {
 #[tokio::test]
 async fn list_filter_created_range() {
     let (_server, owner) = start().await;
+    // seed 的 4 个号里看得到 3 个(系统所有者隐藏)
     let page = list(&owner, "created_from=2000-01-01T00:00:00Z").await;
-    assert_eq!(page["page_info"]["total"], 4);
+    assert_eq!(page["page_info"]["total"], 3);
     let page = list(&owner, "created_from=2999-01-01T00:00:00Z").await;
     assert_eq!(page["page_info"]["total"], 0);
     let page = list(&owner, "created_to=2000-01-01T00:00:00Z").await;
@@ -688,7 +691,7 @@ async fn list_filter_created_range() {
         "created_from=2000-01-01T00:00:00Z&created_to=2999-01-01T00:00:00Z",
     )
     .await;
-    assert_eq!(page["page_info"]["total"], 4);
+    assert_eq!(page["page_info"]["total"], 3);
 
     // 用某个号自己的 created_at 当两端 → 恰好命中它(闭区间)
     let created = create(&owner, "pinpoint", None, "secret1", &[]).await;
@@ -714,11 +717,11 @@ async fn list_sort_by_username_email_created_at() {
 
     assert_eq!(
         usernames(&list(&owner, "sort_by=username&order=asc").await),
-        vec!["admin", "amy", "owner", "superadmin", "user", "zed"]
+        vec!["admin", "amy", "superadmin", "user", "zed"]
     );
     assert_eq!(
         usernames(&list(&owner, "sort_by=username&order=desc").await),
-        vec!["zed", "user", "superadmin", "owner", "amy", "admin"]
+        vec!["zed", "user", "superadmin", "amy", "admin"]
     );
 
     let page = list(&owner, "sort_by=email&order=asc").await;
@@ -729,17 +732,16 @@ async fn list_sort_by_username_email_created_at() {
         .map(|i| i["email"].clone())
         .collect();
     assert_eq!(
-        emails[..4],
+        emails[..3],
         [
             json!("a@x.test"),
-            json!("owner@local"),
             json!("superadmin@local"),
             json!("z@x.test")
         ],
         "{page}"
     );
     assert!(
-        emails[4..].iter().all(Value::is_null),
+        emails[3..].iter().all(Value::is_null),
         "无邮箱的排后: {page}"
     );
     let page = list(&owner, "sort_by=email&order=desc").await;
@@ -748,7 +750,7 @@ async fn list_sort_by_username_email_created_at() {
     // created_at 显式 asc:最早的是 seed 账号,最后建的 amy 在末尾
     let ascending = usernames(&list(&owner, "sort_by=created_at&order=asc").await);
     assert_eq!(ascending.last().unwrap(), "amy");
-    assert_eq!(ascending[4], "zed");
+    assert_eq!(ascending[3], "zed");
 
     expect_error(
         owner.get(&format!("{USERS}?sort_by=password")).await,
@@ -768,21 +770,21 @@ async fn list_sort_by_username_email_created_at() {
 #[tokio::test]
 async fn list_offset_pagination() {
     let (_server, owner) = start().await;
-    for name in ["u1", "u2"] {
+    for name in ["u1", "u2", "u3"] {
         create_id(&owner, name, &[]).await;
     }
-    // 共 6 个号,按 username 升序:admin, owner, superadmin, u1, u2, user
+    // 列得出的共 6 个号(系统所有者隐藏),按 username 升序:admin, superadmin, u1, u2, u3, user
     let query = "sort_by=username&order=asc&size=2";
     let first_page = list(&owner, &format!("{query}&page=1")).await;
-    assert_eq!(usernames(&first_page), vec!["admin", "owner"]);
+    assert_eq!(usernames(&first_page), vec!["admin", "superadmin"]);
     assert_eq!(first_page["page_info"]["total"], 6);
     assert_eq!(first_page["page_info"]["total_pages"], 3);
     assert_eq!(first_page["page_info"]["size"], 2);
     let second_page = list(&owner, &format!("{query}&page=2")).await;
-    assert_eq!(usernames(&second_page), vec!["superadmin", "u1"]);
+    assert_eq!(usernames(&second_page), vec!["u1", "u2"]);
     assert_eq!(second_page["page_info"]["page"], 2);
     let third_page = list(&owner, &format!("{query}&page=3")).await;
-    assert_eq!(usernames(&third_page), vec!["u2", "user"]);
+    assert_eq!(usernames(&third_page), vec!["u3", "user"]);
     let out_of_range_page = list(&owner, &format!("{query}&page=9")).await;
     assert!(
         usernames(&out_of_range_page).is_empty(),
@@ -802,7 +804,7 @@ async fn list_offset_pagination() {
     assert_eq!(page["page_info"]["size"], 100);
     let page = list(&owner, "page=0&size=2&sort_by=username&order=asc").await;
     assert_eq!(page["page_info"]["page"], 1);
-    assert_eq!(usernames(&page), vec!["admin", "owner"]);
+    assert_eq!(usernames(&page), vec!["admin", "superadmin"]);
 
     // 类型不对 → 400
     expect_error(
@@ -817,6 +819,8 @@ async fn list_offset_pagination() {
 #[tokio::test]
 async fn list_cursor_pagination_walks_all() {
     let (_server, owner) = start().await;
+    // 列得出的 seed 号是 3 个(系统所有者隐藏),补一个普通号凑成 8 个
+    create_id(&owner, "c0", &[]).await;
     for name in ["c1", "c2", "c3", "c4"] {
         create_id(&owner, name, &["platform_admin"]).await;
     }
@@ -1104,10 +1108,11 @@ async fn list_without_search_backend_rejects_q_and_display_name_sort() {
         )
         .await;
     }
+    // seed 的 4 个号里看得到 3 个(系统所有者隐藏)
     let page = list(&owner, "q=%20%20").await;
-    assert_eq!(page["page_info"]["total"], 4);
+    assert_eq!(page["page_info"]["total"], 3);
     let page = list(&owner, "q=").await;
-    assert_eq!(page["page_info"]["total"], 4);
+    assert_eq!(page["page_info"]["total"], 3);
 }
 
 // ───────────────────────────── 5. 详情 ─────────────────────────────
@@ -1288,7 +1293,10 @@ async fn delete_user_soft_deletes_and_kills_login() {
     .await;
     let page = list(&owner, "").await;
     assert!(!usernames(&page).contains(&"doomed".to_owned()), "{page}");
-    assert_eq!(page["page_info"]["total"], 4);
+    assert_eq!(
+        page["page_info"]["total"], 3,
+        "seed 的 4 个号减去隐藏的系统所有者"
+    );
 
     assert_eq!(
         front_login_status(&server, "doomed", "password123").await,
@@ -1350,16 +1358,18 @@ async fn delete_user_missing_bad_id_and_self_is_409() {
     )
     .await;
 
-    let me = find_id(&owner, OWNER).await;
+    // 删自己 → 409(自锁,先于防接管闸):用超管(系统所有者按 id 对后台不存在,见 hidden_owner_* 测试)
+    let superadmin = server.login_admin(SUPERADMIN, PASSWORD).await;
+    let me = find_id(&owner, SUPERADMIN).await;
     expect_error(
-        owner.delete(&user_url(&me)).await,
+        superadmin.delete(&user_url(&me)).await,
         StatusCode::CONFLICT,
         "conflict",
     )
     .await;
     // 自己还在、还能登
     expect(owner.get(&user_url(&me)).await, StatusCode::OK).await;
-    server.login_admin(OWNER, PASSWORD).await;
+    server.login_admin(SUPERADMIN, PASSWORD).await;
 }
 
 // ───────────────────────────── 8. 设角色 ─────────────────────────────
@@ -1460,33 +1470,6 @@ async fn set_roles_error_cases() {
     .await;
 }
 
-/// 改**自己**的角色:owner 去掉自己的 owner → 403(owner 不经接口撤销;它先于「不能丢 users:admin」
-/// 的 409 自锁 —— 那道自锁仍在,只对闭集外的自定义平台角色还够得着,见 routes 单测);
-/// 未知角色 id 先报 422(不被 403 / 409 抢先)。保留 owner 的改动见 `http_platform_admin.rs`。
-#[tokio::test]
-async fn set_own_roles_cannot_drop_owner() {
-    let (server, owner) = start().await;
-    let me = find_id(&owner, OWNER).await;
-    let url = format!("{}/roles", user_url(&me));
-    expect_error(
-        owner.put_json(&url, &json!({ "roles": [] })).await,
-        StatusCode::FORBIDDEN,
-        "forbidden",
-    )
-    .await;
-    expect_error(
-        owner.put_json(&url, &json!({ "roles": [NIL] })).await,
-        StatusCode::UNPROCESSABLE_ENTITY,
-        "validation",
-    )
-    .await;
-    let got = expect_json(owner.get(&user_url(&me)).await, StatusCode::OK).await;
-    assert_eq!(got["roles"], json!(["owner"]), "被拒后角色不变");
-    // 仍是系统所有者
-    let again = server.login_admin(OWNER, PASSWORD).await;
-    expect(again.get(USERS).await, StatusCode::OK).await;
-}
-
 // ───────────────────────────── 9. 重置密码 ─────────────────────────────
 
 /// 重置密码 → 204;旧密码登不进、新密码能登;**既有会话被撤**(refresh 401)。
@@ -1528,27 +1511,110 @@ async fn reset_password_switches_password_and_revokes_sessions() {
     expect(fresh.post_empty(REFRESH).await, StatusCode::OK).await;
 }
 
-/// 系统所有者经后台给**自己**重置密码也允许(无自锁);之后旧密码失效。
-/// (超管经后台动自己的账号要 platform:superadmins,和动别的超管同一道闸;改自己的密码走 `/me`。)
+/// **系统所有者是隐藏账号**:列表、按 username 过滤、`role=owner` 筛选都看不到它(`role=owner` 单独筛 → 空页,
+/// total 0;和别的角色一起筛 → 只按别的角色筛);按 id 的详情 / 改 / 删 / 设角色 / 重置密码 → 404 —— 对任何调用者都一样,
+/// 包括它自己(在任何写之前判定:被拒后账号原样)。它自己照常登录、读写 `/me`、走 `/me` 改密码;角色目录不列 owner。
 #[tokio::test]
-async fn reset_own_password_is_allowed() {
+async fn hidden_owner_is_invisible_and_404_by_id_even_for_itself() {
     let (server, owner) = start().await;
-    let me = find_id(&owner, OWNER).await;
+    let superadmin = server.login_admin(SUPERADMIN, PASSWORD).await;
+    let me = expect_json(owner.get(FRONT_ME).await, StatusCode::OK).await;
+    assert_eq!(me["username"], OWNER);
+    assert!(
+        me["roles"].as_array().unwrap().contains(&json!("owner")),
+        "/me 照常带 owner(前端靠它判断能否进后台): {me}"
+    );
+    let owner_id = me["id"].as_str().unwrap().to_owned();
+
+    for client in [&owner, &superadmin] {
+        for query in [
+            "size=100",
+            "username=owner",
+            "role=owner",
+            "q=",
+            "sort_by=email",
+        ] {
+            let page = list(client, query).await;
+            assert!(
+                !usernames(&page).contains(&OWNER.to_owned()),
+                "{query}: 不应看到系统所有者: {page}"
+            );
+        }
+        let only_owner = list(client, "role=owner").await;
+        assert_eq!(only_owner["page_info"]["total"], 0, "{only_owner}");
+        let cursor_page = list(client, "role=owner&cursor=").await;
+        assert_eq!(cursor_page["page_info"]["has_more"], false, "{cursor_page}");
+        assert!(usernames(&cursor_page).is_empty());
+        let mixed = list(client, "role=owner&role=superadmin").await;
+        assert_eq!(usernames(&mixed), vec![SUPERADMIN], "{mixed}");
+
+        let url = user_url(&owner_id);
+        expect_error(client.get(&url).await, StatusCode::NOT_FOUND, "not_found").await;
+        expect_error(
+            client
+                .put_json(&url, &json!({ "username": "renamed", "email": null }))
+                .await,
+            StatusCode::NOT_FOUND,
+            "not_found",
+        )
+        .await;
+        expect_error(
+            client.delete(&url).await,
+            StatusCode::NOT_FOUND,
+            "not_found",
+        )
+        .await;
+        expect_error(
+            client
+                .put_json(&format!("{url}/roles"), &json!({ "roles": [] }))
+                .await,
+            StatusCode::NOT_FOUND,
+            "not_found",
+        )
+        .await;
+        expect_error(
+            client
+                .post_json(
+                    &format!("{url}/password"),
+                    &json!({ "new_password": "taken-over" }),
+                )
+                .await,
+            StatusCode::NOT_FOUND,
+            "not_found",
+        )
+        .await;
+        let catalog = expect_json(client.get(ROLES).await, StatusCode::OK).await;
+        assert!(
+            catalog["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|role| role["name"] != "owner"),
+            "角色目录不列 owner: {catalog}"
+        );
+    }
+
+    // 一个写都没发生:账号原样、密码没变、还是所有者
+    assert_eq!(
+        front_login_status(&server, "taken-over", PASSWORD).await,
+        StatusCode::UNAUTHORIZED
+    );
+    let again = server.login_admin(OWNER, PASSWORD).await;
+    let me = expect_json(again.get(FRONT_ME).await, StatusCode::OK).await;
+    assert_eq!(me["username"], OWNER);
+    assert!(me["roles"].as_array().unwrap().contains(&json!("owner")));
+    // 自己的密码走 /me
     expect(
-        owner
+        again
             .post_json(
-                &format!("{}/password", user_url(&me)),
-                &json!({ "new_password": "rotated-1" }),
+                &format!("{FRONT_ME}/password"),
+                &json!({ "current_password": PASSWORD, "new_password": "rotated-1" }),
             )
             .await,
         StatusCode::NO_CONTENT,
     )
     .await;
     server.login_admin(OWNER, "rotated-1").await;
-    assert_eq!(
-        front_login_status(&server, OWNER, PASSWORD).await,
-        StatusCode::UNAUTHORIZED
-    );
 }
 
 /// 重置密码错误分支:短密码 422(且旧密码仍有效);不存在 404;缺字段 400;坏 id 400。
@@ -1920,4 +1986,47 @@ async fn tenant_admin_cannot_manage_accounts() {
     .await;
     assert_eq!(user["username"], "victim");
     server.login("victim", "password123").await;
+}
+
+/// 接了 search 投影(账号目录):持 owner 平台角色的账号同样不出现(两条路口径一致):默认列表、`q` 搜它的名字、
+/// `role=owner` 单独筛(空页,total 0)、`role=owner` 加别的角色筛(只按别的角色)、cursor 分页。
+#[tokio::test]
+async fn list_over_projection_hides_owner() {
+    let (server, index) = TestServer::start_with_search_index().await;
+    let owner = server.login_admin(OWNER, PASSWORD).await;
+    let created_at = OffsetDateTime::from_unix_timestamp(1_767_225_600).unwrap();
+    for (sequence, (username, roles)) in [
+        ("boss-owner", vec!["owner".to_owned()]),
+        ("boss-super", vec!["superadmin".to_owned()]),
+        ("boss-plain", Vec::new()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        index
+            .apply_user_created(
+                AccountCreated {
+                    user_id: Uuid::now_v7(),
+                    username,
+                    email: None,
+                    email_verified: false,
+                    roles: &roles,
+                    created_at: created_at + TimeDuration::minutes(sequence as i64),
+                },
+                1,
+            )
+            .await
+            .unwrap();
+    }
+    let page = list(&owner, "").await;
+    assert_eq!(usernames(&page), vec!["boss-plain", "boss-super"]);
+    assert_eq!(page["page_info"]["total"], 2);
+    let page = list(&owner, "q=boss-own").await;
+    assert_eq!(page["page_info"]["total"], 0, "{page}");
+    let page = list(&owner, "role=owner").await;
+    assert_eq!(page["page_info"]["total"], 0, "{page}");
+    let page = list(&owner, "role=owner&role=superadmin").await;
+    assert_eq!(usernames(&page), vec!["boss-super"]);
+    let page = list(&owner, "cursor=&size=10").await;
+    assert_eq!(usernames(&page), vec!["boss-plain", "boss-super"]);
 }

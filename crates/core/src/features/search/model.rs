@@ -115,6 +115,11 @@ impl AdminUserIndexRow {
 /// `q` 是 username/display_name 的模糊子串(大小写不敏感)——两者是不同的过滤,都给出时 AND 组合。
 /// `roles_any`/`roles_none` 是(租户)roles 集合的交集判定;`created_from`/`created_to` 是闭区间。
 /// 全部字段留空 = 不过滤(除固定的 `username IS NOT NULL AND !deleted AND !removed` 基线,见 repo 实现)。
+///
+/// `exclude_platform_roles`:持有其中任一**平台角色**的账号不出现(看账号目录 `account_index.roles`)——
+/// 成员索引的 `roles` 是租户角色,所以成员列表(`query`)按 user_id 去账号目录 not exists(同一个 search schema,
+/// 不跨 schema);平台账号列表(`query_accounts`)直接比本行的 roles(等同 `roles_none`)。用来排除隐藏账号
+/// (调用方传 `HIDDEN_PLATFORM_ROLES`),是显式参数而不是写死在仓储里。
 #[derive(Debug, Clone, Default)]
 pub struct IndexQuery {
     pub username: Option<String>,
@@ -123,6 +128,7 @@ pub struct IndexQuery {
     pub roles_none: Vec<String>,
     pub created_from: Option<OffsetDateTime>,
     pub created_to: Option<OffsetDateTime>,
+    pub exclude_platform_roles: Vec<String>,
 }
 
 /// 排序键白名单(防注入 —— 不接受任意列名字符串)。字符串列(Username/DisplayName/Email)排序时

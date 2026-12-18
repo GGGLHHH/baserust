@@ -135,6 +135,7 @@ crates/core/              核心 crate baserust-core:kernel(app_error · paginat
 - **search 读模型(多租户)**:`account_index` 账号目录(全局)+ `admin_user_index` 租户成员索引(主键 `(tenant_id, user_id)`,RLS),投影器与保留期任务用 `search_system` 池写(账号目录运行时账号只读);后台「用户」列表 = 平台账号列表(全部账号,读账号目录,运行时池),租户成员列表读成员索引(运行时池 + 租户事务)。**从多租户之前的版本升级**:search 迁移 0003 建出的成员索引是空的,迁移后跑一次 `rebuild_search`(本地 `cargo run --bin rebuild_search`;生产用 `docker-compose.prod.yml` 的 `rebuild-search` 服务:`docker compose … run --rm --no-deps -T rebuild-search`,它单独拿 idm / app / search 三个库的账号,常驻的 app 容器不拿 idm、search 的;baserust-stack 的 deploy.sh 认出是多租户升级时会自动跑)
 - **从多租户之前的版本升级(本机)**:`just db-ensure-roles`(拆账号,**在迁移之前**)→ `just migrate` → `cargo run --bin rebuild_search`。旧数据全部归默认组织;app 启动(和 `seed`)时会把资料引用的旧头像转成个人内容,用 content 的 system 账号改表(UPDATE 权限由 `10-tenancy-roles.sh` 授)。生产步骤见 baserust-stack 的 `scripts/prod/README.md`「从多租户之前的版本升级」
 - **search 迁移 0005(账号更新时间 / 成员加入时间)**:`account_index.account_updated_at`、`admin_user_index.added_at` 两列的源头在 idm 库,迁移回填不了,存量行先是空的(列表显示空、排序排最后);升级后跑一次 `rebuild_search`(同上)补齐,之后投影器按事件维护
+- **系统所有者是隐藏账号**:持平台角色 `owner` 的账号(全系统最多一个、只由 seed 声明)和 owner 这个角色,不出现在任何列表 / 搜索 / 选择器 / 登录日志 / 统计里(对任何人,包括它自己);后台按 id 访问它 → 404。它照常登录、用 `/me` 管自己。日常管理用 seed 模板(`seed.prod.toml.example`)默认建的超管 `superadmin`。派生模块要排除它用 `AppState.hidden_accounts`(分进程时 app 经 `IDM_INTERNAL_URL` 问 idm 的 `/internal/hidden-accounts`)
 - **基础实体**:审计字段(created_by/at · updated_by/at)+ 软删除(`deleted_at`,`base_select` 收口);`updated_at` 由 DB 触发器维护
 - **审计上下文**:`AuditContext`(未认证 → Anonymous → created_by NULL;已认证 → 取鉴权中间件 `auth::authenticate` 塞的 `idm::AuthUser` 作 created_by)
 - **认证**:httponly cookie + Bearer 兜底;JWT 用 Ed25519 非对称:idm 私钥签发、app 公钥验签(`keys/` dev 对仅开发,prod `just gen-keys`)
@@ -148,7 +149,7 @@ crates/core/              核心 crate baserust-core:kernel(app_error · paginat
 - **日志**:WARN 及以上的日志 + 失败请求(5xx)+ 慢请求(≥1 秒)+ 前端错误,按时间段 / 级别 / 服务(app / idm / 前端)/ 关键字 / 请求 ID 筛选。敏感字段(密码、token、cookie…)入库前脱敏。
 - **前端错误**:浏览器里的未捕获异常、Promise 拒绝、页面渲染出错由前端(生产构建)经 `POST /api/v1/public/client-errors` 上报(免登录;每 IP 每分钟 30 条、全站每分钟 600 条,超出静默丢弃;页面地址去掉 query),见 `src/app/client_errors.rs`。
 
-历史与日志存在 `ops` schema(`OPS_DB_HOST`,compose 已配),分层保留:分钟级 15 天、小时级 13 个月、接口与数据库明细 30 天、日志 15 天,过期由进程内的任务每小时清理。不配 ops 库也能用:只留内存里最近 24 小时、重启清空。老的 pg 卷先 `just db-ensure-roles` 补建 role,再 `just migrate-ops`。接口:`GET /api/v1/admin/monitoring`(实时)、`/history`、`/logs`;分进程部署时 app 经 `IDM_INTERNAL_URL` 汇总 idm 的实时数据,历史和日志两个进程都写同一个 ops 库。外部抓取另有 `/metrics`(`METRICS_ENABLED=true`)。
+历史与日志存在 `ops` schema(`OPS_DB_HOST`,compose 已配),分层保留:分钟级 15 天、小时级 13 个月、接口与数据库明细 30 天、日志 15 天,过期由进程内的任务每小时清理。不配 ops 库也能用:只留内存里最近 24 小时、重启清空。老的 pg 卷先 `just db-ensure-roles` 补建 role,再 `just migrate-ops`。接口:`GET /api/v1/admin/monitoring`(实时)、`/history`、`/logs`;分进程部署时 app 经 `IDM_INTERNAL_URL` 汇总 idm 的实时数据(同一个地址也用来问隐藏账号名单),历史和日志两个进程都写同一个 ops 库。外部抓取另有 `/metrics`(`METRICS_ENABLED=true`)。
 
 ## 部署
 

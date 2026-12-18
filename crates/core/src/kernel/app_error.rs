@@ -67,6 +67,12 @@ pub enum AppError {
     #[error("rate limited")]
     RateLimited,
 
+    /// 依赖的内部服务这一刻不可用(连不上 / 超时 / 回了错误)→ 503,机器码 `unavailable`(和连接池满同一个码)。
+    /// 稍后重试即可。原始细节由产生它的适配器自己记 WARN,响应体给通用措辞。
+    /// 用于**失败即关**的场景:如 app 进程经 `IDM_INTERNAL_URL` 问隐藏账号失败 —— 绝不当成「没有」放行。
+    #[error("dependency unavailable")]
+    Unavailable,
+
     /// 兜底:任何 anyhow 错误(DB、IO、依赖)→ 500。原始 source chain 只进日志。
     #[error(transparent)]
     Internal(#[from] anyhow::Error),

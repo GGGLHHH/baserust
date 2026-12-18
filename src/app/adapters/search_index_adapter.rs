@@ -52,6 +52,8 @@ impl UserSearchIndex for SearchIndexAdapter {
             roles_none: filter.roles_none.clone(),
             created_from: filter.created_from,
             created_to: filter.created_to,
+            // 平台账号列表排除隐藏账号走 roles_none(users 的 service 恒把隐藏角色加进去),这里不重复。
+            exclude_platform_roles: Vec::new(),
         };
         let result = self
             .inner
