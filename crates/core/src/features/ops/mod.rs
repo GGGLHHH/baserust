@@ -11,10 +11,17 @@ mod batch_plan;
 mod batch_preview;
 mod batch_progress;
 mod batch_step;
+mod cdn;
+mod cdn_outcome;
 mod certificate;
+mod certificate_challenge;
 mod certificate_fingerprint;
 mod certificate_outcome;
 mod certificate_status;
+mod cloudflare;
+mod cloudflare_dns;
+mod cloudflare_token;
+mod dns_account;
 pub mod domain_list;
 mod domain_name;
 mod domain_outcome;
@@ -39,6 +46,7 @@ mod panel_settings_service;
 mod panel_settings_use_case;
 pub mod panel_time;
 mod proxy_target;
+mod real_ip;
 mod secret_cipher;
 mod site;
 mod site_batch;
@@ -53,17 +61,23 @@ mod unknown_text;
 pub use acme_account::AcmeAccount;
 pub use batch_lease::BatchOwnership;
 pub use batch_pacer::{BatchPacer, Pause};
-pub use batch_plan::{BatchLimits, BatchPlan, ExistingCertificate};
+pub use batch_plan::{BatchLimits, BatchPlan, CdnPlan, ExistingCertificate};
 pub use batch_preview::{
     CertificateChange, DomainPreview, InvalidInput, PreviewOutput, SharedCertificatePreview,
     SiteChange, SitePreview,
 };
 pub use batch_progress::BatchProgress;
 pub use batch_step::BatchStep;
+pub use cdn::Cdn;
+pub use cdn_outcome::CdnOutcome;
 pub use certificate::{Certificate, CertificateState};
+pub use certificate_challenge::CertificateChallenge;
 pub use certificate_fingerprint::{CertificateFingerprint, CertificateFingerprintError};
 pub use certificate_outcome::CertificateOutcome;
 pub use certificate_status::CertificateStatus;
+pub use cloudflare::{CdnError, Cloudflare};
+pub use cloudflare_token::CloudflareToken;
+pub use dns_account::{CLOUDFLARE_DNS_ACCOUNT, DnsAccount};
 pub use domain_name::{DomainName, DomainNameError};
 pub use domain_outcome::DomainOutcome;
 pub use domain_status::DomainStatus;
@@ -84,9 +98,11 @@ pub use panel_settings::{Actor, PanelSettings};
 pub use panel_settings_repository::PanelSettingsRepository;
 pub use panel_settings_service::PanelSettingsService;
 pub use panel_settings_use_case::{
-    ApiKeyState, PanelSettingsOutput, PanelSettingsUseCase, UpdatePanelSettingsInput,
+    ApiKeyState, CloudflareCheck, ConnectionReport, PanelSettingsOutput, PanelSettingsUseCase,
+    UpdatePanelSettingsInput,
 };
 pub use proxy_target::{ProxyTarget, ProxyTargetError};
+pub use real_ip::RealIp;
 pub use secret_cipher::{CipherError, SecretCipher};
 pub use site::{PanelSite, SiteDomain};
 pub use site_batch::{BatchStatus, SiteBatch, SiteBatchSummary};

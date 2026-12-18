@@ -20,16 +20,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration as StdDuration;
 
 use baserust_core::features::ops::{
-    Actor, BatchLimits, BatchPacer as _, BatchStatus, BatchStep, CertificateChange,
-    CertificateStatus, Clock, DomainOutcome, DomainStatus, ExistingCertificate,
-    InMemoryPanelSettingsRepository, InMemorySiteBatchRepository, ListSiteBatchesInput, OpsError,
-    PanelAccess, PanelApiKey, PanelSettingsService, PanelSettingsUseCase as _,
-    PreviewSiteBatchInput, SiteBatchJob, SiteBatchLauncher, SiteBatchRepository as _,
-    SiteBatchService, SiteBatchUseCase as _, SiteChange, SubmitSiteBatchInput, SystemClock,
-    UpdatePanelSettingsInput, UuidGenerator,
+    Actor, BatchLimits, BatchPacer as _, BatchStatus, BatchStep, CLOUDFLARE_DNS_ACCOUNT, Cdn,
+    CertificateChallenge, CertificateChange, CertificateStatus, Clock, CloudflareToken, DnsAccount,
+    DomainOutcome, DomainStatus, ExistingCertificate, InMemoryPanelSettingsRepository,
+    InMemorySiteBatchRepository, ListSiteBatchesInput, OpsError, PanelAccess, PanelApiKey,
+    PanelSettingsService, PanelSettingsUseCase as _, PreviewSiteBatchInput, SiteBatchJob,
+    SiteBatchLauncher, SiteBatchRepository as _, SiteBatchService, SiteBatchUseCase as _,
+    SiteChange, SubmitSiteBatchInput, SystemClock, UpdatePanelSettingsInput, UuidGenerator,
 };
 use fake_access::{FakeCipher, FakeFactory};
-use fake_panel::{CertPlan, FakePacer, FakePanel, NOW};
+use fake_panel::{CertPlan, FakeCloudflare, FakePacer, FakePanel, NOW};
 use time::{Duration, OffsetDateTime};
 use tokio::task;
 use uuid::Uuid;
@@ -81,18 +81,28 @@ async fn setup() -> Setup {
 }
 
 async fn setup_with(launcher: HeldJobs) -> Setup {
+    setup_options(launcher, Some("cf-token"), FakeCloudflare::default()).await
+}
+
+async fn setup_options(
+    launcher: HeldJobs,
+    cloudflare_token: Option<&str>,
+    cloudflare: FakeCloudflare,
+) -> Setup {
     let launcher = Arc::new(launcher);
     let panel = Arc::new(FakePanel::new());
     let access = PanelAccess::new(
         Arc::new(InMemoryPanelSettingsRepository::default()),
         Arc::new(FakeCipher::new(Some(1))),
         Arc::new(FakeFactory::new(&panel)),
+        Arc::new(cloudflare),
     );
     PanelSettingsService::new(access.clone(), Arc::new(SystemClock))
         .update_settings(UpdatePanelSettingsInput {
             address: "127.0.0.1:27086".to_owned(),
             trusted_certificate: String::new(),
             api_key: Some(PanelApiKey::new("key".to_owned())),
+            cloudflare_token: cloudflare_token.map(|token| CloudflareToken::new(token.to_owned())),
             https_check_host: String::new(),
             acme_account_email: String::new(),
             allowed_proxies: vec!["http://127.0.0.1:8868".to_owned()],
@@ -132,6 +142,14 @@ fn request(domains: &str) -> PreviewSiteBatchInput {
         domains: domains.to_owned(),
         proxy: "127.0.0.1:8868".to_owned(),
         existing_certificate: ExistingCertificate::Replace,
+        cdn: Cdn::None,
+    }
+}
+
+fn through_cloudflare(domains: &str) -> PreviewSiteBatchInput {
+    PreviewSiteBatchInput {
+        cdn: Cdn::Cloudflare,
+        ..request(domains)
     }
 }
 
@@ -142,14 +160,28 @@ impl Setup {
     }
 
     async fn submit_with(&self, domains: &str, fingerprint: String) -> Result<Uuid, OpsError> {
+        self.submit_input(request(domains), fingerprint).await
+    }
+
+    async fn submit_input(
+        &self,
+        batch: PreviewSiteBatchInput,
+        fingerprint: String,
+    ) -> Result<Uuid, OpsError> {
         self.service
             .submit(SubmitSiteBatchInput {
-                batch: request(domains),
+                batch,
                 fingerprint,
                 actor: actor(),
             })
             .await
             .map(|batch| batch.id)
+    }
+
+    /// 预览后照原样提交。
+    async fn submit_previewed(&self, batch: PreviewSiteBatchInput) -> Result<Uuid, OpsError> {
+        let preview = self.service.preview(batch.clone()).await?;
+        self.submit_input(batch, preview.fingerprint).await
     }
 
     async fn run_next(&self) {
@@ -511,6 +543,7 @@ async fn the_preview_belongs_to_the_panel_it_was_made_on() {
             address: "10.0.0.9:27086".to_owned(),
             trusted_certificate: String::new(),
             api_key: None,
+            cloudflare_token: None,
             https_check_host: String::new(),
             acme_account_email: String::new(),
             allowed_proxies: vec!["http://127.0.0.1:8868".to_owned()],
@@ -589,4 +622,168 @@ fn batch_status_text_reads_back_as_itself() {
         assert_eq!(text.parse(), Ok(status));
     }
     "done".parse::<BatchStatus>().expect_err("not a status");
+}
+
+// ---- 走 Cloudflare CDN 的批次
+
+/// 改动之前算出来的:没走 CDN 的批次,预览指纹不能变(已经打开着的预览页提交时会对不上)。
+const FINGERPRINT_OF_A_COM: &str =
+    "0c0f85a05e4c810ccbc2e908a65e878578f55938053e80e12f464936bfd2d7ce";
+
+#[tokio::test]
+async fn without_a_cdn_the_preview_fingerprint_is_what_it_was() {
+    let setup = setup().await;
+    let preview = setup
+        .service
+        .preview(request("a.com"))
+        .await
+        .expect("preview");
+    assert_eq!(preview.fingerprint, FINGERPRINT_OF_A_COM);
+    assert_eq!(preview.cdn, Cdn::None);
+    let through = setup
+        .service
+        .preview(through_cloudflare("a.com"))
+        .await
+        .expect("preview");
+    assert_ne!(through.fingerprint, FINGERPRINT_OF_A_COM);
+    assert_eq!(through.cdn, Cdn::Cloudflare);
+}
+
+#[tokio::test]
+async fn a_cloudflare_batch_needs_a_saved_token() {
+    let setup = setup_options(HeldJobs::default(), None, FakeCloudflare::default()).await;
+    assert_eq!(
+        setup.service.preview(through_cloudflare("a.com")).await,
+        Err(OpsError::CloudflareNotConfigured)
+    );
+    setup
+        .service
+        .preview(request("a.com"))
+        .await
+        .expect("a batch without a cdn needs no token");
+}
+
+#[tokio::test]
+async fn a_cloudflare_batch_stops_when_the_ip_ranges_cannot_be_read() {
+    let cloudflare = FakeCloudflare {
+        ranges: Err("api.cloudflare.com timed out".to_owned()),
+        ..FakeCloudflare::default()
+    };
+    let setup = setup_options(HeldJobs::default(), Some("cf-token"), cloudflare).await;
+    assert!(matches!(
+        setup.service.preview(through_cloudflare("a.com")).await,
+        Err(OpsError::Cloudflare(reason)) if reason.contains("timed out")
+    ));
+}
+
+#[tokio::test]
+async fn a_cloudflare_preview_touches_nothing_on_the_panel() {
+    let setup = setup().await;
+    setup
+        .service
+        .preview(through_cloudflare("a.com"))
+        .await
+        .expect("preview");
+    let state = setup.panel.state();
+    assert_eq!(state.writes, 0);
+    assert!(state.dns_accounts.is_empty());
+}
+
+#[tokio::test]
+async fn submitting_a_cloudflare_batch_creates_the_dns_account_and_runs_through_it() {
+    let setup = setup().await;
+    let id = setup
+        .submit_previewed(through_cloudflare("a.com"))
+        .await
+        .expect("submit");
+    let account = {
+        let state = setup.panel.state();
+        assert_eq!(state.dns_accounts.len(), 1);
+        let account = state.dns_accounts[0].clone();
+        assert_eq!(account.name, CLOUDFLARE_DNS_ACCOUNT);
+        assert_eq!(
+            state.dns_tokens.get(&account.id).map(String::as_str),
+            Some("cf-token")
+        );
+        account
+    };
+    assert_eq!(
+        setup.service.get(id).await.expect("batch").cdn,
+        Cdn::Cloudflare
+    );
+
+    setup.run_next().await;
+    let state = setup.panel.state();
+    assert_eq!(
+        state.certs[0].record.challenge,
+        CertificateChallenge::Dns {
+            dns_account_id: account.id
+        }
+    );
+    assert_eq!(state.real_ip.len(), 1);
+}
+
+#[tokio::test]
+async fn an_existing_dns_account_is_updated_with_the_current_token() {
+    let setup = setup().await;
+    {
+        let mut state = setup.panel.state();
+        state.dns_accounts.push(DnsAccount {
+            id: 77,
+            name: CLOUDFLARE_DNS_ACCOUNT.to_owned(),
+            kind: "CloudFlare".to_owned(),
+        });
+        state.dns_tokens.insert(77, "old-token".to_owned());
+    }
+    setup
+        .submit_previewed(through_cloudflare("a.com"))
+        .await
+        .expect("submit");
+    let state = setup.panel.state();
+    assert_eq!(state.dns_accounts.len(), 1);
+    assert_eq!(
+        state.dns_tokens.get(&77).map(String::as_str),
+        Some("cf-token")
+    );
+}
+
+#[tokio::test]
+async fn a_batch_without_a_cdn_leaves_dns_accounts_alone() {
+    let setup = setup().await;
+    let id = setup.submit("a.com").await.expect("submit");
+    assert!(setup.panel.state().dns_accounts.is_empty());
+    assert_eq!(setup.service.get(id).await.expect("batch").cdn, Cdn::None);
+}
+
+#[tokio::test]
+async fn preview_through_cloudflare_does_not_retry_an_http_record() {
+    let setup = setup().await;
+    setup.panel.add_cert(&["a.com"], CertificateStatus::Failed);
+    let plain = setup
+        .service
+        .preview(request("a.com"))
+        .await
+        .expect("preview");
+    assert_eq!(plain.domains[0].certificate, CertificateChange::Retry);
+    let through = setup
+        .service
+        .preview(through_cloudflare("a.com"))
+        .await
+        .expect("preview");
+    assert_eq!(through.domains[0].certificate, CertificateChange::Request);
+}
+
+#[tokio::test]
+async fn the_batch_list_shows_which_batches_went_through_cloudflare() {
+    let setup = setup().await;
+    setup
+        .submit_previewed(through_cloudflare("a.com"))
+        .await
+        .expect("submit");
+    let page = setup
+        .service
+        .list(ListSiteBatchesInput::default())
+        .await
+        .expect("list");
+    assert_eq!(page.items[0].cdn, Cdn::Cloudflare);
 }

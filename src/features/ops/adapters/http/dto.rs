@@ -9,10 +9,11 @@ use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
 use crate::features::ops::{
-    ApiKeyState, BatchStatus, BatchStep, CertificateChange, CertificateOutcome, DomainOutcome,
-    DomainPreview, DomainStatus, ExistingCertificate, HttpsOutcome, InvalidInput, PanelEnvironment,
-    PanelSettingsOutput, PreviewOutput, PreviewSiteBatchInput, SharedCertificatePreview, SiteBatch,
-    SiteBatchSummary, SiteChange, SiteOutcome, SitePreview,
+    ApiKeyState, BatchStatus, BatchStep, Cdn, CdnOutcome, CertificateChange, CertificateOutcome,
+    CloudflareCheck, ConnectionReport, DomainOutcome, DomainPreview, DomainStatus,
+    ExistingCertificate, HttpsOutcome, InvalidInput, PanelSettingsOutput, PreviewOutput,
+    PreviewSiteBatchInput, SharedCertificatePreview, SiteBatch, SiteBatchSummary, SiteChange,
+    SiteOutcome, SitePreview,
 };
 
 /// 存着的面板密钥现在是什么状况。密钥本身永远不出现在响应里。
@@ -35,6 +36,68 @@ impl From<ApiKeyState> for PanelApiKeyState {
     }
 }
 
+/// 一批域名前面有没有 CDN。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SiteBatchCdn {
+    /// 域名直接解析到跑 OpenResty 的服务器:HTTP 验证签证书。
+    None,
+    /// 域名在 Cloudflare 开了代理:DNS 验证签证书、新网站开真实 IP(只信任 Cloudflare 节点)、再经 Cloudflare 实测。
+    Cloudflare,
+}
+
+impl From<Cdn> for SiteBatchCdn {
+    fn from(value: Cdn) -> Self {
+        match value {
+            Cdn::None => Self::None,
+            Cdn::Cloudflare => Self::Cloudflare,
+        }
+    }
+}
+
+impl From<SiteBatchCdn> for Cdn {
+    fn from(value: SiteBatchCdn) -> Self {
+        match value {
+            SiteBatchCdn::None => Self::None,
+            SiteBatchCdn::Cloudflare => Self::Cloudflare,
+        }
+    }
+}
+
+/// 经 CDN 实测的结果。没通过不算这个域名失败(域名可能还没开代理),原因在说明里。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SiteBatchCdnOutcome {
+    Active,
+    Unverified,
+}
+
+impl From<CdnOutcome> for SiteBatchCdnOutcome {
+    fn from(value: CdnOutcome) -> Self {
+        match value {
+            CdnOutcome::Active => Self::Active,
+            CdnOutcome::Unverified => Self::Unverified,
+        }
+    }
+}
+
+/// 测试连接时 Cloudflare API Token 的情况(校验没通过直接 409 带原因)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudflareTokenCheck {
+    NotConfigured,
+    Verified,
+}
+
+impl From<CloudflareCheck> for CloudflareTokenCheck {
+    fn from(value: CloudflareCheck) -> Self {
+        match value {
+            CloudflareCheck::NotConfigured => Self::NotConfigured,
+            CloudflareCheck::Verified => Self::Verified,
+        }
+    }
+}
+
 /// 1Panel 连接设置(全系统一份)。
 #[derive(Debug, Clone, Serialize, PartialEq, Eq, ToSchema)]
 pub struct PanelSettingsResponse {
@@ -45,6 +108,8 @@ pub struct PanelSettingsResponse {
     /// 只信任这张面板证书(SHA-256 指纹)。空串 = 按系统信任的机构正常校验。
     pub trusted_certificate: String,
     pub api_key_state: PanelApiKeyState,
+    /// 存着的 Cloudflare API Token 的状况(Token 本身永远不出现在响应里)。
+    pub cloudflare_token_state: PanelApiKeyState,
     pub https_check_host: String,
     /// 空串 = 用 Let's Encrypt 账户。
     pub acme_account_email: String,
@@ -62,6 +127,7 @@ impl PanelSettingsResponse {
             address: output.address,
             trusted_certificate: output.trusted_certificate,
             api_key_state: output.api_key_state.into(),
+            cloudflare_token_state: output.cloudflare_token_state.into(),
             https_check_host: output.https_check_host,
             acme_account_email: output.acme_account_email,
             allowed_proxies: output.allowed_proxies,
@@ -82,6 +148,9 @@ pub struct UpdatePanelSettingsRequest {
     /// 不传或留空 = 沿用存着的那把。
     #[serde(default)]
     pub api_key: Option<String>,
+    /// Cloudflare API Token(要 Zone 读取、DNS 编辑权限),走 Cloudflare CDN 的批次用。不传或留空 = 沿用。
+    #[serde(default)]
+    pub cloudflare_token: Option<String>,
     /// 留空 = 用面板地址的主机。
     #[serde(default)]
     pub https_check_host: String,
@@ -109,17 +178,20 @@ pub struct PanelConnectionResponse {
     pub acme_account_email: Option<String>,
     pub http_port: Option<u16>,
     pub https_port: Option<u16>,
+    /// 存着的 Cloudflare API Token 的情况;连不上面板时为空。
+    pub cloudflare: Option<CloudflareTokenCheck>,
 }
 
 impl PanelConnectionResponse {
     #[must_use]
-    pub fn connected(environment: PanelEnvironment) -> Self {
+    pub fn connected(report: ConnectionReport) -> Self {
         Self {
             connected: true,
             reason: None,
-            acme_account_email: Some(environment.acme_account_email),
-            http_port: Some(environment.http_port),
-            https_port: Some(environment.https_port),
+            acme_account_email: Some(report.environment.acme_account_email),
+            http_port: Some(report.environment.http_port),
+            https_port: Some(report.environment.https_port),
+            cloudflare: Some(report.cloudflare.into()),
         }
     }
 
@@ -131,6 +203,7 @@ impl PanelConnectionResponse {
             acme_account_email: None,
             http_port: None,
             https_port: None,
+            cloudflare: None,
         }
     }
 }
@@ -155,11 +228,18 @@ pub struct PreviewSiteBatchRequest {
     /// 已有可用证书时沿用,不重新申请(只建网站)。
     #[serde(default)]
     pub keep_certificate: bool,
+    /// 这批域名前面有没有 CDN(必填)。
+    pub cdn: SiteBatchCdn,
 }
 
 impl From<PreviewSiteBatchRequest> for PreviewSiteBatchInput {
     fn from(request: PreviewSiteBatchRequest) -> Self {
-        batch_input(request.domains, request.proxy, request.keep_certificate)
+        batch_input(
+            request.domains,
+            request.proxy,
+            request.keep_certificate,
+            request.cdn,
+        )
     }
 }
 
@@ -170,6 +250,7 @@ pub struct CreateSiteBatchRequest {
     pub proxy: String,
     #[serde(default)]
     pub keep_certificate: bool,
+    pub cdn: SiteBatchCdn,
     /// 确认过的那次预览返回的 `fingerprint`。
     pub fingerprint: String,
 }
@@ -179,13 +260,18 @@ impl CreateSiteBatchRequest {
     #[must_use]
     pub fn into_parts(self) -> (PreviewSiteBatchInput, String) {
         (
-            batch_input(self.domains, self.proxy, self.keep_certificate),
+            batch_input(self.domains, self.proxy, self.keep_certificate, self.cdn),
             self.fingerprint,
         )
     }
 }
 
-fn batch_input(domains: String, proxy: String, keep_certificate: bool) -> PreviewSiteBatchInput {
+fn batch_input(
+    domains: String,
+    proxy: String,
+    keep_certificate: bool,
+    cdn: SiteBatchCdn,
+) -> PreviewSiteBatchInput {
     PreviewSiteBatchInput {
         domains,
         proxy,
@@ -194,6 +280,7 @@ fn batch_input(domains: String, proxy: String, keep_certificate: bool) -> Previe
         } else {
             ExistingCertificate::Replace
         },
+        cdn: cdn.into(),
     }
 }
 
@@ -440,6 +527,7 @@ impl From<InvalidInput> for InvalidDomainItem {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq, ToSchema)]
 pub struct SiteBatchPreviewResponse {
     pub proxy: String,
+    pub cdn: SiteBatchCdn,
     pub domains: Vec<DomainPreviewItem>,
     pub invalid: Vec<InvalidDomainItem>,
     pub shared_certificates: Vec<SharedCertificatePreviewItem>,
@@ -452,6 +540,7 @@ impl From<PreviewOutput> for SiteBatchPreviewResponse {
     fn from(output: PreviewOutput) -> Self {
         Self {
             proxy: output.proxy.to_string(),
+            cdn: output.cdn.into(),
             domains: output.domains.into_iter().map(Into::into).collect(),
             invalid: output.invalid.into_iter().map(Into::into).collect(),
             shared_certificates: output
@@ -474,6 +563,8 @@ pub struct SiteBatchDomain {
     pub certificate: Option<SiteBatchCertificateOutcome>,
     pub site: Option<SiteBatchSiteOutcome>,
     pub https: Option<SiteBatchHttpsOutcome>,
+    /// 经 CDN 实测的结果;这批没走 CDN、或还没测到时为空。
+    pub cdn: Option<SiteBatchCdnOutcome>,
     /// 处理中是当前动作,结束后是给人看的说明或失败原因。
     pub note: String,
 }
@@ -487,6 +578,7 @@ impl From<DomainOutcome> for SiteBatchDomain {
             certificate: outcome.certificate.map(Into::into),
             site: outcome.site.map(Into::into),
             https: outcome.https.map(Into::into),
+            cdn: outcome.cdn.map(Into::into),
             note: outcome.note,
         }
     }
@@ -498,6 +590,7 @@ pub struct SiteBatchResponse {
     pub submitted_by: String,
     pub proxy: String,
     pub keep_certificate: bool,
+    pub cdn: SiteBatchCdn,
     pub status: SiteBatchStatus,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
@@ -514,6 +607,7 @@ impl From<SiteBatch> for SiteBatchResponse {
             submitted_by: batch.submitted_by.account,
             proxy: batch.proxy.to_string(),
             keep_certificate: batch.existing_certificate == ExistingCertificate::Reuse,
+            cdn: batch.cdn.into(),
             status: batch.status.into(),
             created_at: batch.created_at,
             finished_at: batch.finished_at,
@@ -527,6 +621,7 @@ pub struct SiteBatchSummaryItem {
     pub id: Uuid,
     pub submitted_by: String,
     pub proxy: String,
+    pub cdn: SiteBatchCdn,
     pub status: SiteBatchStatus,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
@@ -543,6 +638,7 @@ impl From<SiteBatchSummary> for SiteBatchSummaryItem {
             id: summary.id,
             submitted_by: summary.submitted_by_account,
             proxy: summary.proxy.to_string(),
+            cdn: summary.cdn.into(),
             status: summary.status.into(),
             created_at: summary.created_at,
             finished_at: summary.finished_at,

@@ -17,6 +17,7 @@ mod http_coverage;
 mod openapi_authz_test;
 mod openapi_snapshot;
 mod ops_batch_pacer;
+mod ops_cloudflare_client;
 mod ops_https_probe;
 mod ops_one_panel_client;
 mod ops_panel_certificate;

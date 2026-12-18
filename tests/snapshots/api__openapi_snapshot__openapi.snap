@@ -401,6 +401,14 @@ expression: spec
         ],
         "type": "object"
       },
+      "CloudflareTokenCheck": {
+        "description": "测试连接时 Cloudflare API Token 的情况(校验没通过直接 409 带原因)。",
+        "enum": [
+          "not_configured",
+          "verified"
+        ],
+        "type": "string"
+      },
       "ContentMetadataResponse": {
         "description": "内容元数据的对外响应(投影 `content::ContentMetadata`)。",
         "properties": {
@@ -589,6 +597,9 @@ expression: spec
       "CreateSiteBatchRequest": {
         "description": "提交一批。内容必须和确认过的那次预览一致,面板现状变了会被拒绝(409)。",
         "properties": {
+          "cdn": {
+            "$ref": "#/components/schemas/SiteBatchCdn"
+          },
           "domains": {
             "type": "string"
           },
@@ -606,6 +617,7 @@ expression: spec
         "required": [
           "domains",
           "proxy",
+          "cdn",
           "fingerprint"
         ],
         "type": "object"
@@ -2144,6 +2156,9 @@ expression: spec
           "items": {
             "items": {
               "properties": {
+                "cdn": {
+                  "$ref": "#/components/schemas/SiteBatchCdn"
+                },
                 "created_at": {
                   "format": "date-time",
                   "type": "string"
@@ -2185,6 +2200,7 @@ expression: spec
                 "id",
                 "submitted_by",
                 "proxy",
+                "cdn",
                 "status",
                 "created_at",
                 "total",
@@ -2353,6 +2369,17 @@ expression: spec
               "null"
             ]
           },
+          "cloudflare": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CloudflareTokenCheck",
+                "description": "存着的 Cloudflare API Token 的情况;连不上面板时为空。"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "connected": {
             "type": "boolean"
           },
@@ -2405,6 +2432,10 @@ expression: spec
           "api_key_state": {
             "$ref": "#/components/schemas/PanelApiKeyState"
           },
+          "cloudflare_token_state": {
+            "$ref": "#/components/schemas/PanelApiKeyState",
+            "description": "存着的 Cloudflare API Token 的状况(Token 本身永远不出现在响应里)。"
+          },
           "https_check_host": {
             "type": "string"
           },
@@ -2435,6 +2466,7 @@ expression: spec
           "address",
           "trusted_certificate",
           "api_key_state",
+          "cloudflare_token_state",
           "https_check_host",
           "acme_account_email",
           "allowed_proxies"
@@ -2620,6 +2652,10 @@ expression: spec
       "PreviewSiteBatchRequest": {
         "description": "预览一批:什么都不改,只查清面板现状。",
         "properties": {
+          "cdn": {
+            "$ref": "#/components/schemas/SiteBatchCdn",
+            "description": "这批域名前面有没有 CDN(必填)。"
+          },
           "domains": {
             "description": "原样粘贴的文字:空白、逗号、分号、顿号分隔;单独的 IP 会被跳过。",
             "type": "string"
@@ -2634,7 +2670,8 @@ expression: spec
         },
         "required": [
           "domains",
-          "proxy"
+          "proxy",
+          "cdn"
         ],
         "type": "object"
       },
@@ -3126,6 +3163,22 @@ expression: spec
         ],
         "type": "object"
       },
+      "SiteBatchCdn": {
+        "description": "一批域名前面有没有 CDN。",
+        "enum": [
+          "none",
+          "cloudflare"
+        ],
+        "type": "string"
+      },
+      "SiteBatchCdnOutcome": {
+        "description": "经 CDN 实测的结果。没通过不算这个域名失败(域名可能还没开代理),原因在说明里。",
+        "enum": [
+          "active",
+          "unverified"
+        ],
+        "type": "string"
+      },
       "SiteBatchCertificateOutcome": {
         "enum": [
           "issued",
@@ -3137,6 +3190,17 @@ expression: spec
       },
       "SiteBatchDomain": {
         "properties": {
+          "cdn": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SiteBatchCdnOutcome",
+                "description": "经 CDN 实测的结果;这批没走 CDN、或还没测到时为空。"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "certificate": {
             "oneOf": [
               {
@@ -3217,6 +3281,9 @@ expression: spec
           "acme_account_email": {
             "type": "string"
           },
+          "cdn": {
+            "$ref": "#/components/schemas/SiteBatchCdn"
+          },
           "domains": {
             "items": {
               "$ref": "#/components/schemas/DomainPreviewItem"
@@ -3245,6 +3312,7 @@ expression: spec
         },
         "required": [
           "proxy",
+          "cdn",
           "domains",
           "invalid",
           "shared_certificates",
@@ -3255,6 +3323,9 @@ expression: spec
       },
       "SiteBatchResponse": {
         "properties": {
+          "cdn": {
+            "$ref": "#/components/schemas/SiteBatchCdn"
+          },
           "created_at": {
             "format": "date-time",
             "type": "string"
@@ -3295,6 +3366,7 @@ expression: spec
           "submitted_by",
           "proxy",
           "keep_certificate",
+          "cdn",
           "status",
           "created_at",
           "domains"
@@ -3329,6 +3401,9 @@ expression: spec
       },
       "SiteBatchSummaryItem": {
         "properties": {
+          "cdn": {
+            "$ref": "#/components/schemas/SiteBatchCdn"
+          },
           "created_at": {
             "format": "date-time",
             "type": "string"
@@ -3370,6 +3445,7 @@ expression: spec
           "id",
           "submitted_by",
           "proxy",
+          "cdn",
           "status",
           "created_at",
           "total",
@@ -3652,6 +3728,13 @@ expression: spec
           },
           "api_key": {
             "description": "不传或留空 = 沿用存着的那把。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cloudflare_token": {
+            "description": "Cloudflare API Token(要 Zone 读取、DNS 编辑权限),走 Cloudflare CDN 的批次用。不传或留空 = 沿用。",
             "type": [
               "string",
               "null"

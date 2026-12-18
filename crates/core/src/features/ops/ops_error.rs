@@ -39,6 +39,11 @@ pub enum OpsError {
     BatchRunning,
     #[error("batch not found")]
     BatchNotFound,
+    /// 这批要走 Cloudflare,但还没存 Token。
+    #[error("the cloudflare token is not configured")]
+    CloudflareNotConfigured,
+    #[error("cloudflare: {0}")]
+    Cloudflare(String),
     #[error("panel error: {0}")]
     Panel(#[from] PanelError),
     #[error("unavailable: {0}")]
@@ -88,6 +93,10 @@ impl From<OpsError> for AppError {
                 AppError::Conflict("已经有一批在执行,请等它结束再提交".to_owned())
             }
             OpsError::BatchNotFound => AppError::NotFound,
+            OpsError::CloudflareNotConfigured => AppError::Conflict(
+                "还没有填 Cloudflare API Token,请先到「面板设置」填写".to_owned(),
+            ),
+            OpsError::Cloudflare(reason) => AppError::Conflict(format!("Cloudflare:{reason}")),
             OpsError::Panel(reason) => AppError::Conflict(format!("面板:{reason}")),
             OpsError::Unavailable(detail) => {
                 AppError::Internal(anyhow::anyhow!("ops unavailable: {detail}"))

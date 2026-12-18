@@ -56,6 +56,8 @@ Go→Rust 后端**脚手架**:提供可复用的**范式**(不是业务逻辑)�
 - **密码哈希**经 `infra::bounded_hasher` 限并发(核数),而且只在 `spawn_blocking` 里调。
 - **监控**:后台「系统监控」页(`/api/v1/admin/monitoring` 实时 + `/history` + `/logs`,需 `ops:read`,系统所有者独占)。实时数据在进程内存(`src/infra/monitor/`,15s 一个快照、留 1 小时);每分钟落盘到 **`ops` schema**(`OPS_DB_HOST`;分钟级 15 天 / 小时级 13 个月 / 明细 30 天),WARN 及以上日志 + 5xx + 慢请求经采集层进 `ops.log_record`(15 天、入库前脱敏);前端错误经 `POST /api/v1/public/client-errors`(`app/client_errors.rs`,免登录、进程内限流)直接写同一张表,service = `web`。不配 ops 库 = 内存里最近 24 小时。分进程时 app 经 `IDM_INTERNAL_URL` 汇总 idm 实时数据(`app/monitoring.rs`)。埋点函数在 `src/infra/telemetry.rs`(同时写给外部抓取用的 `/metrics`);`/readyz` 逐项检查依赖(`app/probes.rs`)。不引入外部监控套件。
 - **1Panel 批量建站**(`features/ops`,`/api/v1/admin/ops/*`,需 `ops:manage`,系统所有者独占,只挂 app 进程):面板连接设置 + 批量建站(证书 → 反代网站 → TLS 实测),照搬 rust-tw 已在 1Panel v2.5.1 上验证的实现。面板 API 密钥用 `OPS_SECRET_KEY`(32 字节 base64)加密存 `ops` 库,接口不回传;没配主密钥时接口照挂,存 / 用密钥返回 409。批次由收下它的进程执行(进程内队列 + `Supervisor` 看管的执行器),15 秒心跳、45 秒自停、60 秒没心跳标「已中断」;同一时间一批由部分唯一索引兜底。装配在 `app/ops.rs`,使用说明与本机实测办法见 `docs/ops-1panel.md`。
+  域名在 Cloudflare 开了代理的批次(`cdn = cloudflare`)用 DNS 验证签证书(面板里的 DNS 账户 `batch-sites-cloudflare`,Cloudflare API Token 同样用主密钥加密存库)、
+  给新网站开「获取真实 IP」(只信 Cloudflare 节点的 `CF-Connecting-IP`)、源站实测后再经 Cloudflare 实测(不通过只记警告);没勾 CDN 的批次行为、预览指纹不变。
 
 ## API 约定
 

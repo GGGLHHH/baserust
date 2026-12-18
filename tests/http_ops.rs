@@ -56,6 +56,7 @@ fn batch_body() -> Value {
     json!({
         "domains": "a.example.com, b.example.com",
         "proxy": "127.0.0.1:8868",
+        "cdn": "none",
     })
 }
 
@@ -80,7 +81,7 @@ async fn every_ops_endpoint_is_owner_only() {
             Method::POST,
             BATCHES.to_owned(),
             Some(
-                json!({"domains": "a.example.com", "proxy": "127.0.0.1:8868", "fingerprint": "x"}),
+                json!({"domains": "a.example.com", "proxy": "127.0.0.1:8868", "cdn": "none", "fingerprint": "x"}),
             ),
         ),
         (Method::GET, BATCHES.to_owned(), None),
@@ -232,6 +233,7 @@ async fn unreachable_panel_is_reported() {
     .await;
     let result = expect_json(owner.post_empty(TEST).await, StatusCode::OK).await;
     assert_eq!(result["connected"], false, "{result}");
+    assert_eq!(result["cloudflare"], Value::Null, "{result}");
     assert!(
         result["reason"]
             .as_str()
@@ -247,8 +249,8 @@ async fn unreachable_panel_is_reported() {
     .await;
     // 没有可用的域名 / 反代地址不在白名单:422,不用连面板
     for body in [
-        json!({"domains": "1.2.3.4 *.example.com", "proxy": "127.0.0.1:8868"}),
-        json!({"domains": "a.example.com", "proxy": "127.0.0.1:9999"}),
+        json!({"domains": "1.2.3.4 *.example.com", "proxy": "127.0.0.1:8868", "cdn": "none"}),
+        json!({"domains": "a.example.com", "proxy": "127.0.0.1:9999", "cdn": "none"}),
     ] {
         expect_error(
             owner.post_json(PREVIEW, &body).await,
@@ -262,7 +264,7 @@ async fn unreachable_panel_is_reported() {
         owner
             .post_json(
                 PREVIEW,
-                &json!({"domains": too_many.join(" "), "proxy": "127.0.0.1:8868"}),
+                &json!({"domains": too_many.join(" "), "proxy": "127.0.0.1:8868", "cdn": "none"}),
             )
             .await,
         StatusCode::UNPROCESSABLE_ENTITY,
@@ -273,7 +275,7 @@ async fn unreachable_panel_is_reported() {
         owner
             .post_json(
                 BATCHES,
-                &json!({"domains": "a.example.com", "proxy": "127.0.0.1:8868", "fingerprint": "x"}),
+                &json!({"domains": "a.example.com", "proxy": "127.0.0.1:8868", "cdn": "none", "fingerprint": "x"}),
             )
             .await,
         StatusCode::CONFLICT,
@@ -302,4 +304,58 @@ async fn batch_history_is_paged_and_unknown_batch_is_404() {
         "not_found",
     )
     .await;
+}
+
+const CLOUDFLARE_TOKEN: &str = "cloudflare-token-for-tests";
+
+/// Cloudflare API Token 和面板密钥一样:只回状态,任何响应里都没有它;留空 = 沿用。
+#[tokio::test]
+async fn cloudflare_token_is_stored_and_never_returned() {
+    let server = server_with_master_key().await;
+    let owner = server.login_admin(OWNER, PASSWORD).await;
+    let before = expect_json(owner.get(SETTINGS).await, StatusCode::OK).await;
+    assert_eq!(before["cloudflare_token_state"], "missing", "{before}");
+    let mut body = settings_body(Some(API_KEY));
+    body["cloudflare_token"] = json!(CLOUDFLARE_TOKEN);
+    let saved = expect(owner.put_json(SETTINGS, &body).await, StatusCode::OK).await;
+    assert!(!saved.contains(CLOUDFLARE_TOKEN), "{saved}");
+    let saved: Value = serde_json::from_str(&saved).unwrap();
+    assert_eq!(saved["cloudflare_token_state"], "set", "{saved}");
+    let kept = expect_json(
+        owner.put_json(SETTINGS, &settings_body(None)).await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(kept["cloudflare_token_state"], "set", "{kept}");
+    let read = expect(owner.get(SETTINGS).await, StatusCode::OK).await;
+    assert!(!read.contains(CLOUDFLARE_TOKEN), "{read}");
+}
+
+/// 一批要说清楚走不走 CDN(缺了 400);要走 Cloudflare 却没存 Token 是 409(不用连面板就知道)。
+#[tokio::test]
+async fn a_batch_says_whether_it_goes_through_a_cdn() {
+    let server = server_with_master_key().await;
+    let owner = server.login_admin(OWNER, PASSWORD).await;
+    expect(
+        owner
+            .put_json(SETTINGS, &settings_body(Some(API_KEY)))
+            .await,
+        StatusCode::OK,
+    )
+    .await;
+    for cdn in [Value::Null, json!("akamai")] {
+        let mut body = batch_body();
+        body["cdn"] = cdn;
+        // 请求体反序列化不了(缺必填 / 不认识的值)是 400,和其它接口一致。
+        expect_error(
+            owner.post_json(PREVIEW, &body).await,
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+        )
+        .await;
+    }
+    let mut body = batch_body();
+    body["cdn"] = json!("cloudflare");
+    let refused = expect(owner.post_json(PREVIEW, &body).await, StatusCode::CONFLICT).await;
+    assert!(refused.contains("Cloudflare API Token"), "{refused}");
 }

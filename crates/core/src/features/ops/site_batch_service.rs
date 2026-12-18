@@ -3,7 +3,8 @@ use std::fmt::{Debug, Formatter};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::{
-    Clock, DomainName, DomainOutcome, IdGenerator, ProxyTarget, SiteBatchSummary, domain_list,
+    Cdn, CertificateChallenge, Clock, CloudflareToken, DomainName, DomainOutcome, IdGenerator,
+    ProxyTarget, RealIp, SiteBatchSummary, cloudflare_dns, domain_list,
 };
 use crate::kernel::pagination::{OffsetPosition, Page};
 use async_trait::async_trait;
@@ -13,7 +14,7 @@ use uuid::Uuid;
 use super::batch_lease::{BatchLease, LeasedPacer};
 use super::batch_preview::{self, BatchRequest};
 use super::{
-    BatchLimits, BatchOwnership, BatchPacer, BatchPlan, BatchProgress, BatchStatus,
+    BatchLimits, BatchOwnership, BatchPacer, BatchPlan, BatchProgress, BatchStatus, CdnPlan,
     ExistingCertificate, ListSiteBatchesInput, OpsError, PanelAccess, PanelEnvironment,
     PanelHandles, PreviewOutput, PreviewSiteBatchInput, SiteBatch, SiteBatchLauncher,
     SiteBatchRepository, SiteBatchRunner, SiteBatchUseCase, SubmitSiteBatchInput,
@@ -68,11 +69,61 @@ impl Debug for SiteBatchService {
     }
 }
 
+/// 走 CDN 要用到的、预览时只读地查好的东西。
+enum CdnPreparation {
+    None,
+    Cloudflare {
+        token: CloudflareToken,
+        ranges: Vec<String>,
+        /// 面板里已有的那个 DNS 账户;还没建过为空(提交时才建)。
+        dns_account: Option<i64>,
+    },
+}
+
+impl CdnPreparation {
+    const fn cdn(&self) -> Cdn {
+        match self {
+            Self::None => Cdn::None,
+            Self::Cloudflare { .. } => Cdn::Cloudflare,
+        }
+    }
+
+    /// 这批证书的验证方式;要用的 DNS 账户还没建时为空。
+    const fn challenge(&self) -> Option<CertificateChallenge> {
+        match self {
+            Self::None => Some(CertificateChallenge::Http),
+            Self::Cloudflare { dns_account, .. } => match dns_account {
+                Some(dns_account_id) => Some(CertificateChallenge::Dns {
+                    dns_account_id: *dns_account_id,
+                }),
+                None => None,
+            },
+        }
+    }
+
+    /// 记进预览指纹的内容:账户、IP 段变了,预览就该重做。
+    fn snapshot(&self) -> String {
+        match self {
+            Self::None => String::new(),
+            Self::Cloudflare {
+                ranges,
+                dns_account,
+                ..
+            } => format!(
+                "dns={}\nips={}",
+                dns_account.map_or_else(|| "-".to_owned(), |id| id.to_string()),
+                ranges.join(",")
+            ),
+        }
+    }
+}
+
 /// 校验过的输入，加上这次用的面板连接。
 struct Prepared {
     domains: Vec<DomainName>,
     proxy: ProxyTarget,
     existing_certificate: ExistingCertificate,
+    cdn: CdnPreparation,
     environment: PanelEnvironment,
     handles: PanelHandles,
     preview: PreviewOutput,
@@ -120,6 +171,7 @@ impl SiteBatchService {
         let runner = SiteBatchRunner::new(
             handles.panel,
             handles.probe,
+            self.access.cloudflare(),
             Arc::clone(&pacer),
             self.limits,
         );
@@ -209,7 +261,32 @@ impl SiteBatchService {
         if !settings.allowed_proxies.contains(&proxy) {
             return Err(OpsError::ProxyNotAllowed);
         }
+        let cdn = match input.cdn {
+            Cdn::None => CdnPreparation::None,
+            Cdn::Cloudflare => {
+                let token = self.access.cloudflare_token(&settings)?;
+                let ranges = self
+                    .access
+                    .cloudflare()
+                    .ip_ranges()
+                    .await
+                    .map_err(|error| OpsError::Cloudflare(error.0))?;
+                CdnPreparation::Cloudflare {
+                    token,
+                    ranges,
+                    dns_account: None,
+                }
+            }
+        };
         let handles = self.access.connect(&settings)?;
+        let cdn = match cdn {
+            CdnPreparation::Cloudflare { token, ranges, .. } => CdnPreparation::Cloudflare {
+                token,
+                ranges,
+                dns_account: cloudflare_dns::find_account(handles.panel.as_ref()).await?,
+            },
+            CdnPreparation::None => CdnPreparation::None,
+        };
         let environment =
             PanelEnvironment::inspect(handles.panel.as_ref(), &settings.acme_account_email).await?;
         let preview = batch_preview::build(
@@ -221,6 +298,9 @@ impl SiteBatchService {
                 existing_certificate: input.existing_certificate,
                 environment: &environment,
                 now: self.clock.now(),
+                cdn: cdn.cdn(),
+                challenge: cdn.challenge(),
+                cdn_snapshot: cdn.snapshot(),
             },
             parsed.invalid,
         )
@@ -229,6 +309,7 @@ impl SiteBatchService {
             domains: parsed.valid,
             proxy,
             existing_certificate: input.existing_certificate,
+            cdn,
             environment,
             handles,
             preview,
@@ -247,12 +328,30 @@ impl SiteBatchUseCase for SiteBatchService {
         if prepared.preview.fingerprint != input.fingerprint {
             return Err(OpsError::PreviewOutdated);
         }
+        // 预览只读;真要做了,才在面板里建好(或更新)DNS 账户。
+        let cdn_plan = match prepared.cdn {
+            CdnPreparation::None => CdnPlan::None,
+            CdnPreparation::Cloudflare {
+                token,
+                ranges,
+                dns_account,
+            } => CdnPlan::Cloudflare {
+                dns_account_id: cloudflare_dns::ensure_account(
+                    prepared.handles.panel.as_ref(),
+                    &token,
+                    dns_account,
+                )
+                .await?,
+                real_ip: RealIp::cloudflare(ranges),
+            },
+        };
         let now = self.clock.now();
         let batch = SiteBatch {
             id: self.ids.new_id(),
             submitted_by: input.actor,
             proxy: prepared.proxy.clone(),
             existing_certificate: prepared.existing_certificate,
+            cdn: prepared.preview.cdn,
             status: BatchStatus::Running,
             created_at: now,
             finished_at: None,
@@ -272,6 +371,7 @@ impl SiteBatchUseCase for SiteBatchService {
                 proxy: prepared.proxy,
                 existing_certificate: prepared.existing_certificate,
                 environment: prepared.environment,
+                cdn: cdn_plan,
             },
             handles: prepared.handles,
         });

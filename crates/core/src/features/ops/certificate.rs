@@ -2,7 +2,7 @@ use std::iter;
 
 use time::OffsetDateTime;
 
-use super::{CertificateStatus, DomainName};
+use super::{CertificateChallenge, CertificateStatus, DomainName};
 
 /// 面板里的一条证书记录。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,6 +20,8 @@ pub struct Certificate {
     pub pem: String,
     /// 申请它用的 ACME 账户编号；上传 / 自签的证书没有（面板给 0）。
     pub acme_account_id: i64,
+    /// 申请它用的验证方式。重新申请沿用它,所以重试旧记录要看它和这批的一致不一致。
+    pub challenge: CertificateChallenge,
 }
 
 /// 一张证书现在能不能用。

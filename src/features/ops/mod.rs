@@ -6,16 +6,18 @@
 
 pub use baserust_core::features::ops::{
     AcmeAccount, Actor, ApiKeyState, BatchLimits, BatchOwnership, BatchPacer, BatchPlan,
-    BatchProgress, BatchStatus, BatchStep, Certificate, CertificateChange, CertificateFingerprint,
+    BatchProgress, BatchStatus, BatchStep, CLOUDFLARE_DNS_ACCOUNT, Cdn, CdnError, CdnOutcome,
+    CdnPlan, Certificate, CertificateChallenge, CertificateChange, CertificateFingerprint,
     CertificateFingerprintError, CertificateOutcome, CertificateState, CertificateStatus,
-    CipherError, Clock, DomainName, DomainNameError, DomainOutcome, DomainPreview, DomainStatus,
-    ExistingCertificate, HostingPanel, HostingPanelFactory, HttpsOutcome, HttpsProbe, IdGenerator,
+    CipherError, Clock, Cloudflare, CloudflareCheck, CloudflareToken, ConnectionReport, DnsAccount,
+    DomainName, DomainNameError, DomainOutcome, DomainPreview, DomainStatus, ExistingCertificate,
+    HostingPanel, HostingPanelFactory, HttpsOutcome, HttpsProbe, IdGenerator,
     InMemoryPanelSettingsRepository, InMemorySiteBatchRepository, InvalidInput,
     ListSiteBatchesInput, NewProxySite, OpenRestyState, OpsError, PanelAccess, PanelAddress,
     PanelApiKey, PanelConnection, PanelEnvironment, PanelError, PanelHandles, PanelSettings,
     PanelSettingsOutput, PanelSettingsRepository, PanelSettingsService, PanelSettingsUseCase,
     PanelSite, Pause, PreviewOutput, PreviewSiteBatchInput, ProbeError, ProxyTarget,
-    ProxyTargetError, SecretCipher, SharedCertificatePreview, SiteBatch, SiteBatchJob,
+    ProxyTargetError, RealIp, SecretCipher, SharedCertificatePreview, SiteBatch, SiteBatchJob,
     SiteBatchLauncher, SiteBatchRepository, SiteBatchRunner, SiteBatchService, SiteBatchSummary,
     SiteBatchUseCase, SiteChange, SiteDomain, SiteGroup, SiteHttps, SiteOutcome, SitePreview,
     SubmitSiteBatchInput, SystemClock, UnknownText, UpdatePanelSettingsInput, UuidGenerator,
@@ -26,6 +28,7 @@ pub mod adapters;
 
 pub use adapters::aes_gcm_secret_cipher::AesGcmSecretCipher;
 pub use adapters::channel_site_batch_launcher::ChannelSiteBatchLauncher;
+pub use adapters::cloudflare_client::CloudflareClient;
 pub use adapters::http::admin_router;
 pub use adapters::one_panel_client::OnePanelClient;
 pub use adapters::one_panel_factory::OnePanelFactory;

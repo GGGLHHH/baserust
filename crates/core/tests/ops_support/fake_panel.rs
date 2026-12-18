@@ -8,8 +8,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use baserust_core::features::ops::{
-    AcmeAccount, BatchPacer, Certificate, CertificateStatus, DomainName, HostingPanel, HttpsProbe,
-    NewProxySite, OpenRestyState, PanelError, PanelSite, Pause, ProbeError, SiteDomain, SiteGroup,
+    AcmeAccount, BatchPacer, CdnError, Certificate, CertificateChallenge, CertificateStatus,
+    Cloudflare, CloudflareToken, DnsAccount, DomainName, HostingPanel, HttpsProbe, NewProxySite,
+    OpenRestyState, PanelError, PanelSite, Pause, ProbeError, RealIp, SiteDomain, SiteGroup,
     SiteHttps,
 };
 use time::macros::datetime;
@@ -133,6 +134,13 @@ pub(crate) struct State {
     pub(crate) max_site_concurrency: usize,
     pub(crate) open_resty: Option<OpenRestyState>,
     pub(crate) accounts: Vec<AcmeAccount>,
+    pub(crate) dns_accounts: Vec<DnsAccount>,
+    /// 每个 DNS 账户存着的 Token 明文(只有假面板看得到)。
+    pub(crate) dns_tokens: BTreeMap<i64, String>,
+    /// 各网站的「获取真实 IP」设置。
+    pub(crate) real_ip: BTreeMap<i64, RealIp>,
+    /// 开真实 IP 时面板明确拒绝。
+    pub(crate) real_ip_error: Option<String>,
     active_site_calls: usize,
     last_id: i64,
     stamp: u32,
@@ -307,6 +315,7 @@ impl FakePanel {
                 updated_at,
                 pem: format!("PEM-{primary}"),
                 acme_account_id: 1,
+                challenge: CertificateChallenge::Http,
             },
             polls_left: 2,
             plan: CertPlan::Ok,
@@ -610,6 +619,7 @@ impl HostingPanel for FakePanel {
         &self,
         domain: &DomainName,
         acme_account_id: i64,
+        challenge: CertificateChallenge,
     ) -> Result<i64, PanelError> {
         let mut state = self.state();
         state.check_connection(domain.as_str())?;
@@ -632,6 +642,7 @@ impl HostingPanel for FakePanel {
                 updated_at,
                 pem: String::new(),
                 acme_account_id,
+                challenge,
             },
             polls_left: 0,
             plan: CertPlan::Ok,
@@ -668,6 +679,64 @@ impl HostingPanel for FakePanel {
             return Err(rejected("ErrSSLCannotDelete"));
         }
         state.certs.retain(|cert| cert.record.id != id);
+        Ok(())
+    }
+
+    async fn dns_accounts(&self) -> Result<Vec<DnsAccount>, PanelError> {
+        let state = self.state();
+        state.check_connection("")?;
+        Ok(state.dns_accounts.clone())
+    }
+
+    async fn create_cloudflare_dns_account(
+        &self,
+        name: &str,
+        token: &CloudflareToken,
+    ) -> Result<(), PanelError> {
+        let mut state = self.state();
+        state.check_connection("")?;
+        state.writes += 1;
+        let id = state.new_id();
+        state.dns_accounts.push(DnsAccount {
+            id,
+            name: name.to_owned(),
+            kind: "CloudFlare".to_owned(),
+        });
+        state.dns_tokens.insert(id, token.expose().to_owned());
+        Ok(())
+    }
+
+    async fn update_cloudflare_dns_account(
+        &self,
+        id: i64,
+        name: &str,
+        token: &CloudflareToken,
+    ) -> Result<(), PanelError> {
+        let mut state = self.state();
+        state.check_connection("")?;
+        state.writes += 1;
+        let account = state
+            .dns_accounts
+            .iter_mut()
+            .find(|account| account.id == id)
+            .ok_or_else(|| rejected("record not found"))?;
+        name.clone_into(&mut account.name);
+        "CloudFlare".clone_into(&mut account.kind);
+        state.dns_tokens.insert(id, token.expose().to_owned());
+        Ok(())
+    }
+
+    async fn enable_real_ip(&self, site_id: i64, real_ip: &RealIp) -> Result<(), PanelError> {
+        let mut state = self.state();
+        state.check_connection("")?;
+        state.writes += 1;
+        if let Some(message) = &state.real_ip_error {
+            return Err(rejected(message));
+        }
+        if !state.sites.iter().any(|entry| entry.site.id == site_id) {
+            return Err(rejected("record not found"));
+        }
+        state.real_ip.insert(site_id, real_ip.clone());
         Ok(())
     }
 }
@@ -735,6 +804,58 @@ impl HttpsProbe for FakeProbe {
             .insert(domain.as_str().to_owned(), pem.to_owned());
         self.error
             .as_ref()
+            .map_or(Ok(()), |message| Err(ProbeError(message.clone())))
+    }
+}
+
+/// 假的 Cloudflare:Token 认不认、IP 段、经它访问每个域名的结果都由测试定。
+pub(crate) struct FakeCloudflare {
+    pub(crate) valid_tokens: Vec<String>,
+    pub(crate) ranges: Result<Vec<String>, String>,
+    /// 经 CDN 访问不通的域名和原因。
+    pub(crate) edge_errors: BTreeMap<String, String>,
+    pub(crate) edge_checked: Mutex<Vec<String>>,
+}
+
+impl Default for FakeCloudflare {
+    fn default() -> Self {
+        Self {
+            valid_tokens: vec!["cf-token".to_owned()],
+            ranges: Ok(vec![
+                "173.245.48.0/20".to_owned(),
+                "2400:cb00::/32".to_owned(),
+            ]),
+            edge_errors: BTreeMap::new(),
+            edge_checked: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl Cloudflare for FakeCloudflare {
+    async fn verify_token(&self, token: &CloudflareToken) -> Result<(), CdnError> {
+        if self
+            .valid_tokens
+            .iter()
+            .any(|valid| valid == token.expose())
+        {
+            Ok(())
+        } else {
+            Err(CdnError("Invalid API Token".to_owned()))
+        }
+    }
+
+    async fn ip_ranges(&self) -> Result<Vec<String>, CdnError> {
+        self.ranges.clone().map_err(CdnError)
+    }
+
+    async fn check_edge(&self, domain: &DomainName) -> Result<(), ProbeError> {
+        self.edge_checked
+            .lock()
+            .expect("edge")
+            .push(domain.as_str().to_owned());
+        self.edge_errors
+            .get(domain.as_str())
             .map_or(Ok(()), |message| Err(ProbeError(message.clone())))
     }
 }

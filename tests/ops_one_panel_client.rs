@@ -9,8 +9,8 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse as _, Response};
 use baserust::features::ops::{
-    CertificateStatus, DomainName, HostingPanel as _, NewProxySite, OnePanelClient, PanelApiKey,
-    PanelConnection, PanelError,
+    CertificateChallenge, CertificateStatus, CloudflareToken, DomainName, HostingPanel as _,
+    NewProxySite, OnePanelClient, PanelApiKey, PanelConnection, PanelError, RealIp,
 };
 use serde_json::{Value, json};
 use time::OffsetDateTime;
@@ -321,7 +321,9 @@ async fn replies_without_the_needed_number_are_refused() {
     let (client, _panel) = start(|_, _| ok(&json!({}))).await;
     let domain = "a.com".parse().expect("domain");
     assert!(matches!(
-        client.request_certificate(&domain, 1).await,
+        client
+            .request_certificate(&domain, 1, CertificateChallenge::Http)
+            .await,
         Err(PanelError::Rejected(reason)) if reason.contains("证书编号")
     ));
     assert!(matches!(
@@ -335,7 +337,12 @@ async fn replies_without_the_needed_number_are_refused() {
 async fn every_write_sends_exactly_what_the_script_sends() {
     let (client, panel) = start(|_, _| ok(&json!({"id": 42}))).await;
     let domain: DomainName = "a.com".parse().expect("domain");
-    assert_eq!(client.request_certificate(&domain, 3).await, Ok(42));
+    assert_eq!(
+        client
+            .request_certificate(&domain, 3, CertificateChallenge::Http)
+            .await,
+        Ok(42)
+    );
     client.reapply_certificate(42).await.expect("reapply");
     client.delete_certificate(42).await.expect("delete");
     client.delete_site(7).await.expect("delete site");
@@ -447,9 +454,12 @@ async fn certificates_are_listed_with_everything_the_decision_needs() {
             {
                 "id": 5, "primaryDomain": "a.com", "domains": "b.com", "status": "ready",
                 "expireDate": "2027-01-01T00:00:00Z", "updatedAt": "u", "pem": "PEM",
-                "acmeAccountId": 3
+                "acmeAccountId": 3, "provider": "http"
             },
-            {"id": 6, "primaryDomain": "c.com", "status": "applyError", "message": "reason"}
+            {
+                "id": 6, "primaryDomain": "c.com", "status": "applyError", "message": "reason",
+                "provider": "dnsAccount", "dnsAccountId": 9
+            }
         ]}))
     })
     .await;
@@ -464,6 +474,11 @@ async fn certificates_are_listed_with_everything_the_decision_needs() {
         (6, "reason", None)
     );
     assert_eq!(found[1].acme_account_id, 0, "missing means no ACME account");
+    assert_eq!(found[0].challenge, CertificateChallenge::Http);
+    assert_eq!(
+        found[1].challenge,
+        CertificateChallenge::Dns { dns_account_id: 9 }
+    );
     let requests = panel.requests.lock().expect("requests");
     assert_eq!(requests[0].path, "POST /api/v2/websites/ssl/search");
     assert_eq!(requests[0].body["domain"], "a.com");
@@ -499,4 +514,115 @@ async fn an_unreachable_panel_is_reported_with_the_underlying_reason() {
     };
     assert!(reason.contains("os error"), "{reason}");
     assert!(!reason.contains("top-secret"));
+}
+
+/// 走 CDN 时用 DNS 验证:请求体和 HTTP 验证的只差验证方式与 DNS 账户。
+#[tokio::test]
+async fn a_dns_validated_certificate_names_the_dns_account() {
+    let (client, panel) = start(|_, _| ok(&json!({"id": 42}))).await;
+    let domain: DomainName = "a.com".parse().expect("domain");
+    client
+        .request_certificate(&domain, 3, CertificateChallenge::Http)
+        .await
+        .expect("http");
+    client
+        .request_certificate(&domain, 3, CertificateChallenge::Dns { dns_account_id: 9 })
+        .await
+        .expect("dns");
+    let requests = panel.requests.lock().expect("requests");
+    let mut expected = requests[0].body.clone();
+    expected["provider"] = json!("dnsAccount");
+    expected["dnsAccountId"] = json!(9);
+    assert_eq!(requests[1].path, "POST /api/v2/websites/ssl");
+    assert_eq!(requests[1].body, expected);
+}
+
+#[tokio::test]
+async fn other_challenges_are_never_requested() {
+    let (client, panel) = start(|_, _| ok(&json!({"id": 42}))).await;
+    let domain: DomainName = "a.com".parse().expect("domain");
+    assert!(matches!(
+        client
+            .request_certificate(&domain, 3, CertificateChallenge::Other)
+            .await,
+        Err(PanelError::Rejected(_))
+    ));
+    assert!(panel.requests.lock().expect("requests").is_empty());
+}
+
+#[tokio::test]
+async fn cloudflare_dns_accounts_are_listed_created_and_updated() {
+    let (client, panel) = start(|path, _| {
+        ok(&match path {
+            "POST /api/v2/websites/dns/search" => json!({"total": 2, "items": [
+                {"id": 9, "name": "batch-sites-cloudflare", "type": "CloudFlare",
+                 "authorization": {"apiKey": "old"}},
+                {"id": 10, "name": "other", "type": "AliYun"}
+            ]}),
+            _ => Value::Null,
+        })
+    })
+    .await;
+    let accounts = client.dns_accounts().await.expect("accounts");
+    assert_eq!(
+        accounts
+            .iter()
+            .map(|account| (account.id, account.name.as_str(), account.kind.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (9, "batch-sites-cloudflare", "CloudFlare"),
+            (10, "other", "AliYun")
+        ]
+    );
+    let token = CloudflareToken::new("cf-token".to_owned());
+    client
+        .create_cloudflare_dns_account("batch-sites-cloudflare", &token)
+        .await
+        .expect("create");
+    client
+        .update_cloudflare_dns_account(9, "batch-sites-cloudflare", &token)
+        .await
+        .expect("update");
+    let requests = panel.requests.lock().expect("requests");
+    assert_eq!(
+        (requests[1].path.as_str(), &requests[1].body),
+        (
+            "POST /api/v2/websites/dns",
+            &json!({
+                "name": "batch-sites-cloudflare", "type": "CloudFlare",
+                "authorization": {"apiKey": "cf-token"}
+            })
+        )
+    );
+    assert_eq!(
+        (requests[2].path.as_str(), &requests[2].body),
+        (
+            "POST /api/v2/websites/dns/update",
+            &json!({
+                "id": 9, "name": "batch-sites-cloudflare", "type": "CloudFlare",
+                "authorization": {"apiKey": "cf-token"}
+            })
+        )
+    );
+}
+
+#[tokio::test]
+async fn real_ip_is_switched_on_with_one_source_per_line() {
+    let (client, panel) = start(|_, _| ok(&Value::Null)).await;
+    let real_ip = RealIp::cloudflare(vec![
+        "173.245.48.0/20".to_owned(),
+        "2400:cb00::/32".to_owned(),
+    ]);
+    client.enable_real_ip(7, &real_ip).await.expect("real ip");
+    let requests = panel.requests.lock().expect("requests");
+    assert_eq!(
+        (requests[0].path.as_str(), &requests[0].body),
+        (
+            "POST /api/v2/websites/realip/config",
+            &json!({
+                "websiteID": 7, "open": true, "ipFrom": "173.245.48.0/20\n2400:cb00::/32",
+                "ipHeader": "CF-Connecting-IP", "ipOther": ""
+            })
+        )
+    );
 }

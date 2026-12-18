@@ -1,7 +1,10 @@
 use std::collections::HashSet;
 use std::fmt::{Arguments, Write as _};
 
-use super::{Certificate, CertificateState, DomainName, PanelAddress, ProxyTarget, domain_list};
+use super::{
+    Cdn, Certificate, CertificateChallenge, CertificateState, DomainName, PanelAddress,
+    ProxyTarget, domain_list,
+};
 use sha2::{Digest as _, Sha256};
 use time::OffsetDateTime;
 
@@ -66,6 +69,8 @@ pub struct InvalidInput {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreviewOutput {
     pub proxy: ProxyTarget,
+    /// 这批走不走 CDN(照输入回显)。
+    pub cdn: Cdn,
     pub domains: Vec<DomainPreview>,
     pub invalid: Vec<InvalidInput>,
     pub shared_certificates: Vec<SharedCertificatePreview>,
@@ -82,6 +87,11 @@ pub(crate) struct BatchRequest<'a> {
     pub existing_certificate: ExistingCertificate,
     pub environment: &'a PanelEnvironment,
     pub now: OffsetDateTime,
+    pub cdn: Cdn,
+    /// 这批申请证书的验证方式。`None`:要用的 DNS 账户还没建,哪条旧记录都不能重试。
+    pub challenge: Option<CertificateChallenge>,
+    /// 走 CDN 时额外记进指纹的内容。没走 CDN 为空:指纹和以前一模一样,已经打开的预览照样能提交。
+    pub cdn_snapshot: String,
 }
 
 /// 只读：查清面板现状，不改任何东西。
@@ -101,6 +111,12 @@ pub(crate) async fn build(
         request.environment.http_port,
         request.environment.https_port,
     );
+    if request.cdn != Cdn::None {
+        note(
+            &mut snapshot,
+            format_args!("cdn={}\n{}", request.cdn.as_str(), request.cdn_snapshot),
+        );
+    }
 
     let shared = panel_queries::shared_certificates(panel, &batch).await?;
     let mut shared_certificates = Vec::with_capacity(shared.len());
@@ -145,6 +161,7 @@ pub(crate) async fn build(
                 request.existing_certificate,
                 request.now,
                 request.environment.acme_account_id,
+                request.challenge,
             ),
             shares_certificate_with: partners(&shared, domain),
         });
@@ -152,6 +169,7 @@ pub(crate) async fn build(
 
     Ok(PreviewOutput {
         proxy: request.proxy.clone(),
+        cdn: request.cdn,
         domains,
         invalid: invalid
             .into_iter()
@@ -187,12 +205,13 @@ fn note(snapshot: &mut String, line: Arguments<'_>) {
     }
 }
 
-/// 与执行时的优先级一致：正在申请的 > 可用的 > 现在这个 ACME 账户下没签下来的。
+/// 与执行时的优先级一致：正在申请的 > 可用的 > 现在这个 ACME 账户、这种验证方式下没签下来的。
 fn certificate_change(
     certificates: &[Certificate],
     existing: ExistingCertificate,
     now: OffsetDateTime,
     acme_account_id: i64,
+    challenge: Option<CertificateChallenge>,
 ) -> CertificateChange {
     let has = |state| {
         certificates
@@ -209,6 +228,7 @@ fn certificate_change(
     } else if certificates.iter().any(|certificate| {
         certificate.state(now) == CertificateState::Broken
             && certificate.acme_account_id == acme_account_id
+            && Some(certificate.challenge) == challenge
     }) {
         CertificateChange::Retry
     } else {

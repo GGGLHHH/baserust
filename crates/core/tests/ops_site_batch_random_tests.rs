@@ -22,10 +22,12 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use baserust_core::features::ops::{
-    BatchLimits, BatchPlan, BatchProgress, CertificateStatus, DomainOutcome, ExistingCertificate,
-    PanelEnvironment, SiteBatchRunner,
+    BatchLimits, BatchPlan, BatchProgress, CdnPlan, CertificateStatus, DomainOutcome,
+    ExistingCertificate, PanelEnvironment, SiteBatchRunner,
 };
-use fake_panel::{CertPlan, Creation, FakePacer, FakePanel, FakeProbe, RemovalFault, State};
+use fake_panel::{
+    CertPlan, Creation, FakeCloudflare, FakePacer, FakePanel, FakeProbe, RemovalFault, State,
+};
 
 const SEEDS: Range<u64> = 0..5000;
 const POOL: [&str; 8] = [
@@ -279,6 +281,7 @@ async fn run(
     let runner = SiteBatchRunner::new(
         runner_panel,
         Arc::new(FakeProbe::default()),
+        Arc::new(FakeCloudflare::default()),
         pacer,
         BatchLimits {
             concurrency: 1 + random.below(6),
@@ -303,6 +306,7 @@ async fn run(
             acme_account_email: String::new(),
             site_group_id: 1,
         },
+        cdn: CdnPlan::None,
     };
     runner.run(&plan, &Ignore).await
 }

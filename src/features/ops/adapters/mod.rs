@@ -3,6 +3,7 @@
 pub mod aes_gcm_secret_cipher;
 mod certificate_verifier;
 pub mod channel_site_batch_launcher;
+pub mod cloudflare_client;
 pub mod http;
 pub mod one_panel_client;
 pub mod one_panel_factory;

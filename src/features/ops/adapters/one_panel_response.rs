@@ -1,5 +1,6 @@
 use crate::features::ops::{
-    AcmeAccount, Certificate, CertificateStatus, PanelSite, SiteDomain, SiteGroup, panel_time,
+    AcmeAccount, Certificate, CertificateChallenge, CertificateStatus, DnsAccount, PanelSite,
+    SiteDomain, SiteGroup, panel_time,
 };
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
@@ -161,6 +162,10 @@ pub(crate) struct CertificateItem {
     pem: String,
     #[serde(default, deserialize_with = "null_as_default")]
     acme_account_id: i64,
+    #[serde(default, deserialize_with = "null_as_default")]
+    provider: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    dns_account_id: i64,
 }
 
 impl CertificateItem {
@@ -182,6 +187,34 @@ impl From<CertificateItem> for Certificate {
             updated_at: item.updated_at,
             pem: item.pem,
             acme_account_id: item.acme_account_id,
+            challenge: match item.provider.as_str() {
+                "http" => CertificateChallenge::Http,
+                "dnsAccount" => CertificateChallenge::Dns {
+                    dns_account_id: item.dns_account_id,
+                },
+                _ => CertificateChallenge::Other,
+            },
+        }
+    }
+}
+
+/// 面板的 DNS 账户。授权信息(Token 等)不声明,不读进来。
+#[derive(Deserialize)]
+pub(crate) struct DnsAccountItem {
+    #[serde(default)]
+    id: i64,
+    #[serde(default, deserialize_with = "null_as_default")]
+    name: String,
+    #[serde(default, rename = "type", deserialize_with = "null_as_default")]
+    kind: String,
+}
+
+impl From<DnsAccountItem> for DnsAccount {
+    fn from(item: DnsAccountItem) -> Self {
+        Self {
+            id: item.id,
+            name: item.name,
+            kind: item.kind,
         }
     }
 }

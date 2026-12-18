@@ -19,12 +19,12 @@ mod fake_panel;
 use std::sync::Arc;
 
 use baserust_core::features::ops::{
-    AcmeAccount, Actor, ApiKeyState, InMemoryPanelSettingsRepository, OpsError, PanelAccess,
-    PanelApiKey, PanelError, PanelSettingsService, PanelSettingsUseCase as _, SystemClock,
-    UpdatePanelSettingsInput,
+    AcmeAccount, Actor, ApiKeyState, CLOUDFLARE_DNS_ACCOUNT, CloudflareCheck, CloudflareToken,
+    DnsAccount, InMemoryPanelSettingsRepository, OpsError, PanelAccess, PanelApiKey, PanelError,
+    PanelSettingsService, PanelSettingsUseCase as _, SystemClock, UpdatePanelSettingsInput,
 };
 use fake_access::{FakeCipher, FakeFactory};
-use fake_panel::FakePanel;
+use fake_panel::{FakeCloudflare, FakePanel};
 use uuid::Uuid;
 
 struct Setup {
@@ -43,6 +43,7 @@ fn setup(master_key: Option<u8>) -> Setup {
         Arc::new(InMemoryPanelSettingsRepository::default()),
         access_cipher,
         access_factory,
+        Arc::new(FakeCloudflare::default()),
     );
     Setup {
         service: PanelSettingsService::new(access, Arc::new(SystemClock)),
@@ -56,6 +57,7 @@ fn input(api_key: Option<&str>) -> UpdatePanelSettingsInput {
         address: "http://127.0.0.1:27086/entrance".to_owned(),
         trusted_certificate: String::new(),
         api_key: api_key.map(|key| PanelApiKey::new(key.to_owned())),
+        cloudflare_token: None,
         https_check_host: String::new(),
         acme_account_email: String::new(),
         allowed_proxies: vec!["127.0.0.1:8868".to_owned()],
@@ -215,7 +217,12 @@ async fn the_connection_test_says_what_the_panel_is_missing() {
         .update_settings(input(Some("key")))
         .await
         .expect("save");
-    let environment = setup.service.test_connection().await.expect("connect");
+    let environment = setup
+        .service
+        .test_connection()
+        .await
+        .expect("connect")
+        .environment;
     assert_eq!(environment.acme_account_email, "acme@1paneldev.com");
     assert_eq!(environment.site_group_id, 7);
 
@@ -344,7 +351,12 @@ async fn a_named_acme_account_is_the_one_that_is_used() {
     };
     let output = save("  lab@x.com ").await.expect("saved");
     assert_eq!(output.acme_account_email, "lab@x.com");
-    let environment = setup.service.test_connection().await.expect("connected");
+    let environment = setup
+        .service
+        .test_connection()
+        .await
+        .expect("connected")
+        .environment;
     assert_eq!(environment.acme_account_id, 42);
 
     save("gone@x.com").await.expect("saved");
@@ -354,6 +366,146 @@ async fn a_named_acme_account_is_the_one_that_is_used() {
     ));
 
     save("").await.expect("saved");
-    let default = setup.service.test_connection().await.expect("connected");
+    let default = setup
+        .service
+        .test_connection()
+        .await
+        .expect("connected")
+        .environment;
     assert_ne!(default.acme_account_id, 42);
+}
+
+// ---- Cloudflare API Token
+
+fn with_cloudflare(api_key: Option<&str>, token: &str) -> UpdatePanelSettingsInput {
+    UpdatePanelSettingsInput {
+        cloudflare_token: Some(CloudflareToken::new(token.to_owned())),
+        ..input(api_key)
+    }
+}
+
+#[tokio::test]
+async fn the_cloudflare_token_is_stored_encrypted_and_only_its_state_is_shown() {
+    let setup = setup(Some(1));
+    let output = setup
+        .service
+        .update_settings(input(Some("key")))
+        .await
+        .expect("save");
+    assert_eq!(output.cloudflare_token_state, ApiKeyState::Missing);
+    let output = setup
+        .service
+        .update_settings(with_cloudflare(Some("key"), "cf-token"))
+        .await
+        .expect("save");
+    assert_eq!(output.cloudflare_token_state, ApiKeyState::Set);
+    assert!(!format!("{output:?}").contains("cf-token"));
+
+    // 留空 = 沿用。
+    let output = setup
+        .service
+        .update_settings(input(None))
+        .await
+        .expect("save again");
+    assert_eq!(output.cloudflare_token_state, ApiKeyState::Set);
+
+    *setup.cipher.master_key.lock().expect("master key") = Some(2);
+    let output = setup.service.get_settings().await.expect("settings");
+    assert_eq!(output.cloudflare_token_state, ApiKeyState::Unreadable);
+}
+
+#[tokio::test]
+async fn without_a_master_key_the_cloudflare_token_is_refused() {
+    let setup = setup(None);
+    assert_eq!(
+        setup
+            .service
+            .update_settings(with_cloudflare(None, "cf-token"))
+            .await,
+        Err(OpsError::MasterKeyMissing)
+    );
+}
+
+#[tokio::test]
+async fn the_connection_test_checks_a_saved_cloudflare_token() {
+    let setup = setup(Some(1));
+    setup
+        .service
+        .update_settings(input(Some("key")))
+        .await
+        .expect("save");
+    let report = setup.service.test_connection().await.expect("connect");
+    assert_eq!(report.cloudflare, CloudflareCheck::NotConfigured);
+
+    setup
+        .service
+        .update_settings(with_cloudflare(None, "cf-token"))
+        .await
+        .expect("save");
+    let report = setup.service.test_connection().await.expect("connect");
+    assert_eq!(report.cloudflare, CloudflareCheck::Verified);
+
+    setup
+        .service
+        .update_settings(with_cloudflare(None, "revoked"))
+        .await
+        .expect("save");
+    assert!(matches!(
+        setup.service.test_connection().await,
+        Err(OpsError::Cloudflare(reason)) if reason.contains("Invalid API Token")
+    ));
+}
+
+#[tokio::test]
+async fn saving_a_new_cloudflare_token_updates_the_panels_dns_account() {
+    let setup = setup(Some(1));
+    setup
+        .service
+        .update_settings(input(Some("key")))
+        .await
+        .expect("save");
+    {
+        let mut state = setup.factory.panel.state();
+        state.dns_accounts.push(DnsAccount {
+            id: 77,
+            name: CLOUDFLARE_DNS_ACCOUNT.to_owned(),
+            kind: "CloudFlare".to_owned(),
+        });
+        state.dns_tokens.insert(77, "old-token".to_owned());
+    }
+    setup
+        .service
+        .update_settings(with_cloudflare(None, "new-token"))
+        .await
+        .expect("save");
+    // 面板续期证书用的是账户里存的 Token:换了就要跟着换,不能等下一批。
+    assert_eq!(
+        setup
+            .factory
+            .panel
+            .state()
+            .dns_tokens
+            .get(&77)
+            .map(String::as_str),
+        Some("new-token")
+    );
+}
+
+#[tokio::test]
+async fn saving_a_cloudflare_token_creates_no_account_and_does_not_need_the_panel() {
+    let setup = setup(Some(1));
+    setup
+        .service
+        .update_settings(with_cloudflare(Some("key"), "cf-token"))
+        .await
+        .expect("save");
+    assert!(setup.factory.panel.state().dns_accounts.is_empty());
+
+    setup.factory.panel.state().is_dead = true;
+    let output = setup
+        .service
+        .update_settings(with_cloudflare(None, "another-token"))
+        .await
+        .expect("a panel that is down does not stop saving");
+    assert_eq!(output.cloudflare_token_state, ApiKeyState::Set);
 }
