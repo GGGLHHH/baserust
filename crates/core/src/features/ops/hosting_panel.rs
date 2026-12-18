@@ -1,4 +1,7 @@
-use super::{AcmeAccount, Certificate, DomainName, PanelSite, ProxyTarget, SiteDomain};
+use super::{
+    AcmeAccount, Certificate, CertificateChallenge, CloudflareToken, DnsAccount, DomainName,
+    PanelSite, ProxyTarget, RealIp, SiteDomain,
+};
 use async_trait::async_trait;
 
 use super::PanelError;
@@ -72,6 +75,7 @@ pub trait HostingPanel: Send + Sync {
         &self,
         domain: &DomainName,
         acme_account_id: i64,
+        challenge: CertificateChallenge,
     ) -> Result<i64, PanelError>;
 
     /// 在原记录上重新申请。
@@ -79,4 +83,24 @@ pub trait HostingPanel: Send + Sync {
 
     /// 被网站使用中的证书面板不让删。
     async fn delete_certificate(&self, id: i64) -> Result<(), PanelError>;
+
+    /// 面板里的 DNS 账户(不含授权信息)。
+    async fn dns_accounts(&self) -> Result<Vec<DnsAccount>, PanelError>;
+
+    async fn create_cloudflare_dns_account(
+        &self,
+        name: &str,
+        token: &CloudflareToken,
+    ) -> Result<(), PanelError>;
+
+    /// 名字照旧,授权换成这个 Token。
+    async fn update_cloudflare_dns_account(
+        &self,
+        id: i64,
+        name: &str,
+        token: &CloudflareToken,
+    ) -> Result<(), PanelError>;
+
+    /// 打开网站的「获取真实 IP」:只信任这些来源给的这个请求头。
+    async fn enable_real_ip(&self, site_id: i64, real_ip: &RealIp) -> Result<(), PanelError>;
 }

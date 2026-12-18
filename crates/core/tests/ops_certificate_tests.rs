@@ -3,6 +3,7 @@
 #![expect(clippy::expect_used, reason = "测试代码：取不到值就该让测试失败")]
 
 use baserust_core::features::ops::{
+    CertificateChallenge,
     Certificate, CertificateState, CertificateStatus, DomainName, panel_time,
 };
 use time::OffsetDateTime;
@@ -23,6 +24,7 @@ fn certificate(primary: &str, others: &str, status: CertificateStatus) -> Certif
         updated_at: String::new(),
         pem: String::new(),
         acme_account_id: 1,
+        challenge: CertificateChallenge::Http,
     }
 }
 

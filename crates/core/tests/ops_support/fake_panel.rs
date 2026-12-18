@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use baserust_core::features::ops::{
-    AcmeAccount, BatchPacer, Certificate, CertificateStatus, DomainName, HostingPanel, HttpsProbe,
-    NewProxySite, OpenRestyState, PanelError, PanelSite, Pause, ProbeError, SiteDomain, SiteGroup,
-    SiteHttps,
+    AcmeAccount, BatchPacer, Certificate, CertificateChallenge, CertificateStatus, CloudflareToken,
+    DnsAccount, DomainName, HostingPanel, HttpsProbe, NewProxySite, OpenRestyState, PanelError,
+    PanelSite, Pause, ProbeError, RealIp, SiteDomain, SiteGroup, SiteHttps,
 };
 use time::macros::datetime;
 use time::{Duration as TimeDuration, OffsetDateTime};
@@ -133,6 +133,13 @@ pub(crate) struct State {
     pub(crate) max_site_concurrency: usize,
     pub(crate) open_resty: Option<OpenRestyState>,
     pub(crate) accounts: Vec<AcmeAccount>,
+    pub(crate) dns_accounts: Vec<DnsAccount>,
+    /// 每个 DNS 账户存着的 Token 明文(只有假面板看得到)。
+    pub(crate) dns_tokens: BTreeMap<i64, String>,
+    /// 各网站的「获取真实 IP」设置。
+    pub(crate) real_ip: BTreeMap<i64, RealIp>,
+    /// 开真实 IP 时面板明确拒绝。
+    pub(crate) real_ip_error: Option<String>,
     active_site_calls: usize,
     last_id: i64,
     stamp: u32,
@@ -307,6 +314,7 @@ impl FakePanel {
                 updated_at,
                 pem: format!("PEM-{primary}"),
                 acme_account_id: 1,
+                challenge: CertificateChallenge::Http,
             },
             polls_left: 2,
             plan: CertPlan::Ok,
@@ -610,6 +618,7 @@ impl HostingPanel for FakePanel {
         &self,
         domain: &DomainName,
         acme_account_id: i64,
+        challenge: CertificateChallenge,
     ) -> Result<i64, PanelError> {
         let mut state = self.state();
         state.check_connection(domain.as_str())?;
@@ -632,6 +641,7 @@ impl HostingPanel for FakePanel {
                 updated_at,
                 pem: String::new(),
                 acme_account_id,
+                challenge,
             },
             polls_left: 0,
             plan: CertPlan::Ok,
@@ -668,6 +678,64 @@ impl HostingPanel for FakePanel {
             return Err(rejected("ErrSSLCannotDelete"));
         }
         state.certs.retain(|cert| cert.record.id != id);
+        Ok(())
+    }
+
+    async fn dns_accounts(&self) -> Result<Vec<DnsAccount>, PanelError> {
+        let state = self.state();
+        state.check_connection("")?;
+        Ok(state.dns_accounts.clone())
+    }
+
+    async fn create_cloudflare_dns_account(
+        &self,
+        name: &str,
+        token: &CloudflareToken,
+    ) -> Result<(), PanelError> {
+        let mut state = self.state();
+        state.check_connection("")?;
+        state.writes += 1;
+        let id = state.new_id();
+        state.dns_accounts.push(DnsAccount {
+            id,
+            name: name.to_owned(),
+            kind: "CloudFlare".to_owned(),
+        });
+        state.dns_tokens.insert(id, token.expose().to_owned());
+        Ok(())
+    }
+
+    async fn update_cloudflare_dns_account(
+        &self,
+        id: i64,
+        name: &str,
+        token: &CloudflareToken,
+    ) -> Result<(), PanelError> {
+        let mut state = self.state();
+        state.check_connection("")?;
+        state.writes += 1;
+        let account = state
+            .dns_accounts
+            .iter_mut()
+            .find(|account| account.id == id)
+            .ok_or_else(|| rejected("record not found"))?;
+        name.clone_into(&mut account.name);
+        "CloudFlare".clone_into(&mut account.kind);
+        state.dns_tokens.insert(id, token.expose().to_owned());
+        Ok(())
+    }
+
+    async fn enable_real_ip(&self, site_id: i64, real_ip: &RealIp) -> Result<(), PanelError> {
+        let mut state = self.state();
+        state.check_connection("")?;
+        state.writes += 1;
+        if let Some(message) = &state.real_ip_error {
+            return Err(rejected(message));
+        }
+        if !state.sites.iter().any(|entry| entry.site.id == site_id) {
+            return Err(rejected("record not found"));
+        }
+        state.real_ip.insert(site_id, real_ip.clone());
         Ok(())
     }
 }

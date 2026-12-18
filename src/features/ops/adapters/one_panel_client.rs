@@ -4,8 +4,9 @@ use std::time::Duration;
 use std::{fmt, io};
 
 use crate::features::ops::{
-    AcmeAccount, Certificate, DomainName, HostingPanel, NewProxySite, OpenRestyState, PanelApiKey,
-    PanelConnection, PanelError, PanelSite, SiteDomain, SiteGroup, SiteHttps,
+    AcmeAccount, Certificate, CertificateChallenge, CloudflareToken, DnsAccount, DomainName,
+    HostingPanel, NewProxySite, OpenRestyState, PanelApiKey, PanelConnection, PanelError, PanelSite,
+    RealIp, SiteDomain, SiteGroup, SiteHttps,
 };
 use async_trait::async_trait;
 use aws_lc_rs::hmac;
@@ -18,7 +19,8 @@ use uuid::Uuid;
 
 use super::certificate_verifier::{CertificateVerifier, ExpectedCertificate};
 use super::one_panel_response::{
-    AcmeAccountItem, AppInstallCheck, CertificateItem, CreatedItem, Envelope, GroupItem, PageData,
+    AcmeAccountItem, AppInstallCheck, CertificateItem, CreatedItem, DnsAccountItem, Envelope,
+    GroupItem, PageData,
     SiteDetail, SiteDomainItem, SiteHttpsDetail, SiteItem,
 };
 
@@ -28,6 +30,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const PAGE_SIZE: usize = 100;
 const MAX_PAGES: usize = 1000;
 const SUCCESS: i64 = 200;
+/// 面板里 Cloudflare 这类 DNS 账户的类型名。
+const CLOUDFLARE_DNS_TYPE: &str = "CloudFlare";
 
 /// 1Panel v2 的接口客户端（在 v2.5.1 上验证过）。
 ///
@@ -377,16 +381,26 @@ impl HostingPanel for OnePanelClient {
         &self,
         domain: &DomainName,
         acme_account_id: i64,
+        challenge: CertificateChallenge,
     ) -> Result<i64, PanelError> {
+        let (provider, dns_account_id) = match challenge {
+            CertificateChallenge::Http => ("http", 0),
+            CertificateChallenge::Dns { dns_account_id } => ("dnsAccount", dns_account_id),
+            CertificateChallenge::Other => {
+                return Err(PanelError::Rejected(
+                    "批量建站只用 HTTP 或 DNS 验证申请证书".to_owned(),
+                ));
+            }
+        };
         let created: CreatedItem = self
             .post(
                 "/websites/ssl",
                 &json!({
                     "primaryDomain": domain.as_str(),
                     "otherDomains": "",
-                    "provider": "http",
+                    "provider": provider,
                     "acmeAccountId": acme_account_id,
-                    "dnsAccountId": 0,
+                    "dnsAccountId": dns_account_id,
                     "autoRenew": true,
                     "keyType": "P256",
                     "apply": true,
@@ -418,5 +432,60 @@ impl HostingPanel for OnePanelClient {
 
     async fn delete_certificate(&self, id: i64) -> Result<(), PanelError> {
         self.send("/websites/ssl/del", &json!({"ids": [id]})).await
+    }
+
+    async fn dns_accounts(&self) -> Result<Vec<DnsAccount>, PanelError> {
+        let accounts: Vec<DnsAccountItem> =
+            self.search_all("/websites/dns/search", json!({})).await?;
+        Ok(into_all(accounts))
+    }
+
+    async fn create_cloudflare_dns_account(
+        &self,
+        name: &str,
+        token: &CloudflareToken,
+    ) -> Result<(), PanelError> {
+        self.send(
+            "/websites/dns",
+            &json!({
+                "name": name,
+                "type": CLOUDFLARE_DNS_TYPE,
+                "authorization": {"apiKey": token.expose()},
+            }),
+        )
+        .await
+    }
+
+    async fn update_cloudflare_dns_account(
+        &self,
+        id: i64,
+        name: &str,
+        token: &CloudflareToken,
+    ) -> Result<(), PanelError> {
+        self.send(
+            "/websites/dns/update",
+            &json!({
+                "id": id,
+                "name": name,
+                "type": CLOUDFLARE_DNS_TYPE,
+                "authorization": {"apiKey": token.expose()},
+            }),
+        )
+        .await
+    }
+
+    async fn enable_real_ip(&self, site_id: i64, real_ip: &RealIp) -> Result<(), PanelError> {
+        // 面板按换行拆来源;请求头是它内置可选的那几个之一(CF-Connecting-IP 在内),不用 "other"。
+        self.send(
+            "/websites/realip/config",
+            &json!({
+                "websiteID": site_id,
+                "open": true,
+                "ipFrom": real_ip.trusted_sources.join("\n"),
+                "ipHeader": real_ip.header,
+                "ipOther": "",
+            }),
+        )
+        .await
     }
 }

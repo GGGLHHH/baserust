@@ -4,7 +4,7 @@ use std::fmt::Debug;
 use std::str::FromStr;
 
 use baserust_core::features::ops::{
-    BatchStep, CertificateOutcome, CertificateStatus, DomainName, DomainOutcome, DomainStatus,
+    BatchStep, Cdn, CdnOutcome, CertificateOutcome, CertificateStatus, DomainName, DomainOutcome, DomainStatus,
     HttpsOutcome, PanelSite, ProxyTarget, SiteOutcome, UnknownText,
 };
 
@@ -147,4 +147,16 @@ fn names_shown_to_people_fall_back_sensibly() {
     assert_eq!(site("").label(), "directory");
     let proxy: ProxyTarget = "127.0.0.1:80".parse().expect("proxy");
     assert_eq!(proxy.to_string(), "http://127.0.0.1:80");
+}
+
+#[test]
+fn cdn_choices_read_back_as_themselves() {
+    round_trip(&[(Cdn::None, "none"), (Cdn::Cloudflare, "cloudflare")], Cdn::as_str);
+    round_trip(
+        &[
+            (CdnOutcome::Active, "active"),
+            (CdnOutcome::Unverified, "unverified"),
+        ],
+        CdnOutcome::as_str,
+    );
 }

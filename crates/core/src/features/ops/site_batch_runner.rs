@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::{
-    BatchStep, Certificate, CertificateOutcome, CertificateState, CertificateStatus, DomainName,
+    BatchStep, Certificate, CertificateChallenge, CertificateOutcome, CertificateState, CertificateStatus, DomainName,
     DomainOutcome, DomainStatus, HttpsOutcome, PanelSite, SiteOutcome,
 };
 use futures_util::future::BoxFuture;
@@ -394,7 +394,11 @@ impl Run<'_> {
     ) -> Result<i64, PanelError> {
         let reply = self
             .panel
-            .request_certificate(domain, self.plan.environment.acme_account_id)
+            .request_certificate(
+                domain,
+                self.plan.environment.acme_account_id,
+                CertificateChallenge::Http,
+            )
             .await;
         let Err(error) = reply else {
             return reply;
