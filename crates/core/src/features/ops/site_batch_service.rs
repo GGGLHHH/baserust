@@ -13,7 +13,7 @@ use uuid::Uuid;
 use super::batch_lease::{BatchLease, LeasedPacer};
 use super::batch_preview::{self, BatchRequest};
 use super::{
-    BatchLimits, BatchOwnership, BatchPacer, BatchPlan, BatchProgress, BatchStatus,
+    BatchLimits, BatchOwnership, BatchPacer, BatchPlan, BatchProgress, BatchStatus, CdnPlan,
     ExistingCertificate, ListSiteBatchesInput, OpsError, PanelAccess, PanelEnvironment,
     PanelHandles, PreviewOutput, PreviewSiteBatchInput, SiteBatch, SiteBatchLauncher,
     SiteBatchRepository, SiteBatchRunner, SiteBatchUseCase, SubmitSiteBatchInput,
@@ -120,6 +120,7 @@ impl SiteBatchService {
         let runner = SiteBatchRunner::new(
             handles.panel,
             handles.probe,
+            self.access.cloudflare(),
             Arc::clone(&pacer),
             self.limits,
         );
@@ -272,6 +273,7 @@ impl SiteBatchUseCase for SiteBatchService {
                 proxy: prepared.proxy,
                 existing_certificate: prepared.existing_certificate,
                 environment: prepared.environment,
+                cdn: CdnPlan::None,
             },
             handles: prepared.handles,
         });

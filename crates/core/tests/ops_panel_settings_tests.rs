@@ -24,7 +24,7 @@ use baserust_core::features::ops::{
     UpdatePanelSettingsInput,
 };
 use fake_access::{FakeCipher, FakeFactory};
-use fake_panel::FakePanel;
+use fake_panel::{FakeCloudflare, FakePanel};
 use uuid::Uuid;
 
 struct Setup {
@@ -43,6 +43,7 @@ fn setup(master_key: Option<u8>) -> Setup {
         Arc::new(InMemoryPanelSettingsRepository::default()),
         access_cipher,
         access_factory,
+        Arc::new(FakeCloudflare::default()),
     );
     Setup {
         service: PanelSettingsService::new(access, Arc::new(SystemClock)),

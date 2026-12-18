@@ -60,7 +60,7 @@ mod unknown_text;
 pub use acme_account::AcmeAccount;
 pub use batch_lease::BatchOwnership;
 pub use batch_pacer::{BatchPacer, Pause};
-pub use batch_plan::{BatchLimits, BatchPlan, ExistingCertificate};
+pub use batch_plan::{BatchLimits, BatchPlan, CdnPlan, ExistingCertificate};
 pub use batch_preview::{
     CertificateChange, DomainPreview, InvalidInput, PreviewOutput, SharedCertificatePreview,
     SiteChange, SitePreview,

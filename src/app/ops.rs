@@ -17,10 +17,11 @@ use tokio::sync::{Mutex, watch};
 use tokio::time;
 
 use crate::features::ops::{
-    AesGcmSecretCipher, BatchLimits, ChannelSiteBatchLauncher, InMemoryPanelSettingsRepository,
-    InMemorySiteBatchRepository, OnePanelFactory, PanelAccess, PanelSettingsRepository,
-    PanelSettingsService, PgPanelSettingsRepo, PgSiteBatchRepo, SiteBatchJob, SiteBatchRepository,
-    SiteBatchService, SystemClock, TokioBatchPacer, UuidGenerator,
+    AesGcmSecretCipher, BatchLimits, ChannelSiteBatchLauncher, CloudflareClient,
+    InMemoryPanelSettingsRepository, InMemorySiteBatchRepository, OnePanelFactory, PanelAccess,
+    PanelSettingsRepository, PanelSettingsService, PgPanelSettingsRepo, PgSiteBatchRepo,
+    SiteBatchJob, SiteBatchRepository, SiteBatchService, SystemClock, TokioBatchPacer,
+    UuidGenerator,
 };
 use crate::infra::config::Config;
 
@@ -90,7 +91,14 @@ impl OpsServices {
     ) -> (Self, OpsWorker) {
         let cipher = AesGcmSecretCipher::try_new(master_key)
             .expect("32 字节的主密钥一定能建出 AES-256-GCM 密钥");
-        let access = PanelAccess::new(settings, Arc::new(cipher), Arc::new(OnePanelFactory));
+        let cloudflare = CloudflareClient::try_default()
+            .expect("HTTP 客户端只在 TLS 后端初始化失败时建不出来,那样整个进程都发不了 HTTPS 请求");
+        let access = PanelAccess::new(
+            settings,
+            Arc::new(cipher),
+            Arc::new(OnePanelFactory),
+            Arc::new(cloudflare),
+        );
         let panel_settings = Arc::new(PanelSettingsService::new(
             access.clone(),
             Arc::new(SystemClock),

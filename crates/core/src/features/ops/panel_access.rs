@@ -5,8 +5,8 @@ use std::sync::Arc;
 use super::{CertificateFingerprint, PanelAddress};
 
 use super::{
-    CipherError, HostingPanelFactory, OpsError, PanelConnection, PanelHandles, PanelSettings,
-    PanelSettingsRepository, SecretCipher,
+    CipherError, Cloudflare, HostingPanelFactory, OpsError, PanelConnection, PanelHandles,
+    PanelSettings, PanelSettingsRepository, SecretCipher,
 };
 
 /// 从「存着的设置」到「能用的面板」这一段，设置与建站两个用例共用。
@@ -15,6 +15,7 @@ pub struct PanelAccess {
     repository: Arc<dyn PanelSettingsRepository>,
     cipher: Arc<dyn SecretCipher>,
     factory: Arc<dyn HostingPanelFactory>,
+    cloudflare: Arc<dyn Cloudflare>,
 }
 
 impl Debug for PanelAccess {
@@ -29,12 +30,18 @@ impl PanelAccess {
         repository: Arc<dyn PanelSettingsRepository>,
         cipher: Arc<dyn SecretCipher>,
         factory: Arc<dyn HostingPanelFactory>,
+        cloudflare: Arc<dyn Cloudflare>,
     ) -> Self {
         Self {
             repository,
             cipher,
             factory,
+            cloudflare,
         }
+    }
+
+    pub(crate) fn cloudflare(&self) -> Arc<dyn Cloudflare> {
+        Arc::clone(&self.cloudflare)
     }
 
     pub(crate) fn repository(&self) -> &dyn PanelSettingsRepository {

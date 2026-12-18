@@ -12,7 +12,10 @@ fn a_cloudflare_token_never_shows_up_in_debug_output() {
 
 #[test]
 fn cloudflare_real_ip_trusts_the_given_ranges_and_reads_the_cloudflare_header() {
-    let real_ip = RealIp::cloudflare(vec!["173.245.48.0/20".to_owned(), "2400:cb00::/32".to_owned()]);
+    let real_ip = RealIp::cloudflare(vec![
+        "173.245.48.0/20".to_owned(),
+        "2400:cb00::/32".to_owned(),
+    ]);
     assert_eq!(real_ip.header, "CF-Connecting-IP");
     assert_eq!(
         real_ip.trusted_sources,

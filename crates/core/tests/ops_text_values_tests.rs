@@ -4,8 +4,8 @@ use std::fmt::Debug;
 use std::str::FromStr;
 
 use baserust_core::features::ops::{
-    BatchStep, Cdn, CdnOutcome, CertificateOutcome, CertificateStatus, DomainName, DomainOutcome, DomainStatus,
-    HttpsOutcome, PanelSite, ProxyTarget, SiteOutcome, UnknownText,
+    BatchStep, Cdn, CdnOutcome, CertificateOutcome, CertificateStatus, DomainName, DomainOutcome,
+    DomainStatus, HttpsOutcome, PanelSite, ProxyTarget, SiteOutcome, UnknownText,
 };
 
 fn round_trip<T>(values: &[(T, &str)], as_str: impl Fn(T) -> &'static str)
@@ -151,7 +151,10 @@ fn names_shown_to_people_fall_back_sensibly() {
 
 #[test]
 fn cdn_choices_read_back_as_themselves() {
-    round_trip(&[(Cdn::None, "none"), (Cdn::Cloudflare, "cloudflare")], Cdn::as_str);
+    round_trip(
+        &[(Cdn::None, "none"), (Cdn::Cloudflare, "cloudflare")],
+        Cdn::as_str,
+    );
     round_trip(
         &[
             (CdnOutcome::Active, "active"),

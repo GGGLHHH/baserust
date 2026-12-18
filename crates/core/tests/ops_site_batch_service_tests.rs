@@ -29,7 +29,7 @@ use baserust_core::features::ops::{
     UpdatePanelSettingsInput, UuidGenerator,
 };
 use fake_access::{FakeCipher, FakeFactory};
-use fake_panel::{CertPlan, FakePacer, FakePanel, NOW};
+use fake_panel::{CertPlan, FakeCloudflare, FakePacer, FakePanel, NOW};
 use time::{Duration, OffsetDateTime};
 use tokio::task;
 use uuid::Uuid;
@@ -87,6 +87,7 @@ async fn setup_with(launcher: HeldJobs) -> Setup {
         Arc::new(InMemoryPanelSettingsRepository::default()),
         Arc::new(FakeCipher::new(Some(1))),
         Arc::new(FakeFactory::new(&panel)),
+        Arc::new(FakeCloudflare::default()),
     );
     PanelSettingsService::new(access.clone(), Arc::new(SystemClock))
         .update_settings(UpdatePanelSettingsInput {

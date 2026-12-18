@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::{
-    BatchStep, Certificate, CertificateChallenge, CertificateOutcome, CertificateState, CertificateStatus, DomainName,
-    DomainOutcome, DomainStatus, HttpsOutcome, PanelSite, SiteOutcome,
+    BatchStep, CdnOutcome, Certificate, CertificateOutcome, CertificateState, CertificateStatus,
+    DomainName, DomainOutcome, DomainStatus, HttpsOutcome, PanelSite, SiteOutcome,
 };
 use futures_util::future::BoxFuture;
 use futures_util::lock::Mutex;
@@ -14,8 +14,8 @@ use futures_util::{FutureExt as _, StreamExt as _, stream};
 
 use super::panel_queries::{self, Holder};
 use super::{
-    BatchLimits, BatchPacer, BatchPlan, BatchProgress, ExistingCertificate, HostingPanel,
-    HttpsProbe, NewProxySite, PanelError, Pause, ProbeError,
+    BatchLimits, BatchPacer, BatchPlan, BatchProgress, CdnPlan, Cloudflare, ExistingCertificate,
+    HostingPanel, HttpsProbe, NewProxySite, PanelError, Pause, ProbeError,
 };
 
 /// 查网站有没有出现 / 消失的间隔上限。
@@ -28,6 +28,7 @@ const SITE_POLL_LIMIT: Duration = Duration::from_secs(1);
 pub struct SiteBatchRunner {
     panel: Arc<dyn HostingPanel>,
     probe: Arc<dyn HttpsProbe>,
+    cloudflare: Arc<dyn Cloudflare>,
     pacer: Arc<dyn BatchPacer>,
     limits: BatchLimits,
 }
@@ -45,12 +46,14 @@ impl SiteBatchRunner {
     pub fn new(
         panel: Arc<dyn HostingPanel>,
         probe: Arc<dyn HttpsProbe>,
+        cloudflare: Arc<dyn Cloudflare>,
         pacer: Arc<dyn BatchPacer>,
         limits: BatchLimits,
     ) -> Self {
         Self {
             panel,
             probe,
+            cloudflare,
             pacer,
             limits,
         }
@@ -61,6 +64,7 @@ impl SiteBatchRunner {
         let run = Run {
             panel: self.panel.as_ref(),
             probe: self.probe.as_ref(),
+            cloudflare: self.cloudflare.as_ref(),
             pacer: self.pacer.as_ref(),
             limits: &self.limits,
             plan,
@@ -173,6 +177,7 @@ struct Vacated {
 struct Run<'a> {
     panel: &'a dyn HostingPanel,
     probe: &'a dyn HttpsProbe,
+    cloudflare: &'a dyn Cloudflare,
     pacer: &'a dyn BatchPacer,
     limits: &'a BatchLimits,
     plan: &'a BatchPlan,
@@ -354,12 +359,13 @@ impl Run<'_> {
                 }
             };
         }
-        // 只重试现在这个 ACME 账户下的记录：重新申请沿用记录原来的账户，换账户（多半因为旧的失效了）
-        // 之后再重试旧记录只会一直失败。别的账户下的记录留到新证书签下来后清掉。
+        // 只重试现在这个 ACME 账户、这种验证方式下的记录：重新申请沿用记录原来的账户和验证方式，换了账户
+        //（多半因为旧的失效了）、或这批改走 CDN 之后，再重试旧记录只会一直失败。别的记录留到新证书签下来后清掉。
         let current_account = self.plan.environment.acme_account_id;
         let retriable = certificates.iter().rev().find(|certificate| {
             certificate.state(now) == CertificateState::Broken
                 && certificate.acme_account_id == current_account
+                && certificate.challenge == self.plan.cdn.challenge()
         });
         if let Some(broken) = retriable {
             self.report(outcome, "重新申请之前没签下来的证书").await;
@@ -397,7 +403,7 @@ impl Run<'_> {
             .request_certificate(
                 domain,
                 self.plan.environment.acme_account_id,
-                CertificateChallenge::Http,
+                self.plan.cdn.challenge(),
             )
             .await;
         let Err(error) = reply else {
@@ -541,6 +547,19 @@ impl Run<'_> {
             ));
         }
 
+        if let CdnPlan::Cloudflare { real_ip, .. } = &self.plan.cdn {
+            self.report(outcome, "开启真实 IP（只信任 Cloudflare 的节点）")
+                .await;
+            self.panel
+                .enable_real_ip(site.id, real_ip)
+                .await
+                .map_err(|error| {
+                    StepError::Failed(format!(
+                        "网站已建好，但没能开启真实 IP（{error}）；重跑这个域名会补上"
+                    ))
+                })?;
+        }
+
         outcome.step = Some(BatchStep::Https);
         self.report(outcome, "实测 HTTPS").await;
         let https = self.panel.site_https(site.id).await?;
@@ -557,6 +576,20 @@ impl Run<'_> {
             )
             .await?;
         outcome.https = Some(HttpsOutcome::Active);
+        if matches!(self.plan.cdn, CdnPlan::Cloudflare { .. }) {
+            self.report(outcome, "经 Cloudflare 实测").await;
+            match self.cloudflare.check_edge(&domain).await {
+                Ok(()) => outcome.cdn = Some(CdnOutcome::Active),
+                // 不算失败：域名可能还没在 Cloudflare 开代理，或者 DNS 还没生效。
+                Err(error) => {
+                    outcome.cdn = Some(CdnOutcome::Unverified);
+                    notes.push(format!(
+                        "经 Cloudflare 访问没通过（{error}）：域名还没在 Cloudflare 开代理、DNS 还没生效，\
+                         或 SSL 模式不是 Full (strict) 时会这样"
+                    ));
+                }
+            }
+        }
         Ok(notes.join("；"))
     }
 

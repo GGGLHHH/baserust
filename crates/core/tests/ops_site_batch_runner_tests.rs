@@ -18,11 +18,13 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use baserust_core::features::ops::{
-    BatchLimits, BatchPacer as _, BatchPlan, BatchProgress, BatchStep, CertificateOutcome,
-    CertificateStatus, DomainOutcome, DomainStatus, ExistingCertificate, HttpsOutcome,
-    PanelEnvironment, SiteBatchRunner, SiteOutcome,
+    BatchLimits, BatchPacer as _, BatchPlan, BatchProgress, BatchStep, CdnOutcome, CdnPlan,
+    CertificateChallenge, CertificateOutcome, CertificateStatus, DomainOutcome, DomainStatus,
+    ExistingCertificate, HttpsOutcome, PanelEnvironment, RealIp, SiteBatchRunner, SiteOutcome,
 };
-use fake_panel::{CertPlan, Creation, FakePacer, FakePanel, FakeProbe, RemovalFault};
+use fake_panel::{
+    CertPlan, Creation, FakeCloudflare, FakePacer, FakePanel, FakeProbe, RemovalFault,
+};
 
 const PROXY: &str = "http://127.0.0.1:3000";
 
@@ -44,6 +46,8 @@ struct Setup {
     existing: ExistingCertificate,
     concurrency: usize,
     probe: Arc<FakeProbe>,
+    cloudflare: Arc<FakeCloudflare>,
+    cdn: CdnPlan,
     pacer: Arc<FakePacer>,
     progress: Records,
 }
@@ -55,6 +59,8 @@ impl Setup {
             existing: ExistingCertificate::Replace,
             concurrency: 4,
             probe: Arc::default(),
+            cloudflare: Arc::default(),
+            cdn: CdnPlan::None,
             pacer: Arc::default(),
             progress: Records::default(),
         }
@@ -73,9 +79,11 @@ impl Setup {
         let panel = Arc::clone(panel);
         let probe = Arc::clone(&self.probe);
         let pacer = Arc::clone(&self.pacer);
+        let cloudflare = Arc::clone(&self.cloudflare);
         let runner = SiteBatchRunner::new(
             panel,
             probe,
+            cloudflare,
             pacer,
             BatchLimits {
                 concurrency: self.concurrency,
@@ -96,6 +104,7 @@ impl Setup {
                 acme_account_email: String::new(),
                 site_group_id: 7,
             },
+            cdn: self.cdn.clone(),
         };
         runner.run(&plan, progress).await
     }
@@ -1194,4 +1203,133 @@ async fn a_site_listing_that_never_works_is_given_up() {
             "{error:?}: {waited:?}"
         );
     }
+}
+
+// ---- 走 Cloudflare CDN 的批次
+
+const DNS_ACCOUNT: i64 = 900;
+
+fn through_cloudflare() -> Setup {
+    Setup {
+        cdn: CdnPlan::Cloudflare {
+            dns_account_id: DNS_ACCOUNT,
+            real_ip: RealIp::cloudflare(vec!["173.245.48.0/20".to_owned()]),
+        },
+        ..Setup::new()
+    }
+}
+
+#[tokio::test]
+async fn without_a_cdn_certificates_use_http_and_nothing_else_is_touched() {
+    let panel = panel();
+    let setup = Setup::new();
+    let results = setup.run(&panel, &["a.com"]).await;
+    assert_ok(&results);
+    assert_eq!(results[0].cdn, None);
+    let state = panel.state();
+    assert_eq!(state.certs[0].record.challenge, CertificateChallenge::Http);
+    assert!(state.real_ip.is_empty());
+    assert!(
+        setup
+            .cloudflare
+            .edge_checked
+            .lock()
+            .expect("edge")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn through_cloudflare_certificates_use_dns_validation_with_the_account() {
+    let panel = panel();
+    let results = through_cloudflare().run(&panel, &["a.com"]).await;
+    assert_ok(&results);
+    assert_eq!(
+        panel.state().certs[0].record.challenge,
+        CertificateChallenge::Dns {
+            dns_account_id: DNS_ACCOUNT
+        }
+    );
+}
+
+#[tokio::test]
+async fn through_cloudflare_a_failed_http_record_is_not_retried() {
+    let panel = panel();
+    panel.add_cert(&["a.com"], CertificateStatus::Failed);
+    let results = through_cloudflare().run(&panel, &["a.com"]).await;
+    assert_ok(&results);
+    let state = panel.state();
+    assert_eq!((state.requested, state.reapplied), (1, 0));
+}
+
+#[tokio::test]
+async fn through_cloudflare_a_failed_record_of_the_same_dns_account_is_retried() {
+    let panel = panel();
+    let id = panel.add_cert(&["a.com"], CertificateStatus::Failed);
+    panel.state().certs[0].record.challenge = CertificateChallenge::Dns {
+        dns_account_id: DNS_ACCOUNT,
+    };
+    let results = through_cloudflare().run(&panel, &["a.com"]).await;
+    assert_ok(&results);
+    let state = panel.state();
+    assert_eq!((state.requested, state.reapplied), (0, 1));
+    assert_eq!(state.certs[0].record.id, id);
+}
+
+#[tokio::test]
+async fn through_cloudflare_real_ip_is_switched_on_for_the_new_site() {
+    let panel = panel();
+    let results = through_cloudflare().run(&panel, &["a.com"]).await;
+    assert_ok(&results);
+    let state = panel.state();
+    let site = state.sites[0].site.id;
+    assert_eq!(
+        state.real_ip.get(&site),
+        Some(&RealIp::cloudflare(vec!["173.245.48.0/20".to_owned()]))
+    );
+}
+
+#[tokio::test]
+async fn through_cloudflare_a_site_without_real_ip_is_a_failure() {
+    let panel = panel();
+    panel.state().real_ip_error = Some("nginx -t failed".to_owned());
+    let results = through_cloudflare().run(&panel, &["a.com"]).await;
+    assert_eq!(results[0].status, DomainStatus::Failed);
+    assert!(
+        results[0].note.starts_with("网站已建好，但没能开启真实 IP"),
+        "{}",
+        results[0].note
+    );
+    assert!(
+        results[0].note.contains("nginx -t failed"),
+        "{}",
+        results[0].note
+    );
+    assert_eq!(results[0].site, Some(SiteOutcome::Failed));
+}
+
+#[tokio::test]
+async fn through_cloudflare_a_failed_edge_check_is_only_a_warning() {
+    let panel = panel();
+    let mut setup = through_cloudflare();
+    let mut cloudflare = FakeCloudflare::default();
+    cloudflare
+        .edge_errors
+        .insert("b.com".to_owned(), "HTTP 526".to_owned());
+    setup.cloudflare = Arc::new(cloudflare);
+    let results = setup.run(&panel, &["a.com", "b.com"]).await;
+    assert_ok(&results);
+    assert_eq!(results[0].cdn, Some(CdnOutcome::Active));
+    assert_eq!(results[1].cdn, Some(CdnOutcome::Unverified));
+    assert_eq!(results[1].https, Some(HttpsOutcome::Active));
+    assert!(results[1].note.contains("HTTP 526"), "{}", results[1].note);
+    assert!(
+        results[1].note.contains("Full (strict)"),
+        "{}",
+        results[1].note
+    );
+    assert_eq!(
+        *setup.cloudflare.edge_checked.lock().expect("edge"),
+        ["a.com", "b.com"]
+    );
 }

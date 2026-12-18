@@ -3,8 +3,7 @@
 #![expect(clippy::expect_used, reason = "测试代码：取不到值就该让测试失败")]
 
 use baserust_core::features::ops::{
-    CertificateChallenge,
-    Certificate, CertificateState, CertificateStatus, DomainName, panel_time,
+    Certificate, CertificateChallenge, CertificateState, CertificateStatus, DomainName, panel_time,
 };
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;

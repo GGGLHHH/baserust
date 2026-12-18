@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use super::{DomainName, ProxyTarget};
+use super::{CertificateChallenge, DomainName, ProxyTarget, RealIp};
 
 use super::PanelEnvironment;
 
@@ -13,6 +13,31 @@ pub enum ExistingCertificate {
     Reuse,
 }
 
+/// 这批域名前面的 CDN 要求的做法。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CdnPlan {
+    /// 没有 CDN:HTTP 验证签证书,不动真实 IP,不经 CDN 实测。
+    None,
+    /// Cloudflare:用这个 DNS 账户做 DNS 验证,给新网站开真实 IP,源站实测后再经 Cloudflare 实测。
+    Cloudflare {
+        dns_account_id: i64,
+        real_ip: RealIp,
+    },
+}
+
+impl CdnPlan {
+    /// 这批申请证书用的验证方式。
+    #[must_use]
+    pub const fn challenge(&self) -> CertificateChallenge {
+        match self {
+            Self::None => CertificateChallenge::Http,
+            Self::Cloudflare { dns_account_id, .. } => CertificateChallenge::Dns {
+                dns_account_id: *dns_account_id,
+            },
+        }
+    }
+}
+
 /// 一批要做的事。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchPlan {
@@ -20,6 +45,7 @@ pub struct BatchPlan {
     pub proxy: ProxyTarget,
     pub existing_certificate: ExistingCertificate,
     pub environment: PanelEnvironment,
+    pub cdn: CdnPlan,
 }
 
 /// 并发与等待的上限。

@@ -1,4 +1,6 @@
-use super::{BatchStep, CertificateOutcome, DomainName, DomainStatus, HttpsOutcome, SiteOutcome};
+use super::{
+    BatchStep, CdnOutcome, CertificateOutcome, DomainName, DomainStatus, HttpsOutcome, SiteOutcome,
+};
 
 /// 一个域名的进展与结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -10,6 +12,8 @@ pub struct DomainOutcome {
     pub certificate: Option<CertificateOutcome>,
     pub site: Option<SiteOutcome>,
     pub https: Option<HttpsOutcome>,
+    /// 经 CDN 实测的结果。这批没走 CDN、或还没测到时为空。
+    pub cdn: Option<CdnOutcome>,
     /// 处理中是当前动作，结束后是给人看的说明或失败原因。
     pub note: String,
 }
@@ -24,6 +28,7 @@ impl DomainOutcome {
             certificate: None,
             site: None,
             https: None,
+            cdn: None,
             note: String::new(),
         }
     }

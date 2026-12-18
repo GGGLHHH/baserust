@@ -8,9 +8,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use baserust_core::features::ops::{
-    AcmeAccount, BatchPacer, Certificate, CertificateChallenge, CertificateStatus, CloudflareToken,
-    DnsAccount, DomainName, HostingPanel, HttpsProbe, NewProxySite, OpenRestyState, PanelError,
-    PanelSite, Pause, ProbeError, RealIp, SiteDomain, SiteGroup, SiteHttps,
+    AcmeAccount, BatchPacer, CdnError, Certificate, CertificateChallenge, CertificateStatus,
+    Cloudflare, CloudflareToken, DnsAccount, DomainName, HostingPanel, HttpsProbe, NewProxySite,
+    OpenRestyState, PanelError, PanelSite, Pause, ProbeError, RealIp, SiteDomain, SiteGroup,
+    SiteHttps,
 };
 use time::macros::datetime;
 use time::{Duration as TimeDuration, OffsetDateTime};
@@ -803,6 +804,58 @@ impl HttpsProbe for FakeProbe {
             .insert(domain.as_str().to_owned(), pem.to_owned());
         self.error
             .as_ref()
+            .map_or(Ok(()), |message| Err(ProbeError(message.clone())))
+    }
+}
+
+/// 假的 Cloudflare:Token 认不认、IP 段、经它访问每个域名的结果都由测试定。
+pub(crate) struct FakeCloudflare {
+    pub(crate) valid_tokens: Vec<String>,
+    pub(crate) ranges: Result<Vec<String>, String>,
+    /// 经 CDN 访问不通的域名和原因。
+    pub(crate) edge_errors: BTreeMap<String, String>,
+    pub(crate) edge_checked: Mutex<Vec<String>>,
+}
+
+impl Default for FakeCloudflare {
+    fn default() -> Self {
+        Self {
+            valid_tokens: vec!["cf-token".to_owned()],
+            ranges: Ok(vec![
+                "173.245.48.0/20".to_owned(),
+                "2400:cb00::/32".to_owned(),
+            ]),
+            edge_errors: BTreeMap::new(),
+            edge_checked: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl Cloudflare for FakeCloudflare {
+    async fn verify_token(&self, token: &CloudflareToken) -> Result<(), CdnError> {
+        if self
+            .valid_tokens
+            .iter()
+            .any(|valid| valid == token.expose())
+        {
+            Ok(())
+        } else {
+            Err(CdnError("Invalid API Token".to_owned()))
+        }
+    }
+
+    async fn ip_ranges(&self) -> Result<Vec<String>, CdnError> {
+        self.ranges.clone().map_err(CdnError)
+    }
+
+    async fn check_edge(&self, domain: &DomainName) -> Result<(), ProbeError> {
+        self.edge_checked
+            .lock()
+            .expect("edge")
+            .push(domain.as_str().to_owned());
+        self.edge_errors
+            .get(domain.as_str())
             .map_or(Ok(()), |message| Err(ProbeError(message.clone())))
     }
 }

@@ -122,6 +122,7 @@ impl TryFrom<ItemRow> for DomainOutcome {
             certificate: optional("certificate", row.certificate.as_deref())?,
             site: optional("site", row.site.as_deref())?,
             https: optional("https", row.https.as_deref())?,
+            cdn: None,
             note: row.note,
         })
     }

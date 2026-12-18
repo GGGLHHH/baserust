@@ -5,8 +5,8 @@ use std::{fmt, io};
 
 use crate::features::ops::{
     AcmeAccount, Certificate, CertificateChallenge, CloudflareToken, DnsAccount, DomainName,
-    HostingPanel, NewProxySite, OpenRestyState, PanelApiKey, PanelConnection, PanelError, PanelSite,
-    RealIp, SiteDomain, SiteGroup, SiteHttps,
+    HostingPanel, NewProxySite, OpenRestyState, PanelApiKey, PanelConnection, PanelError,
+    PanelSite, RealIp, SiteDomain, SiteGroup, SiteHttps,
 };
 use async_trait::async_trait;
 use aws_lc_rs::hmac;
@@ -20,8 +20,7 @@ use uuid::Uuid;
 use super::certificate_verifier::{CertificateVerifier, ExpectedCertificate};
 use super::one_panel_response::{
     AcmeAccountItem, AppInstallCheck, CertificateItem, CreatedItem, DnsAccountItem, Envelope,
-    GroupItem, PageData,
-    SiteDetail, SiteDomainItem, SiteHttpsDetail, SiteItem,
+    GroupItem, PageData, SiteDetail, SiteDomainItem, SiteHttpsDetail, SiteItem,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);

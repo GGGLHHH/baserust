@@ -609,7 +609,10 @@ async fn cloudflare_dns_accounts_are_listed_created_and_updated() {
 #[tokio::test]
 async fn real_ip_is_switched_on_with_one_source_per_line() {
     let (client, panel) = start(|_, _| ok(&Value::Null)).await;
-    let real_ip = RealIp::cloudflare(vec!["173.245.48.0/20".to_owned(), "2400:cb00::/32".to_owned()]);
+    let real_ip = RealIp::cloudflare(vec![
+        "173.245.48.0/20".to_owned(),
+        "2400:cb00::/32".to_owned(),
+    ]);
     client.enable_real_ip(7, &real_ip).await.expect("real ip");
     let requests = panel.requests.lock().expect("requests");
     assert_eq!(
