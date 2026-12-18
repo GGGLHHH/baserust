@@ -12,7 +12,7 @@ use super::dto::{
 };
 use crate::app::app_state::AppState;
 use crate::features::ops::{
-    Actor, ListSiteBatchesInput, OpsError, PanelApiKey, PanelSettingsUseCase as _,
+    Actor, CloudflareToken, ListSiteBatchesInput, OpsError, PanelApiKey, PanelSettingsUseCase as _,
     SiteBatchUseCase as _, SubmitSiteBatchInput, UpdatePanelSettingsInput,
 };
 use crate::infra::authorization::TokenScope;
@@ -96,6 +96,11 @@ pub async fn update_panel_settings(
         .map(|key| key.trim().to_owned())
         .filter(|key| !key.is_empty())
         .map(PanelApiKey::new);
+    let cloudflare_token = body
+        .cloudflare_token
+        .map(|token| token.trim().to_owned())
+        .filter(|token| !token.is_empty())
+        .map(CloudflareToken::new);
     let output = state
         .ops
         .panel_settings
@@ -103,7 +108,7 @@ pub async fn update_panel_settings(
             address: body.address,
             trusted_certificate: body.trusted_certificate,
             api_key,
-            cloudflare_token: None,
+            cloudflare_token,
             https_check_host: body.https_check_host,
             acme_account_email: body.acme_account_email,
             allowed_proxies: body.allowed_proxies,
@@ -137,7 +142,7 @@ pub async fn test_panel_connection(
 ) -> Result<Json<PanelConnectionResponse>, ApiError> {
     require_ops_manage(&state, &user, &scope)?;
     match state.ops.panel_settings.test_connection().await {
-        Ok(report) => Ok(Json(PanelConnectionResponse::connected(report.environment))),
+        Ok(report) => Ok(Json(PanelConnectionResponse::connected(report))),
         // 连不上正是这个接口要回答的问题,不是请求失败。
         Err(OpsError::Panel(reason)) => Ok(Json(PanelConnectionResponse::unreachable(
             reason.to_string(),
