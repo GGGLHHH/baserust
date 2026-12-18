@@ -53,6 +53,35 @@
 
 Let's Encrypt 对同一域名每小时最多 5 次失败、每周最多 5 张证书;域名要先解析过来再提交。
 
+## 域名走 Cloudflare CDN
+
+域名在 Cloudflare 开了代理(橙色云朵)时,建站表单勾上「走 Cloudflare CDN」。设计见 stack 仓库
+`docs/superpowers/specs/2026-12-18-ops-cloudflare-cdn-design.md`。
+
+**准备一次:**
+
+1. 在 Cloudflare「My Profile → API Tokens」新建一个 Token,权限 **Zone → Zone → Read**、**Zone → DNS → Edit**,
+   范围选这些域名所在的 zone。
+2. 后台「运维 → 面板设置」填「Cloudflare API Token」保存(和面板密钥一样用 `OPS_SECRET_KEY` 加密存库,只写不读),
+   点「测试连接」会顺带向 Cloudflare 校验它。
+3. 在 Cloudflare 上把域名加好、开代理;**SSL/TLS 模式设成 Full (strict)**(源站有 Let's Encrypt 签的正式证书)。
+   这个工具**不动** Cloudflare 上的任何设置。
+
+**勾了之后,一批里每个域名多出的事:**
+
+| 步骤 | 做什么 |
+|---|---|
+| 提交时 | 在 1Panel 里建(或更新)名为 `batch-sites-cloudflare` 的 CloudFlare 类型 DNS 账户,授权是当前的 Token。预览只读,不建 |
+| 证书 | 改用 **DNS 验证**(`provider: dnsAccount`):不受 Cloudflare 代理、跳转、5 秒盾、WAF 影响,域名还没解析过来也能签 |
+| 网站建好后 | 打开网站的「获取真实 IP」:来源 = Cloudflare 公布的节点 IP 段(每批开始时从 `api.cloudflare.com/client/v4/ips` 取),请求头 `CF-Connecting-IP`。开不了算这个域名失败 |
+| 实测 | 源站照旧直连「HTTPS 检测主机」握手;通过后再像访客一样经 Cloudflare 打开 `https://<域名>/`,要求有 `cf-ray` 头、不是 520–530。**没通过不算失败**,结果表「CDN」列记「未验证」并写原因(多半是还没开代理、DNS 没生效,或 SSL 模式不对) |
+
+- 之前用 HTTP 验证没签下来的旧证书记录,走 CDN 的批次不会重试它,而是新申请一张 DNS 验证的。
+- 后端按 `TRUSTED_PROXY_HOPS` 取访客 IP 的做法不用改:真实 IP 在 OpenResty 那一层就还原了。
+
+**没有端到端验证过的部分:** 本机没有真实的 Cloudflare 域名,DNS 验证签证书、经 Cloudflare 实测只在假面板 / 假接口上测过
+(请求体对照 1Panel v2.5.1 源码核对)。第一次在真实域名上用时,挑一两个域名先跑一批,确认证书签得下来、结果表「CDN」列是「访问正常」。
+
 ## 安全
 
 - 面板密钥等于那台服务器的控制权:AES-256-GCM 加密存库(12 字节 nonce + 密文),主密钥只在环境变量里;任何接口、日志都不回传它。
