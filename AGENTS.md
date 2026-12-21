@@ -15,6 +15,7 @@ Go→Rust 后端**脚手架**:提供可复用的**范式**(不是业务逻辑)�
    - 模块要发领域事件 / 实时推送(SSE / EventBus / NATS)→ **`eventbus`**(端口归消费方不做泛型总线 / service 写成功后 fire-and-forget / 行级过滤在 handler 逐帧 / justfile 契约接线最易漏)
    - 改后台「系统监控」页的数据、加 span / 日志字段,新 PG 仓储方法、后台任务要可观测 → **`observability`**(PG 方法必加 `pg.*` span / 统计键只许闭集 / 空轮询不建 span / 不引入外部监控套件)
    - `ToSchema` 字段只有有限已知取值(status/type/channel/outcome/reason code)→ **`closed-enums`**(闭集枚举而非裸 String,防前端类型漂移 / 无 catch-all 除非多写者版本偏斜 / 读模型强类型、写模型可留 String / 前端 import 生成 union,不手写平行 union)
+   - 实体有生命周期状态(上架 / 下线、处理中 / 失败、订单状态)、加状态或流转 → **`state-machines`**(枚举 + 穷尽 `apply` 不用状态机库 / 写库是带起始状态的条件更新 / CHECK 兜底 / 独立维度拆开、可见性是推出来的纯函数 / 每个中间态有超时和人工出口 / 状态图由代码生成)
 2. **照着 `widget` 改**:它是六边形分层的活样板(核心 `model` / `ports` / `widget_service` / `in_memory_widget_repo` + `adapters/{http,pg_widget_repo,bus}`),也是跨模块富化的样板。
 3. **每个改动过 `just check && just test && just lint`**(clippy 是 `-D warnings`,零警告)。`just test` 含黑盒 HTTP 验收(`tests/http_*.rs`)、OpenAPI 快照、架构规则。
    - **加测试文件**:`tests/` 下的文件不再各自成一个测试二进制(`autotests = false`),要在分组根 `tests/api.rs` / `http.rs` /
