@@ -338,7 +338,7 @@ async fn login_unknown_user_emits_login_failed_with_unknown_user_reason() {
 // ── refresh / logout / logout-all ──
 
 #[tokio::test]
-async fn refresh_emits_refreshed() {
+async fn refresh_is_not_audited() {
     let Harness { app, outbox, .. } = test_app().await;
     register(&app, "alice", PASSWORD).await;
     let login_response = login(&app, "/api/v1/public/auth/login", "alice", PASSWORD).await;
@@ -357,10 +357,10 @@ async fn refresh_emits_refreshed() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
 
-    let event = find_event(&outbox, "auth.refreshed")
-        .await
-        .expect("应发 auth.refreshed");
-    assert_eq!(event.payload["outcome"], "success");
+    assert!(
+        find_event(&outbox, "auth.refreshed").await.is_none(),
+        "续期每几分钟一次,不进登录日志"
+    );
 }
 
 #[tokio::test]

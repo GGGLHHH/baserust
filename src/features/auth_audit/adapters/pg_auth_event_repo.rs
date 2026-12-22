@@ -295,12 +295,25 @@ impl AuthEventRepo for PgAuthEventRepo {
 
     #[tracing::instrument(name = "pg.auth_events.delete_older_than", skip_all)]
     async fn delete_older_than(&self, cutoff: OffsetDateTime) -> Result<u64, AppError> {
-        let result = sqlx::query("delete from auth_event where occurred_at < $1")
+        // 分批:每批一个短事务。积压很多时一条大 DELETE 会长时间占锁,还会撞上语句时限、一行都删不掉。
+        const BATCH: i64 = 5000;
+        let mut total = 0;
+        loop {
+            let deleted = sqlx::query(
+                "delete from auth_event where id in (\
+                 select id from auth_event where occurred_at < $1 order by occurred_at limit $2)",
+            )
             .bind(cutoff)
+            .bind(BATCH)
             .execute(&self.pool)
             .await
-            .map_err(|e| AppError::Internal(e.into()))?;
-        Ok(result.rows_affected())
+            .map_err(|e| AppError::Internal(e.into()))?
+            .rows_affected();
+            total += deleted;
+            if deleted < BATCH.unsigned_abs() {
+                return Ok(total);
+            }
+        }
     }
 
     // 五条固定聚合查询,行形状写死 → 元组就够(不值当为此上 sea-query);元组在原地按名解构,不跨函数传。

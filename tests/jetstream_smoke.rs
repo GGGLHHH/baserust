@@ -7,6 +7,7 @@ use async_nats::jetstream::consumer::{DeliverPolicy, pull};
 use async_nats::{HeaderMap, jetstream};
 use baserust::infra::jet_stream_publisher::JetStreamPublisher;
 use baserust::infra::outbox::OutboundEvent;
+use futures_util::future;
 use std::env;
 use std::time::Duration;
 use uuid::Uuid;
@@ -15,7 +16,7 @@ fn nats_url() -> String {
     env::var("NATS_URL").unwrap_or_else(|_| "nats://localhost:2224".to_owned())
 }
 
-/// connect 是幂等的(`get_or_create_stream`):同一进程/repeat run 连两次都不该报错。
+/// connect 是幂等的(`create_or_update_stream`):同一进程/repeat run 连两次都不该报错。
 #[tokio::test]
 async fn connect_is_idempotent() {
     let url = nats_url();
@@ -24,7 +25,31 @@ async fn connect_is_idempotent() {
         .expect("首次 connect 应成功(需要跑着的 NATS,先 just up)");
     JetStreamPublisher::try_new(&url)
         .await
-        .expect("重复 connect 应幂等成功(get_or_create_stream 不应因流已存在报错)");
+        .expect("重复 connect 应幂等成功(不应因流已存在报错)");
+}
+
+/// app 和 idm 同时启动:一起建 / 更新同一个流都要成功。
+#[tokio::test]
+async fn concurrent_connects_all_succeed() {
+    let url = nats_url();
+    let connects = (0..8).map(|_| JetStreamPublisher::try_new(&url));
+    for connected in future::join_all(connects).await {
+        connected.expect("并发 connect 应都成功");
+    }
+}
+
+/// 老版本建的流没有磁盘上限:连一次就补上。
+#[tokio::test]
+async fn connect_caps_the_disk_used_by_an_existing_stream() {
+    JetStreamPublisher::try_new(&nats_url())
+        .await
+        .expect("需要跑着的 NATS(先 just up)");
+    let client = async_nats::connect(nats_url()).await.unwrap();
+    let stream = jetstream::new(client)
+        .get_stream("USER_SEARCH_EVENTS")
+        .await
+        .unwrap();
+    assert_eq!(stream.cached_info().config.max_bytes, 1024 * 1024 * 1024);
 }
 
 /// publish 落地可回读:发一条唯一 payload 的事件到 idm 子 subject,用临时 pull consumer 读回,

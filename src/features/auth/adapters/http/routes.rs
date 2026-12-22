@@ -199,7 +199,6 @@ pub async fn login(
 )]
 pub async fn refresh(
     State(state): State<AppState>,
-    ctx: ClientContext,
     jar: CookieJar,
     surface: AuthSurface,
 ) -> Result<(CookieJar, Json<UserResponse>), ApiError> {
@@ -208,22 +207,8 @@ pub async fn refresh(
         .map(|cookie| cookie.value().to_owned())
         .ok_or(AppError::Unauthorized)?;
     let outcome = state.auth.refresh(&refresh).await?;
-    emit_auth_event(
-        state.idm_outbox.as_deref(),
-        AuthEventType::Refreshed,
-        outcome.user.id,
-        success_data(
-            &ctx,
-            SuccessEventData {
-                channel: AuthChannel::Public,
-                user_id: outcome.user.id,
-                session_id: Some(outcome.session_id),
-                actor: Some(&outcome.user.username),
-                tenant_id: outcome.tenant_id,
-            },
-        ),
-    )
-    .await;
+    // 续期不记登录日志:生产模板的 access token 只活 3 分钟,一个在线的人一小时就是二十条,把真正的登录、失败、改密码淹没,
+    // 还让发件箱、NATS 和日志表跟着在线人数涨。`auth.refreshed` 类型留着,以前记下的行照样能查。
     let jar = set_auth_cookies(jar, surface, &outcome, state.cookie_secure);
     Ok((jar, Json(outcome.user.into())))
 }
