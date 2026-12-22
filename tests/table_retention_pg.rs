@@ -118,9 +118,31 @@ async fn a_large_backlog_is_purged_in_one_run() {
     schema.drop().await;
 }
 
-/// 会话:失效(撤销或过期,取早的)满 30 天的删,还有效的和刚失效的留。
+/// 最旧的一头夹着没发布的行:跳过它,后面的积压照样一次清完。
 #[tokio::test]
-async fn sessions_are_purged_thirty_days_after_they_stop_working() {
+async fn an_unpublished_row_at_the_head_does_not_stall_the_backlog() {
+    let schema = TestSchema::create().await;
+    sqlx::query(
+        "insert into outbox (event_type, aggregate_id, payload, published_at) \
+         select 'user.updated', gen_random_uuid(), '{}', \
+                case when n > 1 then now() - interval '30 days' end \
+         from generate_series(1, 12000) n order by n",
+    )
+    .execute(&schema.pool)
+    .await
+    .unwrap();
+    assert_eq!(schema.purge(RetainedTable::IdmOutbox).await, 11_998);
+    let left: Vec<i64> = sqlx::query_scalar("select id from outbox order by id")
+        .fetch_all(&schema.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, [1, 12_000]);
+    schema.drop().await;
+}
+
+/// 会话:失效(撤销或过期,取早的)满 7 天的删,还有效的和刚失效的留。
+#[tokio::test]
+async fn sessions_are_purged_seven_days_after_they_stop_working() {
     let schema = TestSchema::create().await;
     let user = Uuid::now_v7();
     sqlx::query("insert into users (id, username) values ($1, 'retention')")
@@ -131,10 +153,10 @@ async fn sessions_are_purged_thirty_days_after_they_stop_working() {
     let future = OffsetDateTime::now_utc() + Duration::days(7);
     let sessions = [
         ("active", future, None),
-        ("just_revoked", future, Some(days_ago(10))),
-        ("just_expired", days_ago(10), None),
-        ("long_revoked", days_ago(33), Some(days_ago(40))),
-        ("long_expired", days_ago(31), None),
+        ("just_revoked", future, Some(days_ago(5))),
+        ("just_expired", days_ago(5), None),
+        ("long_revoked", future, Some(days_ago(10))),
+        ("long_expired", days_ago(8), None),
     ];
     for (token_hash, expires_at, revoked_at) in sessions {
         sqlx::query(

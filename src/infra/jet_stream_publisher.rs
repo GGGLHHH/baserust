@@ -31,6 +31,11 @@ pub struct DurableConsumer<'settings> {
 /// 保留窗口:7 天(P1 只保证近期可回放追赶;更长留给下游自己落地存储)。
 const MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 
+/// 流最多占多少磁盘,满了丢最旧的。流和数据库在同一块盘上,不封顶的话事件猛增时会把盘写满、连数据库一起停。
+/// 正常几秒就消费完,要积压约 1 GB 才会丢。丢了的账号目录 / 成员索引用 `rebuild_search` 补;登录日志和项目自己的消费者
+/// (如新账号的初始化)它补不了,要把发件箱(留 7 天)里那段的 `published_at` 改回 null 重发。
+const MAX_BYTES: i64 = 1024 * 1024 * 1024;
+
 /// server 端去重窗口:同一 `Nats-Msg-Id` 在此窗口内重复 publish 只落一次 —— relay 崩溃重试的安全网。
 const DUPLICATE_WINDOW: Duration = Duration::from_secs(120);
 
@@ -42,22 +47,28 @@ pub struct JetStreamPublisher {
 impl JetStreamPublisher {
     /// 启动期连接 + **幂等** ensure stream,fail-fast(同 `NatsEventBus::try_new` 的哲学:
     /// NATS 挂着进程起不来,好过带着一个连不上的发布端悄悄跑)。
-    /// `get_or_create_stream` 已存在则直接拿句柄、不比对/不覆盖配置 —— 多进程/重启并发调用安全。
+    /// 流已存在就把配置更新成这里写的(改了保留窗口、上限,重启即生效),重复执行结果一样 —— 多进程/重启并发调用安全。
     pub async fn try_new(nats_url: &str) -> anyhow::Result<Self> {
         let client = async_nats::connect(nats_url)
             .await
             .with_context(|| format!("连接 NATS 失败: {nats_url}"))?;
         let context = jetstream::new(client);
-        context
-            .get_or_create_stream(StreamConfig {
-                name: STREAM_NAME.to_owned(),
-                subjects: vec!["events.idm.>".to_owned(), "events.app.>".to_owned()],
-                max_age: MAX_AGE,
-                duplicate_window: DUPLICATE_WINDOW,
-                ..Default::default()
-            })
-            .await
-            .with_context(|| format!("ensure JetStream 流 {STREAM_NAME} 失败"))?;
+        let config = StreamConfig {
+            name: STREAM_NAME.to_owned(),
+            subjects: vec!["events.idm.>".to_owned(), "events.app.>".to_owned()],
+            max_age: MAX_AGE,
+            max_bytes: MAX_BYTES,
+            duplicate_window: DUPLICATE_WINDOW,
+            ..Default::default()
+        };
+        if let Err(error) = context.create_or_update_stream(config).await {
+            // 流在、只是配置没更新成(比如磁盘剩的不够 NATS 预留 1 GB):照旧能用,不因此让整个服务起不来。
+            context
+                .get_stream(STREAM_NAME)
+                .await
+                .with_context(|| format!("ensure JetStream 流 {STREAM_NAME} 失败: {error}"))?;
+            tracing::warn!(%error, "更新 JetStream 流 {STREAM_NAME} 的配置失败,沿用现有配置");
+        }
         Ok(Self { context })
     }
 
