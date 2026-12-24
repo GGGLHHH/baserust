@@ -34,7 +34,7 @@ x-logging: &logging
 services:
   nginx:
     logging: *logging
-    image: nginx:1.31.10-alpine
+    image: nginx:1.31.11-alpine
     depends_on:
       app:
         condition: service_healthy
