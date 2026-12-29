@@ -6,7 +6,6 @@
 
 use axum::body;
 use baserust::app::adapters::RemoteAccountPlatformRoles;
-use baserust::app::ops::OpsServices;
 use baserust::app::{AppAuthService, AppContentService};
 use baserust::features::profile::{InMemoryProfileRepo, ProfileService, StaticAvatarProbe};
 use baserust::features::tenants::{StaticMemberProfiles, TenantAdminService};
@@ -92,7 +91,6 @@ fn test_app() -> Router {
         app_system_pool: None,
         content_system_pool: None,
         search_system_pool: None,
-        ops: OpsServices::new_in_memory(),
     };
     build_router(state, &Config::default(), Mount::Both)
 }

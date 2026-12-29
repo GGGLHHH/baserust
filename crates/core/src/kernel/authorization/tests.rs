@@ -43,7 +43,6 @@ fn perm_scopes_cover_all_variants() {
             Permission::UsersAdmin,
             Permission::TenantsAdmin,
             Permission::OpsRead,
-            Permission::OpsManage,
             Permission::AuditRead,
             Permission::PlatformRoles,
             Permission::PlatformSuperadmins,
@@ -407,11 +406,7 @@ fn owner_superadmin_platform_admin_defaults_are_nested() {
     assert_eq!(owner, all_platform, "owner = 全部平台级权限");
     assert_eq!(
         OWNER_ONLY,
-        [
-            Permission::PlatformSuperadmins,
-            Permission::OpsRead,
-            Permission::OpsManage
-        ]
+        [Permission::PlatformSuperadmins, Permission::OpsRead]
     );
     assert_eq!(
         SUPERADMIN_ONLY,

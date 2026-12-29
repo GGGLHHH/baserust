@@ -13,7 +13,6 @@ mod auth_event_repo_conformance;
 mod avatar_repair_pg;
 mod event_bus_conformance;
 mod jetstream_smoke;
-mod ops_repo_conformance;
 mod ops_store_conformance;
 mod pg_pool;
 mod phone_code_store_conformance;
