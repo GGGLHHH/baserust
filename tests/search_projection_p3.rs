@@ -250,6 +250,7 @@ async fn relay_and_projectors_work_with_rls_on() -> anyhow::Result<()> {
                 username: unique.clone(),
                 email: None,
                 password: "password123".into(),
+                quick_signup: false,
             },
             Some("p3-e2e"),
         )
@@ -535,6 +536,7 @@ async fn relay_and_projectors_work_with_rls_on() -> anyhow::Result<()> {
                 username: second_username.clone(),
                 email: None,
                 password: "password123".into(),
+                quick_signup: false,
             },
             Some("p3-e2e"),
         )

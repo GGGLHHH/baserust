@@ -117,6 +117,7 @@ async fn user_write_lands_as_durable_event() -> anyhow::Result<()> {
                 username: unique.clone(),
                 email: None,
                 password: "password123".into(),
+                quick_signup: false,
             },
             Some("durable-e2e"),
         )

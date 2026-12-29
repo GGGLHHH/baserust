@@ -177,6 +177,7 @@ impl From<RegisterRequest> for RegisterInput {
             username: request.username,
             email: request.email,
             password: request.password,
+            quick_signup: false,
         }
     }
 }
@@ -186,6 +187,7 @@ impl From<LoginRequest> for LoginInput {
         Self {
             identifier: request.identifier,
             password: request.password,
+            phone: None,
         }
     }
 }

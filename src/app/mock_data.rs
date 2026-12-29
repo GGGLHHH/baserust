@@ -364,6 +364,7 @@ platform_roles = ["nope"]"#);
             username: "admin",
             email: None,
             password_hash: "h",
+            quick_signup: false,
         };
         let admin = users.create(admin, None).await.unwrap();
         let widgets = InMemoryWidgetRepo::new();
@@ -457,6 +458,7 @@ platform_roles = ["nope"]"#);
             username,
             email: None,
             password_hash: "h",
+            quick_signup: false,
         };
         users.create(new_user("admin"), None).await.unwrap();
         let user = users.create(new_user("user"), None).await.unwrap();

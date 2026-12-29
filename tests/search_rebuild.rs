@@ -70,6 +70,7 @@ async fn backfills_all_alive_users_with_profile_enrichment_and_watermarks() {
                 username: "alice",
                 email: Some("alice@x"),
                 password_hash: "hash",
+                quick_signup: false,
             },
             None,
         )
@@ -81,6 +82,7 @@ async fn backfills_all_alive_users_with_profile_enrichment_and_watermarks() {
                 username: "bob",
                 email: Some("bob@x"),
                 password_hash: "hash",
+                quick_signup: false,
             },
             None,
         )
@@ -170,6 +172,7 @@ async fn multi_page_backfill_keeps_every_alive_user() {
                         username: &format!("u{i}"),
                         email: None,
                         password_hash: "hash",
+                        quick_signup: false,
                     },
                     None,
                 )
@@ -284,6 +287,7 @@ async fn rebuild_fills_one_member_row_per_membership() {
                 username: "alice",
                 email: None,
                 password_hash: "hash",
+                quick_signup: false,
             },
             None,
         )
@@ -296,6 +300,7 @@ async fn rebuild_fills_one_member_row_per_membership() {
                 username: "bob",
                 email: None,
                 password_hash: "hash",
+                quick_signup: false,
             },
             None,
         )
@@ -308,6 +313,7 @@ async fn rebuild_fills_one_member_row_per_membership() {
                 username: "gone",
                 email: None,
                 password_hash: "hash",
+                quick_signup: false,
             },
             None,
         )

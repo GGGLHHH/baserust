@@ -15,6 +15,7 @@ fn new_user<'fields>(username: &'fields str, email: Option<&'fields str>) -> New
         username,
         email,
         password_hash: "hash",
+        quick_signup: false,
     }
 }
 

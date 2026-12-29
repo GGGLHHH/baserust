@@ -85,6 +85,7 @@ async fn login(state: &AppState, who: &str) -> AuthOutcome {
         .login(LoginInput {
             identifier: who.to_owned(),
             password: "pwd".to_owned(),
+            phone: None,
         })
         .await
         .unwrap_or_else(|_| panic!("seed 用户 {who}:pwd 应能登录"))
@@ -442,6 +443,7 @@ async fn my_permissions_reflect_role_and_scope() {
         .login(LoginInput {
             identifier: "admin".to_owned(),
             password: "pwd".to_owned(),
+            phone: None,
         })
         .await
         .unwrap();
