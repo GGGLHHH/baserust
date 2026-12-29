@@ -883,6 +883,7 @@ pub async fn apply(
                             username: &username,
                             email: email.as_deref(),
                             password_hash: &hash,
+                            quick_signup: false,
                         },
                         &platform_role_ids,
                         by,

@@ -92,6 +92,7 @@ async fn spec_security_matches_real_enforcement() {
         .login(LoginInput {
             identifier: "owner".to_owned(),
             password: "pwd".to_owned(),
+            phone: None,
         })
         .await
         .unwrap();
@@ -245,6 +246,7 @@ async fn conditional_scopes_documented_and_enforced() {
         .login(LoginInput {
             identifier: "owner".to_owned(),
             password: "pwd".to_owned(),
+            phone: None,
         })
         .await
         .unwrap();

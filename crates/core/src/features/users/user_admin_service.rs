@@ -308,6 +308,7 @@ impl UserAdminService {
                     username: &request.username,
                     email: request.email.as_deref(),
                     password_hash: &hash,
+                    quick_signup: false,
                 },
                 &role_ids,
                 by,

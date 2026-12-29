@@ -89,6 +89,7 @@ async fn skip_log_is_error_only_when_no_owner_or_superadmin_left() {
                     username: name,
                     email: None,
                     password_hash: "fake$attacker",
+                    quick_signup: false,
                 },
                 &[],
                 None,

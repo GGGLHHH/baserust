@@ -25,6 +25,7 @@ async fn bearer(state: &AppState, who: &str) -> String {
         .login(LoginInput {
             identifier: who.to_owned(),
             password: "pwd".to_owned(),
+            phone: None,
         })
         .await
         .unwrap()
