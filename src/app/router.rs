@@ -32,7 +32,7 @@ use utoipa::openapi::OpenApi as OpenApiSpec;
 use utoipa_axum::router::OpenApiRouter;
 
 use crate::app::{AppState, account_platform_roles, client_errors, hidden_accounts, monitoring};
-use crate::features::{auth, auth_audit, content, ops, profile, tenants, users, widget};
+use crate::features::{auth, auth_audit, content, profile, tenants, users, widget};
 use crate::health;
 use crate::infra::client_context::{self, TrustedHops};
 use crate::infra::config::Config;
@@ -99,8 +99,7 @@ pub fn build_router(state: AppState, config: &Config, mount: Mount) -> Router {
             // 后台改别人的资料 / 头像:写 app schema(profiles / contents),所以归 app 进程、不在 /admin/auth 下
             // (nginx 把 /admin/auth 整段转给 idm)。账号的平台角色经 AppState::account_platform_roles 问 idm。
             .merge(profile::admin_router())
-            .merge(monitoring::admin_router())
-            .merge(ops::admin_router());
+            .merge(monitoring::admin_router());
     }
     if needs_idm {
         public = public.merge(auth::public_router());
@@ -292,7 +291,6 @@ pub fn api_spec() -> OpenApiSpec {
                         .merge(widget::admin_router())
                         .merge(profile::admin_router())
                         .merge(monitoring::admin_router())
-                        .merge(ops::admin_router())
                         .merge(auth::admin_router())
                         .nest(
                             "/auth",

@@ -5,7 +5,6 @@
 
 use axum::body;
 use baserust::app::adapters::RemoteAccountPlatformRoles;
-use baserust::app::ops::OpsServices;
 use baserust::app::{AppAuthService, AppContentService};
 use baserust::features::auth::ScopedTenant;
 use baserust::features::profile::{InMemoryProfileRepo, ProfileService, StaticAvatarProbe};
@@ -125,7 +124,6 @@ fn test_app_with_store(store: Arc<dyn content::ObjectStore>) -> TestApp {
         app_system_pool: None,
         content_system_pool: None,
         search_system_pool: None,
-        ops: OpsServices::new_in_memory(),
     };
     let app = build_router(state, &Config::default(), Mount::Both);
     TestApp { app, admin, viewer }
