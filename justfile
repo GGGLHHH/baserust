@@ -59,9 +59,9 @@ pg-test-grant:
 test-pg: pg-test-grant
     DATABASE_URL="{{app_owner_db_url}}" APP_DATABASE_URL="{{app_db_url}}" APP_OWNER_DATABASE_URL="{{app_owner_db_url}}" CONTENT_OWNER_DATABASE_URL="{{content_owner_db_url}}" SEARCH_DATABASE_URL="{{search_db_url}}" SEARCH_SYSTEM_DATABASE_URL="{{search_system_db_url}}" SEARCH_OWNER_DATABASE_URL="{{search_owner_db_url}}" OPS_DATABASE_URL="{{ops_db_url}}" IDM_DATABASE_URL="{{idm_db_url}}" cargo test --features pg-conformance --test conformance -- --nocapture
 
-# NATS conformance(事件总线契约打真 NATS;先 `just up` 起 nats)+ JetStream 发布端冒烟
+# NATS conformance(事件总线契约打真 NATS;先 `just up` 起 nats)+ JetStream 发布端冒烟 + 中继 / 投影器的投递语义
 test-nats:
-    NATS_URL="nats://localhost:{{env_var_or_default('NATS_PORT','2224')}}" cargo test --features nats-conformance --test conformance -- --nocapture event_bus_conformance:: jetstream_smoke::
+    NATS_URL="nats://localhost:{{env_var_or_default('NATS_PORT','2224')}}" cargo test --features nats-conformance --test conformance -- --nocapture event_bus_conformance:: jetstream_smoke:: projector_delivery:: relay_delivery::
 
 # Redis conformance(短信验证码契约、缓存存储、按 IP 限流、断线恢复,打真 Redis;先 `just up` 起 redis)。
 # 每次用随机的键前缀,不动已有的数据。

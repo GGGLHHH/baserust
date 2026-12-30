@@ -374,6 +374,7 @@ mod pg {
     use super::*;
     use crate::support;
     use baserust::infra::monitor::pg_ops_store::PgOpsStore;
+    use baserust::infra::monitor::store::Retention;
     use sqlx::PgPool;
     use std::env;
 
@@ -415,7 +416,10 @@ mod pg {
             .await
             .expect("跑 migrations/ops 失败(幂等,应可重复跑)");
         let fixture = fixture();
-        contract(&PgOpsStore::new(pool.clone()), &fixture).await;
+        let store = PgOpsStore::new(pool.clone());
+        contract(&store, &fixture).await;
+        // 和上面的契约放在同一个用例里先后跑:两处都数「这次清掉多少条」,并发跑会互相抢。
+        large_backlog_is_purged_in_one_run(&store, &fixture).await;
         // 兜底清理(正常已被 purge 删掉;小时表 / 明细表的 1990 年数据也一并清)
         for sql in [
             "delete from metric_minute where instance = $1",
@@ -430,5 +434,43 @@ mod pg {
                 .await
                 .unwrap();
         }
+    }
+
+    /// 日志风暴之后 / 停了很多天再启动:过期的一次清完、条数算对,没过期的一条不少。
+    /// (内存实现只留最近 2000 条,没有这种积压。)
+    async fn large_backlog_is_purged_in_one_run(store: &PgOpsStore, fixture: &Fixture) {
+        const EXPIRED: usize = 12_001;
+        let now = OffsetDateTime::now_utc();
+        let expired: Vec<LogEntry> = (0..EXPIRED)
+            .map(|nth| log(fixture, nth as i64 % 60, Severity::Warn, "expired", None))
+            .collect();
+        for chunk in expired.chunks(3000) {
+            store.insert_logs(chunk).await.unwrap();
+        }
+        let fresh = |age: Duration| LogEntry {
+            timestamp: now - age,
+            ..log(fixture, 0, Severity::Warn, "fresh", None)
+        };
+        // 差一分钟到期 / 刚过期一分钟
+        let kept = [
+            fresh(Duration::minutes(1)),
+            fresh(Retention::LOGS - Duration::minutes(1)),
+        ];
+        store.insert_logs(&kept).await.unwrap();
+        store
+            .insert_logs(&[fresh(Retention::LOGS + Duration::minutes(1))])
+            .await
+            .unwrap();
+
+        let purged = store.purge(now).await.unwrap();
+        assert!(purged.logs > EXPIRED as u64, "{purged:?}");
+        let mine = LogQuery {
+            instance: Some(fixture.instance.clone()),
+            page: 1,
+            size: 10,
+            ..Default::default()
+        };
+        assert_eq!(store.logs(&mine).await.unwrap().total, kept.len() as u64);
+        assert_eq!(store.purge(now).await.unwrap().logs, 0, "没有过期的了");
     }
 }

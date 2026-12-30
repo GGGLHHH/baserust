@@ -25,6 +25,8 @@ use std::slice;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
+use crate::index_events::{Random, World};
+
 /// 成员事件的加入时间(整秒:PG `timestamptz` 只到微秒,内存与 PG 两边存下来的值才一致)。
 fn joined_at() -> OffsetDateTime {
     OffsetDateTime::from_unix_timestamp(1_767_225_600).expect("有效时间戳")
@@ -1863,6 +1865,30 @@ async fn exclude_platform_roles_hides_holders(
 }
 
 // ── 入口 1:内存(零 DB,默认 cargo test 就编译+跑)──
+/// 随机事件序列(同一账号连着几条、重投、乱序、整个组织删除):应用完的两张表和标准答案(内存仓储逐条应用)逐行一致。
+async fn random_events_converge(repo: &dyn SearchIndexRepo, reader: &dyn SearchIndexRepo) {
+    for seed in 1..=6 {
+        let mut random = Random::new(seed);
+        let world = World::new(8, 3);
+        let steps = world.random_steps(&mut random, 250);
+        for step in &steps {
+            step.apply(repo).await.unwrap();
+        }
+        assert_eq!(
+            world.rows(reader).await,
+            world.expected(&steps).await,
+            "seed={seed}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn memory_random_events_converge() {
+    use baserust::features::search::InMemorySearchIndexRepo;
+    let repo = InMemorySearchIndexRepo::new();
+    random_events_converge(&repo, &repo).await;
+}
+
 #[tokio::test]
 async fn memory_exclude_platform_roles_hides_holders() {
     use baserust::features::search::InMemorySearchIndexRepo;
@@ -1928,7 +1954,7 @@ mod pg {
     use super::{
         accounts_list_is_global, accounts_sort_by_updated_at, exclude_platform_roles_hides_holders,
         member_index_scoped_by_tenant, members_sort_by_added_at,
-        profile_update_refreshes_all_tenant_rows, search_index_contract,
+        profile_update_refreshes_all_tenant_rows, random_events_converge, search_index_contract,
         search_index_query_contract,
     };
     use baserust::features::search::PgSearchIndexRepo;
@@ -1973,6 +1999,16 @@ mod pg {
     async fn pg_satisfies_search_index_query_contract() {
         let (system, runtime) = connect().await;
         search_index_query_contract(
+            &PgSearchIndexRepo::new(system),
+            &PgSearchIndexRepo::new(runtime),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn pg_random_events_converge() {
+        let (system, runtime) = connect().await;
+        random_events_converge(
             &PgSearchIndexRepo::new(system),
             &PgSearchIndexRepo::new(runtime),
         )
