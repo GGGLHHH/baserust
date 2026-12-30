@@ -21,9 +21,9 @@ use async_nats::Client;
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::StreamExt;
-use futures_util::stream::BoxStream;
-use sqlx::PgPool;
+use futures_util::stream::{self, BoxStream};
 use sqlx::postgres::{PgListener, PgPoolOptions};
+use sqlx::{Acquire, Connection, PgPool};
 use tokio::sync::watch;
 use tokio::time;
 
@@ -41,8 +41,10 @@ trait Broker: Send + Sync {
     /// 把一份负载发给所有实例(包括自己)。
     async fn send(&self, payload: String) -> anyhow::Result<()>;
 
-    /// 开始收。返回之后发布的都收得到;一时的断线由客户端库自己重连(断开期间的丢了就丢了)。
-    /// 流结束或出错 = 断了而且恢复不了,要重新 `receive`。
+    /// 开始收,返回之后发布的都收得到。流结束或出错 = 断了,要重新 `receive`。
+    ///
+    /// 断开期间的事件补不回来,所以断了就该让总线知道,别自己悄悄接上、装作没断过。NATS 的客户端做不到(它自己重连,窗口里的丢了就
+    /// 丢了),PG 做得到。
     async fn receive(&self) -> anyhow::Result<BoxStream<'static, anyhow::Result<Bytes>>>;
 }
 
@@ -50,7 +52,7 @@ trait Broker: Send + Sync {
 /// 事件,一直在读的人也要一会儿才读得完。空着不占内存,攒着的只是指针(同租户的订阅共用同一份事件)。
 const SUBSCRIBER_BACKLOG: usize = 65_536;
 
-/// 上游断了、恢复不了之后,隔多久再试。
+/// 上游断了之后,隔多久再试。
 const RECONNECT_DELAY: Duration = Duration::from_secs(1);
 
 /// 经外部 broker 跨实例扇出的事件总线。
@@ -190,6 +192,12 @@ fn decode(parsed: Result<Wire, serde_json::Error>) -> Option<WidgetEvent> {
 /// 事件仅 UI 提示、不回写状态,伪造后果止于展示;要跨信任域投递,换带鉴权的外部 broker。
 const CHANNEL: &str = "widget_events";
 
+/// 监听的连接闲了这么久,就问一声它还在不在。
+const PING_IDLE_AFTER: Duration = Duration::from_secs(15);
+
+/// 问了这么久没有回应,当它断了。
+const PING_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// 持请求路径的池:发布用它,监听照它的连接参数另开一条。
 struct PgNotify(PgPool);
 
@@ -207,7 +215,7 @@ impl Broker for PgNotify {
 
     async fn receive(&self) -> anyhow::Result<BoxStream<'static, anyhow::Result<Bytes>>> {
         // LISTEN 要一直占着一条连接:从请求路径的池里拿,那个池就永远少一条(`DB_POOL_MAX=1` 时一条都不剩)。所以另开一条,
-        // 放在只有它的池里 —— 池是为了断线重连;不按空闲时间、存活时间回收。接收流丢掉,连接跟着关。
+        // 放在只有它的池里(PgListener 只认池),不按空闲时间、存活时间回收。接收流丢掉,连接跟着关。
         let listen_pool = PgPoolOptions::new()
             .max_connections(1)
             .idle_timeout(None)
@@ -216,12 +224,33 @@ impl Broker for PgNotify {
             .connect_lazy_with(self.0.connect_options().as_ref().clone());
         let mut listener = PgListener::connect_with(&listen_pool).await?;
         listener.listen(CHANNEL).await?;
-        // PgListener 自带断线重连;流里出错说明重连也失败了。
-        let payloads = listener.into_stream().map(|notification| {
-            let notification = notification?;
-            Ok(Bytes::copy_from_slice(notification.payload().as_bytes()))
+        // 断了不许它自己重连:断开期间的事件丢了,得有人知道。
+        listener.eager_reconnect(false);
+        let payloads = stream::try_unfold(listener, async |mut listener| {
+            let payload = next_payload(&mut listener).await?;
+            Ok(Some((payload, listener)))
         });
         Ok(payloads.boxed())
+    }
+}
+
+/// 等下一条通知;连接断了 → `Err`。
+///
+/// 断开不一定有动静:中间的 NAT、负载均衡把闲久了的连接悄悄丢掉,两头都还以为连着,只是再也收不到东西。所以闲着的时候隔一会儿 ping
+/// 一下,这样连接也不至于闲到被丢。
+async fn next_payload(listener: &mut PgListener) -> anyhow::Result<Bytes> {
+    use anyhow::Context;
+
+    loop {
+        // 超时了再来不会丢通知:`try_recv` 读到一半的留在连接的缓冲里,ping 期间到的也攒着。
+        if let Ok(received) = time::timeout(PING_IDLE_AFTER, listener.try_recv()).await {
+            let notification = received?.context("监听的连接断了")?;
+            return Ok(Bytes::copy_from_slice(notification.payload().as_bytes()));
+        }
+        let connection = Acquire::acquire(&mut *listener).await?;
+        time::timeout(PING_TIMEOUT, connection.ping())
+            .await
+            .context("监听的连接没有回应")??;
     }
 }
 
@@ -382,7 +411,7 @@ mod tests {
         }
     }
 
-    /// 上游断了恢复不了:现有的流结束(不装作还活着);自动重连之后重新订阅照常。
+    /// 上游断了:现有的流结束(不装作还活着);自动重连之后重新订阅照常。
     #[tokio::test(start_paused = true)]
     async fn a_broken_upstream_ends_the_streams_and_is_reopened() {
         let running = start(FakeBroker::default());

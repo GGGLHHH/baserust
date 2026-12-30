@@ -179,7 +179,12 @@ mod pg {
     use baserust::features::widget::BrokerEventBus;
     use sqlx::PgPool;
     use sqlx::postgres::PgPoolOptions;
-    use tokio::time::sleep;
+    use std::future;
+    use tokio::io::copy_bidirectional;
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::watch;
+    use tokio::task::{JoinHandle, JoinSet};
+    use tokio::time;
 
     /// pg_notify 不碰任何表 → 免迁移;`#[sqlx::test]` 的临时库即可。LISTEN / NOTIFY 不需要表权限,
     /// owner / 运行时账号行为一样,这里直接用 sqlx::test 给的池。
@@ -216,18 +221,13 @@ mod pg {
         running.stop().await;
     }
 
-    /// 监听的连接被掐断:自动重连、流不断(断开期间的事件丢了就丢了,契约如此)。
+    /// 监听的连接断了(数据库重启、被管理员断开):断开期间的事件补不回来,所以现有的流马上结束 —— 浏览器重连后重新拉列表 ——
+    /// 而不是接上之后装作没断过。重新订阅要等重新连上才返回,返回之后的事件一条不漏。
     #[sqlx::test(migrations = false)]
-    async fn pg_subscription_survives_a_dropped_connection(pool: PgPool) {
+    async fn pg_a_lost_connection_ends_the_streams(pool: PgPool) {
         let running = Running::start(BrokerEventBus::new_with_postgres(pool.clone()));
         let tenant = fresh_tenant();
         let mut subscription = running.bus.subscribe(tenant).await.unwrap();
-        let receiving = tokio::spawn(async move {
-            timeout(Duration::from_secs(5), subscription.recv())
-                .await
-                .expect("重连之后应继续收到事件")
-                .expect("流不应结束")
-        });
         let killed: Vec<bool> = sqlx::query_scalar(
             "select pg_terminate_backend(pid) from pg_stat_activity \
               where datname = current_database() and pid <> pg_backend_pid() and query ilike 'listen %'",
@@ -236,13 +236,84 @@ mod pg {
         .await
         .unwrap();
         assert_eq!(killed, [true], "应该正好有一条连接在监听");
-        // 重连要一点时间,期间发的收不到:隔一会儿发一条,直到收到为止(收不到由上面的 5s 兜住)。
-        while !receiving.is_finished() {
-            running.bus.publish(deleted(tenant)).await;
-            sleep(Duration::from_millis(100)).await;
-        }
-        receiving.await.unwrap();
+        let ended = timeout(Duration::from_secs(5), subscription.recv()).await;
+        assert!(ended.expect("流应该马上结束").is_none());
+
+        let mut again = running.bus.subscribe(tenant).await.unwrap();
+        let event = deleted(tenant);
+        running.bus.publish(event.clone()).await;
+        expect_next(&mut *again, &event).await;
         running.stop().await;
+    }
+
+    /// 总线和 Postgres 之间的一段网络,可以把现有的连接**静默掐掉**:两头都不关,只是谁也收不到对方的东西 —— NAT、负载均衡丢掉闲久了的
+    /// 连接就是这样。之后新来的连接照常转发。
+    struct Network {
+        port: u16,
+        cut: watch::Sender<()>,
+        forwarding: JoinHandle<()>,
+    }
+
+    impl Network {
+        async fn start(upstream: String) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let cut = watch::Sender::new(());
+            let sender = cut.clone();
+            let forwarding = tokio::spawn(async move {
+                let mut connections = JoinSet::new();
+                loop {
+                    let (mut near, _) = listener.accept().await.unwrap();
+                    let mut far = TcpStream::connect(&upstream).await.unwrap();
+                    let mut cut = sender.subscribe();
+                    connections.spawn(async move {
+                        tokio::select! {
+                            _ = copy_bidirectional(&mut near, &mut far) => {}
+                            _ = cut.changed() => future::pending().await,
+                        }
+                    });
+                }
+            });
+            Self {
+                port,
+                cut,
+                forwarding,
+            }
+        }
+    }
+
+    impl Drop for Network {
+        fn drop(&mut self) {
+            self.forwarding.abort();
+        }
+    }
+
+    /// 连接被静默掐掉,没有任何动静:二十秒之内也要发现,然后和上面一样 —— 流结束,重连,重新订阅照常。不然整个进程再也收不到事件,
+    /// 刷新页面也没用。
+    #[sqlx::test(migrations = false)]
+    async fn pg_a_silently_lost_connection_is_noticed(pool: PgPool) {
+        let options = pool.connect_options().as_ref().clone();
+        let upstream = format!("{}:{}", options.get_host(), options.get_port());
+        let network = Network::start(upstream).await;
+        let proxied =
+            PgPoolOptions::new().connect_lazy_with(options.host("127.0.0.1").port(network.port));
+        let running = Running::start(BrokerEventBus::new_with_postgres(proxied.clone()));
+        let tenant = fresh_tenant();
+        let mut subscription = running.bus.subscribe(tenant).await.unwrap();
+
+        network.cut.send(()).unwrap();
+        // 不真等:时钟停住,谁都没事可做的时候自己往前跳到下一个定时器。
+        time::pause();
+        let ended = timeout(Duration::from_secs(21), subscription.recv()).await;
+        assert!(ended.expect("二十秒之内应该发现").is_none());
+        time::resume();
+
+        let mut again = running.bus.subscribe(tenant).await.unwrap();
+        let event = deleted(tenant);
+        running.bus.publish(event.clone()).await;
+        expect_next(&mut *again, &event).await;
+        running.stop().await;
+        proxied.close().await;
     }
 
     /// **SSE 开得再多,数据库也只多一条连接**:请求路径的池只有 1 条连接,开 50 个订阅照样不碰它 —— 每个订阅各占一条的话,
