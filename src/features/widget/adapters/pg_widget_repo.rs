@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 use crate::features::widget::model::{Widget, WidgetSortField};
 use crate::features::widget::ports::WidgetRepo;
+use crate::infra::offset_window::{OffsetWindow, ScanFrom, total_from_page};
 use crate::infra::pg::{self, ReadTransaction};
 use crate::kernel::app_error::AppError;
 use crate::kernel::pagination::{CursorAnchor, OffsetPosition, Page, PageParams};
@@ -91,14 +92,21 @@ fn column(sort: WidgetSortField) -> Widgets {
 }
 
 /// 排序主键表达式:字符串列(`name`)加 `COLLATE "C"` 强制字节序,与内存 `str::cmp` parity —— 否则 PG
-/// 按列默认 collation(官方镜像多为 en_US.utf8 之类 locale)会大小写/locale 混排,与内存分叉,而
-/// widget_repo_conformance 只测默认排序,漂移静默(镜像 search::sort_expr 已确立的口径)。`created_at`
-/// 是时间戳,无 collation,直接列。
+/// 按列默认 collation(官方镜像多为 en_US.utf8 之类 locale)会大小写/locale 混排,与内存分叉
+/// (镜像 search::sort_expr 已确立的口径)。`created_at` 是时间戳,无 collation,直接列。
 fn sort_expr(sort: WidgetSortField) -> Expr {
     match sort {
         WidgetSortField::Name => Expr::cust(r#""widgets"."name" COLLATE "C""#),
         WidgetSortField::CreatedAt => Expr::col(column(sort)),
     }
+}
+
+/// `ORDER BY <sort_by> <order>, id <order>`。列表的每条查询都用它:和索引(`migrations/app/0010`)同形状,
+/// id 兜底让顺序唯一 —— 从哪头扫、分几步取,结果才都一样。
+fn order_by(query: &mut SelectStatement, sort_by: WidgetSortField, order: SortOrder) {
+    query
+        .order_by_expr(sort_expr(sort_by), pg::order(order))
+        .order_by(Widgets::Id, pg::order(order));
 }
 
 /// 「看得见的行」:本租户 + 没软删 + (`owner = Some(id)` 时)是 TA 创建的。列表、计数、取都从这里开始,口径才一致。
@@ -119,15 +127,19 @@ fn strictly_after(expression: Expr, order: SortOrder, value: Expr) -> Expr {
     }
 }
 
-/// offset 分页的取数窗口(`PageParams::Offset` 的字段)。
-struct OffsetWindow {
+/// 翻到多深算深:要跳过这么多行时,先在索引里翻到位置再取整行、先问总数看从哪头扫近,才划算(见
+/// [`PgWidgetRepo::list_offset`] / [`PgWidgetRepo::fetch_window`])。更浅的页一条语句就取完,绕一下反而慢。
+const DEEP_OFFSET: u64 = 1_000;
+
+/// offset 分页的请求(`PageParams::Offset` 的字段)。
+struct OffsetRequest {
     page: u64,
     size: u64,
     with_total: bool,
 }
 
-/// cursor 分页的取数窗口(`PageParams::Cursor` 的字段)。
-struct CursorWindow {
+/// cursor 分页的请求(`PageParams::Cursor` 的字段)。
+struct CursorRequest {
     after: Option<Uuid>,
     limit: u64,
 }
@@ -236,41 +248,37 @@ impl PgWidgetRepo {
             .ok_or_else(|| AppError::BadRequest("Invalid cursor".to_owned()))
     }
 
-    /// 本租户一页 offset 列表(+ 可选 total),跑在调用方的租户事务上。
+    /// 本租户一页 offset 列表(+ 可选 total),跑在调用方的租户事务上(几条语句看同一份快照,总数和行才对得上)。
     async fn list_offset(
         connection: &mut PgConnection,
         tenant: TenantId,
-        window: OffsetWindow,
+        request: OffsetRequest,
         owner: Option<&str>,
         sort_by: WidgetSortField,
         order: SortOrder,
     ) -> Result<Page<Widget>, AppError> {
-        // SELECT cols FROM widgets WHERE tenant_id = $t AND deleted_at IS NULL [AND created_by = owner]
-        //   ORDER BY <sort_by> <order>, id <order> LIMIT size OFFSET (page-1)*size
-        // id 作 tiebreaker(同 name/created_at 值时定序);方向随主键一致。
-        let OffsetWindow {
+        let OffsetRequest {
             page,
             size,
             with_total,
-        } = window;
-        let mut query = Self::base_select(tenant, owner);
-        query
-            .columns(COLUMNS)
-            .order_by_expr(sort_expr(sort_by), pg::order(order))
-            .order_by(Widgets::Id, pg::order(order))
-            .limit(size)
-            .offset((page.saturating_sub(1)) * size);
-        let (sql, values) = query.build_sqlx(PostgresQueryBuilder);
-        let records: Vec<WidgetRow> = sqlx::query_as_with(AssertSqlSafe(sql), values)
-            .fetch_all(&mut *connection)
-            .await
-            .map_err(internal)?;
-        let rows: Vec<Widget> = records.into_iter().map(Widget::from).collect();
-
-        let total = if with_total {
-            Some(Self::count_visible(connection, tenant, owner).await?)
+        } = request;
+        let offset = page.saturating_sub(1) * size;
+        // 翻得深:先问总数,离哪头近就从哪头扫。翻得浅:先取行,没取满就到底了,总数直接推出来。
+        let known_total = if with_total && offset >= DEEP_OFFSET {
+            Some(Self::count_visible(&mut *connection, tenant, owner).await?)
         } else {
             None
+        };
+        let window = match known_total {
+            Some(total) => OffsetWindow::new_with_total(offset, size, total),
+            None => OffsetWindow::new(offset, size),
+        };
+        let rows =
+            Self::fetch_window(&mut *connection, tenant, window, owner, sort_by, order).await?;
+        let total = match known_total.or_else(|| total_from_page(offset, size, rows.len())) {
+            _ if !with_total => None,
+            Some(total) => Some(total),
+            None => Some(Self::count_visible(connection, tenant, owner).await?),
         };
         Ok(Page::new_with_offset(
             rows,
@@ -279,11 +287,50 @@ impl PgWidgetRepo {
         ))
     }
 
+    /// 取窗口里的行,返回时已经是 `order` 要的顺序。id 作 tiebreaker(同 name / created_at 值时定序),方向随主键一致。
+    async fn fetch_window(
+        connection: &mut PgConnection,
+        tenant: TenantId,
+        window: OffsetWindow,
+        owner: Option<&str>,
+        sort_by: WidgetSortField,
+        order: SortOrder,
+    ) -> Result<Vec<Widget>, AppError> {
+        if window.take == 0 {
+            return Ok(Vec::new()); // 页码超出范围
+        }
+        let scan_order = match window.from {
+            ScanFrom::Start => order,
+            ScanFrom::End => order.reversed(),
+        };
+        let mut query = Self::base_select(tenant, owner);
+        query.columns(COLUMNS);
+        if window.skip < DEEP_OFFSET {
+            query.limit(window.take).offset(window.skip);
+        } else {
+            // 跳过的行只在索引里走:子查询只取这一页的 id(index-only),再按主键取整行。
+            // 直接 OFFSET 会把跳过的每一行也回表读出来再扔掉。
+            let mut ids = Self::base_select(tenant, owner);
+            ids.column(Widgets::Id)
+                .limit(window.take)
+                .offset(window.skip);
+            order_by(&mut ids, sort_by, scan_order);
+            query.and_where(Expr::col(Widgets::Id).in_subquery(ids));
+        }
+        order_by(&mut query, sort_by, scan_order);
+        let (sql, values) = query.build_sqlx(PostgresQueryBuilder);
+        let records: Vec<WidgetRow> = sqlx::query_as_with(AssertSqlSafe(sql), values)
+            .fetch_all(connection)
+            .await
+            .map_err(internal)?;
+        Ok(window.restore(records.into_iter().map(Widget::from).collect()))
+    }
+
     /// 本租户一页 cursor(keyset)列表,跑在调用方的租户事务上(锚点读同一事务)。
     async fn list_cursor(
         connection: &mut PgConnection,
         tenant: TenantId,
-        window: CursorWindow,
+        request: CursorRequest,
         owner: Option<&str>,
         sort_by: WidgetSortField,
         order: SortOrder,
@@ -293,7 +340,7 @@ impl PgWidgetRepo {
         // `created_at` 序复用 v7 id 单列(零额外查询);其余键用 `(key, id)` 复合,
         // 键值从锚点行读 —— 所以 **cursor payload 仍只是 16 字节 id,换排序键不动它的格式**。
         // 取 limit+1 判 has_more。
-        let CursorWindow { after, limit } = window;
+        let CursorRequest { after, limit } = request;
         let mut query = Self::base_select(tenant, owner);
         query.columns(COLUMNS);
         if let Some(after) = after {
@@ -316,11 +363,7 @@ impl PgWidgetRepo {
             WidgetSortField::CreatedAt => {
                 query.order_by(Widgets::Id, pg::order(order));
             }
-            WidgetSortField::Name => {
-                query
-                    .order_by_expr(sort_expr(sort_by), pg::order(order))
-                    .order_by(Widgets::Id, pg::order(order));
-            }
+            WidgetSortField::Name => order_by(&mut query, sort_by, order),
         }
         query.limit(limit + 1);
         let (sql, values) = query.build_sqlx(PostgresQueryBuilder);
@@ -359,20 +402,20 @@ impl WidgetRepo for PgWidgetRepo {
                 size,
                 with_total,
             } => {
-                let window = OffsetWindow {
+                let request = OffsetRequest {
                     page: *page,
                     size: *size,
                     with_total: *with_total,
                 };
-                Self::list_offset(&mut transaction, tenant, window, owner, sort_by, order).await
+                Self::list_offset(&mut transaction, tenant, request, owner, sort_by, order).await
             }
             PageParams::Cursor { after, limit } => {
                 // widget 的 keyset 锚点是 id(复合键的排序值回表取,见 `anchor()`)。
-                let window = CursorWindow {
+                let request = CursorRequest {
                     after: after.map(|anchor| anchor.id),
                     limit: *limit,
                 };
-                Self::list_cursor(&mut transaction, tenant, window, owner, sort_by, order).await
+                Self::list_cursor(&mut transaction, tenant, request, owner, sort_by, order).await
             }
         }
     }

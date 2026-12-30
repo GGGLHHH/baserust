@@ -935,10 +935,12 @@ use crate::support;
 #[cfg(feature = "pg-conformance")]
 mod pg {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use baserust::features::widget::PgWidgetRepo;
     use baserust::infra::pg;
+    use sqlx::postgres::PgPoolOptions;
     use sqlx::{AssertSqlSafe, PgPool};
     use tokio::time;
 
@@ -971,6 +973,30 @@ mod pg {
         let runtime_pool = bootstrap(&pool).await;
         totals_are_exact_after_concurrent_writes(&PgWidgetRepo::new(runtime_pool.clone())).await;
         runtime_pool.close().await;
+    }
+
+    /// 给 `tenant` 灌 2400 行活着的(u1 建 1800、u2 建 600)和 200 行已删的,另一个组织再来 300 行。
+    /// 创建时刻成批相同,次序全靠 id 定。
+    async fn seed_many(pool: &PgPool, tenant: TenantId) {
+        for (tenant, rows) in [(tenant, 2_600), (fresh_tenant(), 300)] {
+            sqlx::query(
+                "insert into widgets (tenant_id, id, name, created_by, created_at, deleted_at) \
+                 select $1, gen_random_uuid(), md5(n::text), case when n % 4 = 0 then 'u2' else 'u1' end, \
+                        timestamptz '2026-01-01' + (n / 9) * interval '1 second', \
+                        case when n % 13 = 0 then now() end \
+                   from generate_series(1, $2) n",
+            )
+            .bind(tenant.as_uuid())
+            .bind(rows)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        // 可见性信息是新的,只查 id 的扫描才不用回表(生产上由 autovacuum 做)。
+        sqlx::query("vacuum analyze widgets")
+            .execute(pool)
+            .await
+            .unwrap();
     }
 
     /// 最朴素的一页:整个排好序再跳过。深翻页怎么省力都得和它逐行相同。
@@ -1010,24 +1036,7 @@ mod pg {
         let runtime_pool = bootstrap(&pool).await;
         let repo = PgWidgetRepo::new(runtime_pool.clone());
         let tenant = fresh_tenant();
-        for (tenant, rows) in [(tenant, 2_600), (fresh_tenant(), 300)] {
-            sqlx::query(
-                "insert into widgets (tenant_id, id, name, created_by, created_at, deleted_at) \
-                 select $1, gen_random_uuid(), md5(n::text), case when n % 4 = 0 then 'u2' else 'u1' end, \
-                        timestamptz '2026-01-01' + (n / 9) * interval '1 second', \
-                        case when n % 13 = 0 then now() end \
-                   from generate_series(1, $2) n",
-            )
-            .bind(tenant.as_uuid())
-            .bind(rows)
-            .execute(&pool)
-            .await
-            .unwrap();
-        }
-        sqlx::query("vacuum analyze widgets")
-            .execute(&pool)
-            .await
-            .unwrap();
+        seed_many(&pool, tenant).await;
 
         for (owner, total) in [(None, 2_400_u64), (Some("u1"), 1_800), (Some("u2"), 600)] {
             for sort in SORTS {
@@ -1070,6 +1079,175 @@ mod pg {
                 }
             }
         }
+        runtime_pool.close().await;
+    }
+
+    /// widgets 到目前为止被怎么读过(`pg_stat_user_tables`)。
+    #[derive(Clone, Copy, Debug, sqlx::FromRow)]
+    struct TableReads {
+        /// 整表扫描的次数。
+        full_scans: i64,
+        /// 按索引扫描的次数。
+        index_scans: i64,
+        /// 从表里取过多少行(只在索引里走过的不算)。
+        rows: i64,
+        /// 写进来过多少行。
+        inserted: i64,
+    }
+
+    /// 等到读写统计满足 `arrived` 再返回:别的连接的统计在它断开时才一定到账,而断开比 `close()` 返回晚一点点。
+    async fn table_reads(pool: &PgPool, arrived: impl Fn(&TableReads) -> bool) -> TableReads {
+        time::timeout(Duration::from_secs(5), async {
+            loop {
+                let reads: TableReads = sqlx::query_as(
+                    "select seq_scan as full_scans, idx_scan as index_scans, \
+                            seq_tup_read + idx_tup_fetch as rows, n_tup_ins as inserted \
+                       from pg_stat_user_tables where relname = 'widgets'",
+                )
+                .fetch_one(pool)
+                .await
+                .unwrap();
+                if arrived(&reads) {
+                    return reads;
+                }
+                time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("统计应该到账")
+    }
+
+    /// **翻一页只读这一页的行**:每种排序、两个方向、看全部 / 只看一个人的,第一页和最后一页都不整表扫描、不把本组织的行取出来排;
+    /// 正中间的页跳过的那一千多行也不回表。少一条索引、排序和索引对不上,这里就会读到成百上千行。
+    #[sqlx::test(migrations = false)]
+    async fn pg_a_page_reads_only_its_own_rows(pool: PgPool) {
+        // 建表、造数用单独一条连接,用完断开:它自己的读写都到账了才开始量。
+        let setup = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(pool.connect_options().as_ref().clone())
+            .await
+            .unwrap();
+        bootstrap(&setup).await.close().await;
+        // 随机读按固态盘估(线上也该这么配)。缺省值按机械盘估,而这张测试表只有几十页,规划器会觉得整表扫更便宜。
+        sqlx::query(
+            "do $$ begin execute format('alter database %I set random_page_cost = 1.1', current_database()); end $$",
+        )
+        .execute(&setup)
+        .await
+        .unwrap();
+        let tenant = fresh_tenant();
+        seed_many(&setup, tenant).await;
+        setup.close().await;
+        let mut before = table_reads(&pool, |reads| reads.inserted >= 2_900).await;
+
+        let size = 20;
+        for (owner, pages) in [(None, vec![1, 60, 120]), (Some("u1"), vec![1, 90])] {
+            for sort in SORTS {
+                for page in &pages {
+                    let context = format!("{owner:?} {sort:?} page={page}");
+                    let runtime_pool = support::runtime_pool(&pool).await.unwrap();
+                    let params = PageParams::Offset {
+                        page: *page,
+                        size,
+                        with_total: true,
+                    };
+                    let got = PgWidgetRepo::new(runtime_pool.clone())
+                        .list(tenant, &params, owner, sort.0, sort.1)
+                        .await
+                        .unwrap();
+                    assert_eq!(got.items.len() as u64, size, "{context}");
+                    runtime_pool.close().await;
+                    let after = table_reads(&pool, |reads| {
+                        reads.index_scans + reads.full_scans
+                            > before.index_scans + before.full_scans
+                    })
+                    .await;
+                    assert_eq!(after.full_scans, before.full_scans, "{context}:整表扫描了");
+                    let rows = after.rows - before.rows;
+                    assert!(rows <= size as i64, "{context}:读了 {rows} 行");
+                    before = after;
+                }
+            }
+        }
+    }
+
+    /// **总数和这一页的行出自同一刻**:三个人不停地建、删,同时一页页地翻(深的页会按总数从末尾倒着取)。
+    /// 新来的行永远排在一头(时间最新、名字最大),原有的 2400 行次序不变,所以拿到的总数一减就知道这一刻多了几行,
+    /// 进而算得出这一页每个位置上该是哪一行 —— 总数和行要是各看各的,位置就会错开。
+    #[sqlx::test(migrations = false)]
+    async fn pg_total_and_rows_agree_while_others_write(pool: PgPool) {
+        let runtime_pool = bootstrap(&pool).await;
+        let repo = PgWidgetRepo::new(runtime_pool.clone());
+        let tenant = fresh_tenant();
+        seed_many(&pool, tenant).await;
+        // 没人写的时候,各种排法下原有的行依次是谁。
+        let mut listings = Vec::new();
+        for (owner, count) in [(None, 2_400), (Some("u1"), 1_800)] {
+            for sort in SORTS {
+                let fixed = plain_page(&pool, tenant, owner, sort, (count, 0)).await;
+                assert_eq!(fixed.len() as u64, count);
+                listings.push((owner, sort, fixed));
+            }
+        }
+
+        let writing = AtomicUsize::new(3);
+        let writers = (0..3).map(|writer| {
+            let (repo, writing) = (&repo, &writing);
+            async move {
+                for i in 0..120 {
+                    let name = format!("~{writer}-{i}");
+                    let widget = repo.create(tenant, name, Some("u1".into())).await.unwrap();
+                    if i % 3 > 0 {
+                        repo.soft_delete(tenant, widget.id, None).await.unwrap();
+                    }
+                }
+                writing.fetch_sub(1, Ordering::Relaxed);
+            }
+        });
+        let reading = async {
+            let mut turn = 0;
+            while writing.load(Ordering::Relaxed) > 0 {
+                let (owner, sort, fixed) = &listings[turn % listings.len()];
+                // 从倒数第五页翻到越界两页(以原有的行数算),另外在正中间也翻一页。
+                let back = [5, 4, 3, 2, 1, 0, 60][turn / listings.len() % 7];
+                let page = fixed.len() as u64 / 20 + 2 - back;
+                turn += 1;
+                let params = PageParams::Offset {
+                    page,
+                    size: 20,
+                    with_total: true,
+                };
+                let got = repo
+                    .list(tenant, &params, *owner, sort.0, sort.1)
+                    .await
+                    .unwrap();
+                let PageInfo::Offset {
+                    total: Some(total), ..
+                } = got.page_info
+                else {
+                    panic!("应有总数:{:?}", got.page_info);
+                };
+                let context = format!("{owner:?} {sort:?} page={page} total={total}");
+                let offset = (page - 1) * 20;
+                let expected_len = total.saturating_sub(offset).min(20);
+                assert_eq!(got.items.len() as u64, expected_len, "{context}");
+                // 新行在升序的末尾、降序的开头。
+                let newcomers = total as usize - fixed.len();
+                for (i, widget) in got.items.iter().enumerate() {
+                    let position = offset as usize + i;
+                    let expected = match sort.1 {
+                        SortOrder::Asc => fixed.get(position),
+                        SortOrder::Desc => position.checked_sub(newcomers).map(|p| &fixed[p]),
+                    };
+                    match expected {
+                        Some(id) => assert_eq!(widget.id, *id, "{context} 第 {position} 行"),
+                        None => assert!(widget.name.starts_with('~'), "{context} 第 {position} 行"),
+                    }
+                }
+            }
+            assert!(turn > 50, "只翻了 {turn} 次,没测到什么");
+        };
+        future::join(future::join_all(writers), reading).await;
         runtime_pool.close().await;
     }
 
