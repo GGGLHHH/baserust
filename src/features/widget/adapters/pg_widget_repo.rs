@@ -8,9 +8,7 @@
 //! `(tenant_id, …)` 索引)。读方法也一样。连的是运行时账号(非 owner、NOBYPASSRLS),漏写条件也串不了租户。
 
 use async_trait::async_trait;
-use sea_query::{
-    Condition, Expr, ExprTrait, Func, Iden, Order, PostgresQueryBuilder, Query, SelectStatement,
-};
+use sea_query::{Expr, ExprTrait, Func, Iden, Order, PostgresQueryBuilder, Query, SelectStatement};
 use sea_query_sqlx::SqlxBinder;
 use sqlx::{AssertSqlSafe, FromRow, PgConnection, PgPool, Postgres, Transaction};
 use time::OffsetDateTime;
@@ -102,7 +100,7 @@ fn sort_expr(sort: WidgetSortField) -> Expr {
 }
 
 /// 方向敏感的 keyset 比较(`expression` 按 `order` 排在 `value` 之后):asc 取 `>`、desc 取 `<`。
-/// **严格**不等 —— 排除锚点行自身。
+/// **严格**不等 —— 排除锚点行自身。两边也可以是等长的行值(`Expr::tuple`),按字典序比。
 fn strictly_after(expression: Expr, order: SortOrder, value: Expr) -> Expr {
     match order {
         SortOrder::Asc => expression.gt(value),
@@ -123,29 +121,21 @@ struct CursorWindow {
     limit: u64,
 }
 
-/// `(key, id)` 字典序 keyset 谓词,展开成 `key <> a.key OR (key = a.key AND id <> a.id)`
-/// (`<>` 随 order 取 `<`/`>`)。不用行值比较 `(a,b) < (c,d)`:左侧文本键是带 `COLLATE` 的自定义
-/// 表达式,展开形式在任何后端都稳,PG 照样能用 `(name COLLATE "C", id)` 复合索引。
+/// `(key, id)` 字典序 keyset 谓词:行值比较 `(key, id) > (a.key, a.id)`(desc 取 `<`)。
+/// 写成行值而不是展开成 `key > a.key OR (key = a.key AND id > a.id)`:两者等价,但 PG 只拿行值当索引的起点,直接定位到
+/// 锚点;OR 只能从头顺着索引逐行过滤,翻到哪就读到哪,和 OFFSET 一样慢。
 ///
 /// **比较必须复用 `sort_expr`** —— 与 ORDER BY 同一个 collation。两者分叉不会报错,会**漏行**。
-fn keyset_after(key: WidgetSortField, order: SortOrder, anchor: &Widget) -> Condition {
-    let (primary, key_equal) = match key {
-        WidgetSortField::Name => (
-            strictly_after(sort_expr(key), order, Expr::val(anchor.name.clone())),
-            sort_expr(key).eq(anchor.name.clone()),
-        ),
-        WidgetSortField::CreatedAt => (
-            strictly_after(sort_expr(key), order, Expr::val(anchor.created_at)),
-            sort_expr(key).eq(anchor.created_at),
-        ),
+fn keyset_after(key: WidgetSortField, order: SortOrder, anchor: &Widget) -> Expr {
+    let anchor_key = match key {
+        WidgetSortField::Name => Expr::val(anchor.name.clone()),
+        WidgetSortField::CreatedAt => Expr::val(anchor.created_at),
     };
-    Condition::any()
-        .add(primary)
-        .add(Condition::all().add(key_equal).add(strictly_after(
-            Expr::col(Widgets::Id),
-            order,
-            Expr::val(anchor.id),
-        )))
+    strictly_after(
+        Expr::tuple([sort_expr(key), Expr::col(Widgets::Id)]),
+        order,
+        Expr::tuple([anchor_key, Expr::val(anchor.id)]),
+    )
 }
 
 /// widget 仓储的 Postgres 实现(运行时账号的连接池;每个方法一个租户事务)。
@@ -295,7 +285,7 @@ impl PgWidgetRepo {
                 }
                 WidgetSortField::Name => {
                     let anchor = Self::anchor(&mut *connection, tenant, after).await?;
-                    query.cond_where(keyset_after(sort_by, order, &anchor));
+                    query.and_where(keyset_after(sort_by, order, &anchor));
                 }
             }
         }
@@ -594,7 +584,7 @@ mod tests {
         query
             .column(Widgets::Id)
             .from(Widgets::Table)
-            .cond_where(keyset_after(
+            .and_where(keyset_after(
                 WidgetSortField::Name,
                 SortOrder::Desc,
                 &anchor,
@@ -603,16 +593,16 @@ mod tests {
             .order_by(Widgets::Id, Order::Desc);
         let sql = query.to_string(PostgresQueryBuilder);
 
-        // 谓词两处(`name <> a.name`、`name = a.name`)+ ORDER BY 一处,一个都不能少。
+        // 谓词一处 + ORDER BY 一处,一个都不能少。
         assert_eq!(
             sql.matches(r#"COLLATE "C""#).count(),
-            3,
+            2,
             "谓词与 ORDER BY 的 collation 必须一致: {sql}"
         );
-        // tiebreaker 方向随主键(desc → `<`),否则同名行会翻重或翻漏。
+        // 名字和 id 作为一个整体比,方向随 order(desc → `<`):同名行靠 id 接上,不翻重、不翻漏。
         assert!(
-            sql.contains(r#""id" < "#),
-            "tiebreaker 方向应随 order: {sql}"
+            sql.contains(r#"("widgets"."name" COLLATE "C", "id") < ('m', "#),
+            "应是方向随 order 的行值比较: {sql}"
         );
     }
 }

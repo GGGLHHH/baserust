@@ -1,0 +1,3 @@
+drop index widgets_alive_owner_name_id_idx;
+drop index widgets_alive_owner_created_id_idx;
+drop index widgets_alive_created_id_idx;
