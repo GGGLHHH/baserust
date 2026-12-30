@@ -18,7 +18,7 @@ pub enum PoolUsage {
     /// 请求路径(各 schema 的运行时账号):池满了等几秒就放弃,语句有时限。
     Request,
     /// 后台任务与运维工具(投影器、保留期清理、监控落盘、rebuild_search、seed):不设语句时限 —— 它们的批量
-    /// 语句本来就可能跑得久;取连接沿用 sqlx 默认的 30 秒(拿不到就下一轮再来,不急着报错)。
+    /// 语句本来就可能跑得久,只限等锁的时间;取连接沿用 sqlx 默认的 30 秒(拿不到就下一轮再来,不急着报错)。
     Background,
 }
 
@@ -30,6 +30,8 @@ pub struct PoolTuning {
     pub acquire_timeout: Duration,
     /// 单条语句的时限(连接级 `statement_timeout`);`None` = 不限。
     pub statement_timeout: Option<Duration>,
+    /// 等别人的锁最多等多久(连接级 `lock_timeout`,行锁、表锁、advisory lock 都算);`None` = 不单独限。
+    pub lock_timeout: Option<Duration>,
     /// 空闲超过这么久的连接,取出来用之前先 ping 一下(见 [`connect_pool`])。
     pub ping_idle_after: Duration,
     /// 池里常驻的最少连接数。
@@ -59,6 +61,10 @@ impl PoolTuning {
     /// 让 408 总是先到,语句被取消的错误不会抢在前面变成 500。
     pub const REQUEST_STATEMENT_TIMEOUT: Duration = Duration::from_secs(35);
 
+    /// 后台任务等锁最多等多久。正常的锁几十毫秒就放;等这么久,是拿着锁的那个挂住了(进程被挂起、连接半断)。不设的话后台任务会
+    /// 一直停在那条语句上,日志里一行都没有;报了错,任务自己记 WARN、过一会儿重试。
+    pub const BACKGROUND_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
+
     /// 连接空闲多久之后再用要先 ping。取 1 秒:忙的时候每条连接几十毫秒就被复用一次,全都免检;而数据库重启、
     /// 网络把空闲连接掐掉这些事不可能在 1 秒内发生完,所以重启后池里的死连接都会被检出来换掉,不会把错误抛给请求。
     pub const PING_IDLE_AFTER: Duration = Duration::from_secs(1);
@@ -70,6 +76,7 @@ impl PoolTuning {
             PoolUsage::Request => Self {
                 acquire_timeout: Self::REQUEST_ACQUIRE_TIMEOUT,
                 statement_timeout: Some(Self::REQUEST_STATEMENT_TIMEOUT),
+                lock_timeout: None, // 语句时限已经包住
                 ping_idle_after: Self::PING_IDLE_AFTER,
                 // 留一条不回收:sqlx 默认空闲 10 分钟就关连接,之后的第一个请求要现建连接(握手 + 认证)。
                 min_connections: 1,
@@ -78,6 +85,7 @@ impl PoolTuning {
             PoolUsage::Background => Self {
                 acquire_timeout: Duration::from_secs(30),
                 statement_timeout: None,
+                lock_timeout: Some(Self::BACKGROUND_LOCK_TIMEOUT),
                 ping_idle_after: Self::PING_IDLE_AFTER,
                 min_connections: 0,
                 plan_cache: PlanCache::Auto,
@@ -93,7 +101,7 @@ impl PoolTuning {
 /// [`PoolTuning::ping_idle_after`] 的连接 ping —— 实测(`examples/loadgen.rs`,PG 模式,并发 32)列表读的吞吐在小表上高约 20%、几万行的表上高约 7%,
 /// 死连接照样在交给调用方之前被换掉。
 ///
-/// 语句时限经连接的启动参数 `options=-c statement_timeout=…` 设在会话上:只管语句执行,`LISTEN` 之后等通知的连接
+/// 语句时限、等锁时限经连接的启动参数 `options=-c statement_timeout=…` 设在会话上:只管语句执行,`LISTEN` 之后等通知的连接
 /// (widget 事件总线的后台任务)不算在跑语句,不受影响。
 pub async fn connect_pool(
     url: &str,
@@ -117,6 +125,9 @@ pub async fn connect_pool_with(
     }
     if let Some(limit) = tuning.statement_timeout {
         options = options.options([("statement_timeout", format!("{}ms", limit.as_millis()))]);
+    }
+    if let Some(limit) = tuning.lock_timeout {
+        options = options.options([("lock_timeout", format!("{}ms", limit.as_millis()))]);
     }
     let ping_idle_after = tuning.ping_idle_after;
     PgPoolOptions::new()
@@ -289,6 +300,7 @@ mod tests {
             background.statement_timeout, None,
             "后台的批量语句不能被时限误杀"
         );
+        assert_eq!(background.lock_timeout, Some(Duration::from_secs(30)));
         assert_eq!(background.acquire_timeout, Duration::from_secs(30));
     }
 

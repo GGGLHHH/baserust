@@ -1,5 +1,5 @@
 //! 连接池的超时与保活策略(`infra::pg::connect_pool`)打真 PG:
-//! 池满了几秒内报 `PoolTimedOut`(而不是等满 30 秒)、请求路径的语句有时限而后台池没有、`LISTEN` 连接不受语句时限
+//! 池满了几秒内报 `PoolTimedOut`(而不是等满 30 秒)、请求路径的语句有时限而后台池没有、后台池等锁有时限、`LISTEN` 连接不受语句时限
 //! 影响、空闲的死连接在交给调用方之前被换掉。
 //!
 //! 仅 `--features pg-conformance`(`just test-pg`)。只用 app 运行时账号连共享测试库,不建表、不留数据。
@@ -168,6 +168,51 @@ async fn listen_connection_outlives_the_statement_timeout() {
     shutdown.send(true).unwrap();
     receiving.await.unwrap();
     pool.close().await;
+}
+
+/// 后台池等别人的锁有时限:拿着锁的那个挂住了,后台任务要报错、留下日志,不能无声无息地一直停在那条语句上。
+#[tokio::test]
+async fn background_statement_gives_up_on_a_lock_that_is_never_released() {
+    let key: i64 = rand_key();
+    let holder = pool(1, PoolTuning::for_usage(PoolUsage::Background)).await;
+    let mut held = holder.begin().await.expect("开事务");
+    sqlx::query("select pg_advisory_xact_lock($1)")
+        .bind(key)
+        .execute(&mut *held)
+        .await
+        .expect("占住锁");
+
+    let tuning = PoolTuning {
+        lock_timeout: Some(Duration::from_millis(300)),
+        ..PoolTuning::for_usage(PoolUsage::Background)
+    };
+    let waiting = pool(1, tuning).await;
+    let started = Instant::now();
+    let refused = sqlx::query("select pg_advisory_xact_lock($1)")
+        .bind(key)
+        .execute(&waiting)
+        .await
+        .expect_err("锁一直没放");
+    let code = refused
+        .as_database_error()
+        .and_then(|error| error.code().map(|code| code.into_owned()));
+    assert_eq!(code.as_deref(), Some("55P03"), "{refused}");
+    assert!(started.elapsed() < Duration::from_secs(10), "没有按时放弃");
+
+    held.rollback().await.expect("放开锁");
+    sqlx::query("select pg_advisory_xact_lock($1)")
+        .bind(key)
+        .execute(&waiting)
+        .await
+        .expect("锁放了就拿得到");
+    waiting.close().await;
+    holder.close().await;
+}
+
+/// 不和别的测试撞的 advisory lock 编号。
+fn rand_key() -> i64 {
+    let bytes = Uuid::now_v7().into_bytes();
+    i64::from_be_bytes(bytes[8..].try_into().expect("8 字节"))
 }
 
 /// 空闲超过 `ping_idle_after` 的连接,取出来之前先 ping:对端已经断开的(数据库重启过)被悄悄换成新连接,
