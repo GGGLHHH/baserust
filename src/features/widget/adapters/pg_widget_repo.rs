@@ -8,6 +8,7 @@
 //! `tenant_id = $1`(第一道,走 `(tenant_id, …)` 索引)。连的是运行时账号(非 owner、NOBYPASSRLS),漏写条件也串不了租户。
 
 use async_trait::async_trait;
+use sea_query::extension::postgres::PgFunc;
 use sea_query::{
     Condition, Expr, ExprTrait, Func, Iden, Order, PostgresQueryBuilder, Query, SelectStatement,
 };
@@ -202,6 +203,23 @@ impl PgWidgetRepo {
         query
     }
 
+    /// 按子查询给出的 id 取行。`ids` 是从 [`Self::base_select`] 来的,看不看得见由它管。
+    ///
+    /// 规划器把行数估错时(刚导入的组织、换成通用计划的语句,常被估成 1 行),这条语句的两处写法决定了是读一页还是读几百万行:
+    /// - **`id = any(array(子查询))`,不写 `id in (子查询)`**:数组先算好,子查询只跑一次。`in` 是半连接(`= any(子查询)` 也是),
+    ///   会被排成外层每取一行就把子查询重跑一遍。
+    /// - **这一层只有租户和 id 两个条件**:同一条语句看的是同一份快照,软删和归属里层已经筛过。再写一遍,`where deleted_at is null`
+    ///   的部分索引就用得上了,会被排成把那里面整个组织(或这个人)的条目读一遍、逐条对 id。
+    fn select_by_ids(tenant: TenantId, ids: SelectStatement) -> SelectStatement {
+        let ids = Func::cust("ARRAY").arg(ids);
+        let mut query = Query::select();
+        query
+            .from(Widgets::Table)
+            .and_where(Expr::col(Widgets::TenantId).eq(tenant.as_uuid()))
+            .and_where(Expr::col(Widgets::Id).eq(PgFunc::any(ids)));
+        query
+    }
+
     /// 看得见几行(列表的 total 与 `count` 共用),跑在调用方的租户事务上。
     async fn count_visible(
         connection: &mut PgConnection,
@@ -303,21 +321,19 @@ impl PgWidgetRepo {
             ScanFrom::Start => order,
             ScanFrom::End => order.reversed(),
         };
-        let mut query = Self::base_select(tenant, owner);
-        query.columns(COLUMNS);
-        if window.skip < DEEP_OFFSET {
-            query.limit(window.take).offset(window.skip);
+        let mut page = Self::base_select(tenant, owner);
+        page.limit(window.take).offset(window.skip);
+        order_by(&mut page, sort_by, scan_order);
+        let mut query = if window.skip < DEEP_OFFSET {
+            page
         } else {
-            // 跳过的行只在索引里走:子查询只取这一页的 id(index-only),再按主键取整行。
-            // 直接 OFFSET 会把跳过的每一行也回表读出来再扔掉。
-            let mut ids = Self::base_select(tenant, owner);
-            ids.column(Widgets::Id)
-                .limit(window.take)
-                .offset(window.skip);
-            order_by(&mut ids, sort_by, scan_order);
-            query.and_where(Expr::col(Widgets::Id).in_subquery(ids));
-        }
-        order_by(&mut query, sort_by, scan_order);
+            // 跳过的行只在索引里走:这一页先只取 id(index-only),再按 id 取整行。直接 OFFSET 会把跳过的每一行也回表读出来再扔掉。
+            page.column(Widgets::Id);
+            let mut rows = Self::select_by_ids(tenant, page);
+            order_by(&mut rows, sort_by, scan_order);
+            rows
+        };
+        query.columns(COLUMNS);
         let (sql, values) = query.build_sqlx(PostgresQueryBuilder);
         let records: Vec<WidgetRow> = sqlx::query_as_with(AssertSqlSafe(sql), values)
             .fetch_all(connection)
@@ -633,6 +649,24 @@ fn map_db_err(error: sqlx::Error) -> AppError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 深翻页取整行的两处写法(为什么这么写见 [`PgWidgetRepo::select_by_ids`])。写回去结果不变,只在数据多、规划器估错行数时才慢,
+    /// 所以钉住 SQL 的形状。
+    #[test]
+    fn rows_are_looked_up_by_an_array_of_ids() {
+        let tenant = TenantId::try_new(Uuid::now_v7()).unwrap();
+        let mut ids = PgWidgetRepo::base_select(tenant, Some("u1"));
+        ids.column(Widgets::Id);
+        let sql = PgWidgetRepo::select_by_ids(tenant, ids).to_string(PostgresQueryBuilder);
+
+        let (outer, inner) = sql
+            .split_once(r#""id" = ANY(ARRAY("#)
+            .unwrap_or_else(|| panic!("应先把 id 收成数组: {sql}"));
+        for repeated in ["deleted_at", "created_by"] {
+            assert!(!outer.contains(repeated), "外层不该再筛一遍: {sql}");
+            assert!(inner.contains(repeated), "由里层筛: {sql}");
+        }
+    }
 
     /// keyset 谓词与 ORDER BY **必须用同一个 collation**:分叉不会报错,只会静默漏行。
     /// 行为对拍归 PG conformance(要 DB);这条无 DB 也能钉住 SQL 形状,守住那个静默失败。

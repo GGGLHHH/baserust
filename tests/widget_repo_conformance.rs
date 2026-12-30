@@ -1038,7 +1038,8 @@ mod pg {
 
     use baserust::features::widget::PgWidgetRepo;
     use baserust::infra::pg;
-    use sqlx::postgres::PgPoolOptions;
+    use baserust::kernel::pagination::Page;
+    use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
     use sqlx::{AssertSqlSafe, PgPool};
     use tokio::time;
 
@@ -1080,23 +1081,26 @@ mod pg {
         runtime_pool.close().await;
     }
 
+    /// 一条语句给 `tenant` 导入 `rows` 行:u1 建 3/4、u2 建 1/4,每 13 行有 1 行是已删的。创建时刻成批相同,次序全靠 id 定。
+    async fn import(pool: &PgPool, tenant: TenantId, rows: i32) {
+        sqlx::query(
+            "insert into widgets (tenant_id, id, name, created_by, created_at, deleted_at) \
+             select $1, gen_random_uuid(), md5(n::text), case when n % 4 = 0 then 'u2' else 'u1' end, \
+                    timestamptz '2026-01-01' + (n / 9) * interval '1 second', \
+                    case when n % 13 = 0 then now() end \
+               from generate_series(1, $2) n",
+        )
+        .bind(tenant.as_uuid())
+        .bind(rows)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
     /// 给 `tenant` 灌 2400 行活着的(u1 建 1800、u2 建 600)和 200 行已删的,另一个组织再来 300 行。
-    /// 创建时刻成批相同,次序全靠 id 定。
     async fn seed_many(pool: &PgPool, tenant: TenantId) {
-        for (tenant, rows) in [(tenant, 2_600), (fresh_tenant(), 300)] {
-            sqlx::query(
-                "insert into widgets (tenant_id, id, name, created_by, created_at, deleted_at) \
-                 select $1, gen_random_uuid(), md5(n::text), case when n % 4 = 0 then 'u2' else 'u1' end, \
-                        timestamptz '2026-01-01' + (n / 9) * interval '1 second', \
-                        case when n % 13 = 0 then now() end \
-                   from generate_series(1, $2) n",
-            )
-            .bind(tenant.as_uuid())
-            .bind(rows)
-            .execute(pool)
-            .await
-            .unwrap();
-        }
+        import(pool, tenant, 2_600).await;
+        import(pool, fresh_tenant(), 300).await;
         // 可见性信息是新的,只查 id 的扫描才不用回表(生产上由 autovacuum 做)。
         support::vacuum(pool, "widgets").await;
     }
@@ -1184,92 +1188,164 @@ mod pg {
         runtime_pool.close().await;
     }
 
-    /// widgets 到目前为止被怎么读过(`pg_stat_user_tables`)。
+    /// widgets 被读了多少(`pg_stat_user_tables`)。
     #[derive(Clone, Copy, Debug, sqlx::FromRow)]
     struct TableReads {
         /// 整表扫描的次数。
         full_scans: i64,
-        /// 按索引扫描的次数。
-        index_scans: i64,
         /// 从表里取过多少行(只在索引里走过的不算)。
         rows: i64,
-        /// 写进来过多少行。
-        inserted: i64,
     }
 
-    /// 等到读写统计满足 `arrived` 再返回:别的连接的统计在它断开时才一定到账,而断开比 `close()` 返回晚一点点。
-    async fn table_reads(pool: &PgPool, arrived: impl Fn(&TableReads) -> bool) -> TableReads {
-        time::timeout(Duration::from_secs(5), async {
-            loop {
-                let reads: TableReads = sqlx::query_as(
-                    "select seq_scan as full_scans, idx_scan as index_scans, \
-                            seq_tup_read + idx_tup_fetch as rows, n_tup_ins as inserted \
-                       from pg_stat_user_tables where relname = 'widgets'",
-                )
-                .fetch_one(pool)
-                .await
-                .unwrap();
-                if arrived(&reads) {
-                    return reads;
-                }
-                time::sleep(Duration::from_millis(5)).await;
-            }
-        })
+    /// 只有一条连接的池:读了多少行,要在读它们的那条连接上催着落账([`flush_reads`])。
+    async fn single_connection(options: PgConnectOptions) -> PgPool {
+        PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap()
+    }
+
+    /// 读写统计默认攒着、最多一秒才落一次账;催 `connection` 在这条语句结束时就落。
+    async fn flush_reads(connection: &PgPool) {
+        sqlx::query("select pg_stat_force_next_flush()")
+            .execute(connection)
+            .await
+            .unwrap();
+    }
+
+    /// 到目前为止一共读了多少。
+    async fn table_reads(pool: &PgPool) -> TableReads {
+        sqlx::query_as(
+            "select seq_scan as full_scans, seq_tup_read + idx_tup_fetch as rows \
+               from pg_stat_user_tables where relname = 'widgets'",
+        )
+        .fetch_one(pool)
         .await
-        .expect("统计应该到账")
+        .unwrap()
+    }
+
+    /// 用 `reader` 这条连接翻一页,连同这一页读了多少一起返回。
+    async fn list_and_measure(
+        pool: &PgPool,
+        reader: &PgPool,
+        tenant: TenantId,
+        params: &PageParams,
+        owner: Option<&str>,
+        (sort_by, order): (WidgetSortField, SortOrder),
+    ) -> (Page<Widget>, TableReads) {
+        let before = table_reads(pool).await;
+        let page = PgWidgetRepo::new(reader.clone())
+            .list(tenant, params, owner, sort_by, order)
+            .await
+            .unwrap();
+        flush_reads(reader).await;
+        let after = table_reads(pool).await;
+        let reads = TableReads {
+            full_scans: after.full_scans - before.full_scans,
+            rows: after.rows - before.rows,
+        };
+        (page, reads)
     }
 
     /// **翻一页只读这一页的行**:每种排序、两个方向、看全部 / 只看一个人的,第一页和最后一页都不整表扫描、不把本组织的行取出来排;
     /// 正中间的页跳过的那一千多行也不回表。少一条索引、排序和索引对不上,这里就会读到成百上千行。
     #[sqlx::test(migrations = false)]
     async fn pg_a_page_reads_only_its_own_rows(pool: PgPool) {
-        // 建表、造数用单独一条连接,用完断开:它自己的读写都到账了才开始量。
-        let setup = PgPoolOptions::new()
-            .max_connections(1)
-            .connect_with(pool.connect_options().as_ref().clone())
-            .await
-            .unwrap();
-        bootstrap(&setup).await.close().await;
+        let owner = single_connection(pool.connect_options().as_ref().clone()).await;
+        let runtime_pool = bootstrap(&owner).await;
         // 随机读按固态盘估(线上也该这么配)。缺省值按机械盘估,而这张测试表只有几十页,规划器会觉得整表扫更便宜。
         sqlx::query(
             "do $$ begin execute format('alter database %I set random_page_cost = 1.1', current_database()); end $$",
         )
-        .execute(&setup)
+        .execute(&owner)
         .await
         .unwrap();
         let tenant = fresh_tenant();
-        seed_many(&setup, tenant).await;
-        setup.close().await;
-        let mut before = table_reads(&pool, |reads| reads.inserted >= 2_900).await;
+        seed_many(&owner, tenant).await;
+        flush_reads(&owner).await;
+        let reader = single_connection(runtime_pool.connect_options().as_ref().clone()).await;
 
         let size = 20;
-        for (owner, pages) in [(None, vec![1, 60, 120]), (Some("u1"), vec![1, 90])] {
+        for (created_by, pages) in [(None, vec![1, 60, 120]), (Some("u1"), vec![1, 90])] {
             for sort in SORTS {
                 for page in &pages {
-                    let context = format!("{owner:?} {sort:?} page={page}");
-                    let runtime_pool = support::runtime_pool(&pool).await.unwrap();
+                    let context = format!("{created_by:?} {sort:?} page={page}");
                     let params = PageParams::Offset {
                         page: *page,
                         size,
                         with_total: true,
                     };
-                    let got = PgWidgetRepo::new(runtime_pool.clone())
-                        .list(tenant, &params, owner, sort.0, sort.1)
-                        .await
-                        .unwrap();
+                    let (got, reads) =
+                        list_and_measure(&owner, &reader, tenant, &params, created_by, sort).await;
                     assert_eq!(got.items.len() as u64, size, "{context}");
-                    runtime_pool.close().await;
-                    let after = table_reads(&pool, |reads| {
-                        reads.index_scans + reads.full_scans
-                            > before.index_scans + before.full_scans
-                    })
-                    .await;
-                    assert_eq!(after.full_scans, before.full_scans, "{context}:整表扫描了");
-                    let rows = after.rows - before.rows;
-                    assert!(rows <= size as i64, "{context}:读了 {rows} 行");
-                    before = after;
+                    assert_eq!(reads.full_scans, 0, "{context}:整表扫描了");
+                    assert!(
+                        reads.rows <= size as i64,
+                        "{context}:读了 {} 行",
+                        reads.rows
+                    );
                 }
             }
+        }
+        for used in [reader, runtime_pool, owner] {
+            used.close().await;
+        }
+    }
+
+    /// **规划器估错了行数,深翻页也只读跳过的那些和这一页**。新导入的组织在统计信息里还不存在,规划器当它只有 1 行;语句跑多了换成
+    /// 通用计划,「某个人的」也会估成 1 行。取整行的那层要是写成 `id in (子查询)`,这时每碰一行就把子查询重跑一遍,三千行的组织翻一页要读
+    /// 几百万行 —— 结果照样对,只有读的行数看得出来。
+    #[sqlx::test(migrations = false)]
+    async fn pg_deep_pages_stay_cheap_when_estimates_are_wrong(pool: PgPool) {
+        let owner = single_connection(pool.connect_options().as_ref().clone()).await;
+        let runtime_pool = bootstrap(&owner).await;
+        // 统计信息停在导入之前;新行也还没标成「整页可见」,只在索引里走的扫描每一条都要回表看一眼 —— 所以跳过的也算读了。
+        sqlx::query("alter table widgets set (autovacuum_enabled = off)")
+            .execute(&owner)
+            .await
+            .unwrap();
+        for _ in 0..5 {
+            import(&owner, fresh_tenant(), 400).await;
+        }
+        sqlx::query("analyze widgets")
+            .execute(&owner)
+            .await
+            .unwrap();
+        let tenant = fresh_tenant();
+        import(&owner, tenant, 3_000).await;
+        flush_reads(&owner).await;
+
+        let size = 20;
+        for plan in ["force_custom_plan", "force_generic_plan"] {
+            let options = runtime_pool.connect_options().as_ref().clone();
+            let reader = single_connection(options.options([("plan_cache_mode", plan)])).await;
+            for created_by in [None, Some("u1")] {
+                for sort in SORTS {
+                    for page in [51, 90] {
+                        let context = format!("{plan} {created_by:?} {sort:?} page={page}");
+                        let params = PageParams::Offset {
+                            page,
+                            size,
+                            with_total: false,
+                        };
+                        let (got, reads) =
+                            list_and_measure(&owner, &reader, tenant, &params, created_by, sort)
+                                .await;
+                        assert_eq!(got.items.len() as u64, size, "{context}");
+                        let expected = page * size + size;
+                        assert!(
+                            reads.rows <= expected as i64,
+                            "{context}:读了 {} 行,应该不超过 {expected}",
+                            reads.rows
+                        );
+                    }
+                }
+            }
+            reader.close().await;
+        }
+        for used in [runtime_pool, owner] {
+            used.close().await;
         }
     }
 
