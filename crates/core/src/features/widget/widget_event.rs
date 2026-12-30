@@ -8,8 +8,8 @@ use crate::kernel::tenant_id::TenantId;
 
 /// widget 变更事件(领域事件)。线格式(SSE 帧 / 总线负载的 JSON,`type` 标签)在 `adapters::http::dto`。
 ///
-/// **每个变体都带租户**([`WidgetEvent::tenant_id`]):总线是全实例广播(内存 / PG NOTIFY / NATS 都不分租户频道),
-/// SSE handler 逐帧**先比租户**、再比 owner —— 不带租户的帧没法判定归属,只能丢。租户随总线负载一起序列化
+/// **每个变体都带租户**([`WidgetEvent::tenant_id`]):外部频道(PG NOTIFY / NATS)不分租户、全实例广播,进了进程才按租户
+/// 分给订阅者;SSE handler 逐帧**先比租户**、再比 owner —— 不带租户的帧没法判定归属,只能丢。租户随总线负载一起序列化
 /// (线格式 `adapters::http::dto::WidgetEvent` 的 `tenant_id`),跨实例也不丢。
 ///
 /// **每个变体都带得出 owner**([`WidgetEvent::owner`])—— SSE handler 要按 `Access` 逐帧过滤,

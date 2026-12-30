@@ -341,7 +341,7 @@ mod tests {
             Arc::new(StaticUserDirectory::new()),
             bus.clone(),
         );
-        let mut subscription = bus.subscribe().await.unwrap();
+        let mut subscription = bus.subscribe(T).await.unwrap();
         let created = service
             .create(T, CreateWidget { name: "evt".into() }, &ctx())
             .await
@@ -350,10 +350,10 @@ mod tests {
             .await
             .expect("1s 内应收到事件")
             .expect("总线不应关闭");
-        match got {
+        match &*got {
             WidgetEvent::Created { tenant_id, widget } => {
                 assert_eq!(widget.id, created.id);
-                assert_eq!(tenant_id, T, "事件带写入时的租户");
+                assert_eq!(*tenant_id, T, "事件带写入时的租户");
             }
             other => panic!("期待 Created,得到 {other:?}"),
         }
@@ -373,14 +373,14 @@ mod tests {
             .create(T, CreateWidget { name: "d".into() }, &ctx)
             .await
             .unwrap();
-        let mut subscription = bus.subscribe().await.unwrap();
+        let mut subscription = bus.subscribe(T).await.unwrap();
         service.delete(T, widget.id, None, &ctx).await.unwrap();
         let got = time::timeout(Duration::from_secs(1), subscription.recv())
             .await
             .unwrap()
             .unwrap();
         assert_eq!(
-            got,
+            *got,
             WidgetEvent::Deleted {
                 tenant_id: T,
                 id: widget.id,

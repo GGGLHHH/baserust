@@ -79,7 +79,7 @@ impl PoolTuning {
 /// 死连接照样在交给调用方之前被换掉。
 ///
 /// 语句时限经连接的启动参数 `options=-c statement_timeout=…` 设在会话上:只管语句执行,`LISTEN` 之后等通知的连接
-/// (`PgEventBus` 的订阅)不算在跑语句,不受影响。
+/// (widget 事件总线的后台任务)不算在跑语句,不受影响。
 pub async fn connect_pool(
     url: &str,
     max_connections: u32,
@@ -189,7 +189,7 @@ impl DerefMut for ReadTransaction {
 
 /// 开一个**只读**的租户事务。租户上下文同 [`tenant_transaction`];查完让它离开作用域就行,不 commit(类型上就没有):
 ///
-/// ```ignore
+/// ```text
 /// let mut transaction = pg::tenant_read_transaction(&self.pool, tenant).await?;
 /// let row = query.fetch_optional(&mut *transaction).await?;
 /// // 到这里就完了

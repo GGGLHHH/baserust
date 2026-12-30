@@ -36,8 +36,8 @@ use crate::features::search::{PgSearchIndexRepo, SearchIndexRepo};
 use crate::features::tenants::{MemberEnrichment, MemberSearchIndex, TenantAdminService};
 use crate::features::users::{ProfileDirectory, UserAdminService, UserSearchIndex};
 use crate::features::widget::{
-    EventBus, InMemoryWidgetRepo, MemoryEventBus, NatsEventBus, PgEventBus, PgWidgetRepo,
-    UserDirectory, WidgetRepo, WidgetService,
+    BrokerEventBus, EventBus, InMemoryWidgetRepo, MemoryEventBus, PgWidgetRepo, UserDirectory,
+    WidgetRepo, WidgetService,
 };
 use crate::infra::bounded_hasher::BoundedHasher;
 use crate::infra::config::{
@@ -225,6 +225,8 @@ pub struct BackgroundTasks {
     pub auth_retention: Option<AuthRetentionJob>,
     /// 发件箱、会话这些只增不减的表的保留期清理。
     pub table_retentions: Vec<TableRetention>,
+    /// 把别的实例发的 widget 事件收进来分给本进程的 SSE 连接(NATS / PG 总线才有;内存总线不用)。
+    pub widget_event_receiver: Option<Arc<BrokerEventBus>>,
 }
 
 impl AppState {
@@ -276,10 +278,17 @@ impl AppState {
 
         // 事件总线(SSE 范式)—— IoC 选择链:NATS_URL → NATS(多实例默认);
         // 无则有 app pool → PG LISTEN/NOTIFY(已有 PG 不加组件的退路);都无 → 内存(单实例兜底)。
-        let widget_events: Arc<dyn EventBus> = match (&config.nats_url, &app_pool) {
-            (Some(url), _) if needs_app => Arc::new(NatsEventBus::try_new(url).await?),
-            (_, Some(pool)) => Arc::new(PgEventBus::new(pool.clone())),
-            _ => {
+        // 前两种要有后台任务把事件收进来(`widget_event_receiver`),内存的不用。
+        let widget_event_receiver = match (&config.nats_url, &app_pool) {
+            (Some(url), _) if needs_app => {
+                Some(Arc::new(BrokerEventBus::try_new_with_nats(url).await?))
+            }
+            (_, Some(pool)) => Some(Arc::new(BrokerEventBus::new_with_postgres(pool.clone()))),
+            _ => None,
+        };
+        let widget_events: Arc<dyn EventBus> = match &widget_event_receiver {
+            Some(bus) => bus.clone(),
+            None => {
                 if needs_app {
                     tracing::warn!("未设 NATS_URL 且无 app pool,事件总线使用内存实现(单实例)");
                 }
@@ -710,6 +719,7 @@ impl AppState {
                 auth_projector,
                 auth_retention,
                 table_retentions,
+                widget_event_receiver,
             },
         })
     }
@@ -758,7 +768,7 @@ async fn connect_redis(config: &Config) -> anyhow::Result<Option<RedisClient>> {
 
 /// 装配 outbox relay(JetStream 交付腿)。规则:设了 `NATS_URL` 且本进程持有对应 schema 的 pg pool
 /// 才起该 schema 的 relay —— idm relay 归 needs_idm 进程、app relay 归 needs_app 进程(单体 Both 两个都起)。
-/// 无 nats(脚手架默认)→ 空 Vec,不外发事件(P4 的 list 走回退)。nats 设了但连不上 → fail-fast(同 NatsEventBus)。
+/// 无 nats(脚手架默认)→ 空 Vec,不外发事件(P4 的 list 走回退)。nats 设了但连不上 → fail-fast(同 widget 事件总线)。
 async fn build_outbox_relays(
     config: &Config,
     mount: Mount,
@@ -775,7 +785,7 @@ async fn build_outbox_relays(
     if idm_source.is_none() && app_source.is_none() {
         return Ok(Vec::new()); // nats 设了但本进程无相关 schema pool → 无可 relay
     }
-    // 与 NatsEventBus::try_new 同哲学:nats 挂着起不来。
+    // 与 BrokerEventBus::try_new_with_nats 同哲学:nats 挂着起不来。
     let publisher: Arc<dyn EventPublisher> = Arc::new(JetStreamPublisher::try_new(nats_url).await?);
     // poll_interval/batch:P1 纯轮询的合理默认;P2 叠 NOTIFY 降延迟。
     let poll_interval = Duration::from_secs(1);

@@ -6,12 +6,14 @@
 #![cfg(feature = "pg-conformance")]
 
 use std::env;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use baserust::features::widget::{EventBus, PgEventBus, WidgetEvent};
+use baserust::features::widget::{BrokerEventBus, EventBus, WidgetEvent};
 use baserust::infra::pg::{self, PoolTuning, PoolUsage};
-use baserust::kernel::tenant_id::DEFAULT_TENANT_ID;
+use baserust::kernel::tenant_id::TenantId;
 use sqlx::PgPool;
+use tokio::sync::watch;
 use tokio::time;
 use uuid::Uuid;
 
@@ -134,7 +136,8 @@ async fn request_pool_applies_the_production_statement_timeout() {
     pool.close().await;
 }
 
-/// `LISTEN` 连接(`PgEventBus` 的订阅,SSE 用)等通知的时间不算语句执行:等得比语句时限久,照样收得到事件。
+/// `LISTEN` 连接(事件总线的后台任务用,连接参数和请求路径的池一样)等通知的时间不算语句执行:等得比语句时限久,
+/// 照样收得到事件。
 #[tokio::test]
 async fn listen_connection_outlives_the_statement_timeout() {
     let tuning = PoolTuning {
@@ -142,32 +145,27 @@ async fn listen_connection_outlives_the_statement_timeout() {
         ..request_tuning()
     };
     let pool = pool(2, tuning).await;
-    let bus = PgEventBus::new(pool.clone());
-    let mut subscription = bus.subscribe().await.expect("订阅");
+    let bus = Arc::new(BrokerEventBus::new_with_postgres(pool.clone()));
+    let (shutdown, receiver) = watch::channel(false);
+    let receiving = tokio::spawn(bus.clone().run(receiver));
+    // 共享测试库上别的测试也在往同一个频道发事件:用自己的租户,只收自己的。
+    let tenant = TenantId::try_new(Uuid::now_v7()).unwrap();
+    let mut subscription = bus.subscribe(tenant).await.expect("订阅");
 
     time::sleep(Duration::from_millis(1200)).await;
-    let id = Uuid::now_v7();
-    bus.publish(WidgetEvent::Deleted {
-        tenant_id: DEFAULT_TENANT_ID,
-        id,
+    let event = WidgetEvent::Deleted {
+        tenant_id: tenant,
+        id: Uuid::now_v7(),
         created_by: None,
-    })
-    .await;
-
-    // 共享测试库上别的测试也在往同一个频道发事件:一直读到自己发的那条。
-    let received = time::timeout(Duration::from_secs(5), async {
-        loop {
-            match subscription.recv().await {
-                Some(WidgetEvent::Deleted { id: got, .. }) if got == id => break true,
-                Some(_) => {}
-                None => break false,
-            }
-        }
-    })
-    .await
-    .expect("5 秒内应收到事件");
-    assert!(received, "订阅不应被语句时限断开");
-    drop(subscription);
+    };
+    bus.publish(event.clone()).await;
+    let received = time::timeout(Duration::from_secs(5), subscription.recv())
+        .await
+        .expect("5 秒内应收到事件")
+        .expect("订阅不应被语句时限断开");
+    assert_eq!(*received, event);
+    shutdown.send(true).unwrap();
+    receiving.await.unwrap();
     pool.close().await;
 }
 

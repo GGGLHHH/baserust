@@ -14,7 +14,7 @@ mod http_support;
 use std::sync::Arc;
 
 use baserust::features::widget::{
-    InMemoryWidgetRepo, StaticUserDirectory, WidgetRepo, WidgetService,
+    EventBus, InMemoryWidgetRepo, MemoryEventBus, StaticUserDirectory, WidgetRepo, WidgetService,
 };
 use baserust::kernel::authorization::{Permission, Policy};
 use futures_util::future;
@@ -49,15 +49,13 @@ fn policy() -> Policy {
     ])
 }
 
-/// 起一个服务,widget 仓储换成 `repo`。
-async fn serve_with(repo: Arc<dyn WidgetRepo>) -> TestServer {
+/// 起一个服务,widget 仓储和事件总线换成给定的。
+async fn serve_with(repo: Arc<dyn WidgetRepo>, events: Arc<dyn EventBus>) -> TestServer {
     TestServer::start_with(|state| {
         state.policy = Arc::new(policy());
-        state.widgets = WidgetService::new(
-            repo,
-            Arc::new(StaticUserDirectory::new()),
-            state.widget_events.clone(),
-        );
+        state.widgets =
+            WidgetService::new(repo, Arc::new(StaticUserDirectory::new()), events.clone());
+        state.widget_events = events;
     })
     .await
 }
@@ -506,7 +504,11 @@ async fn concurrent_writes_have_one_winner(server: &TestServer) {
 
 // ── 入口 1:内存(零 DB)──
 async fn memory_server() -> TestServer {
-    serve_with(Arc::new(InMemoryWidgetRepo::new())).await
+    serve_with(
+        Arc::new(InMemoryWidgetRepo::new()),
+        Arc::new(MemoryEventBus::new()),
+    )
+    .await
 }
 
 #[tokio::test]
@@ -532,49 +534,77 @@ async fn memory_concurrent_writes_have_one_winner() {
 // ── 入口 2:PG(需 --features pg-conformance;运行时账号连临时库,RLS 真的生效)──
 #[cfg(feature = "pg-conformance")]
 mod pg {
-    use baserust::features::widget::PgWidgetRepo;
+    use baserust::features::widget::{BrokerEventBus, PgWidgetRepo};
     use sqlx::PgPool;
+    use tokio::sync::watch;
+    use tokio::task::JoinHandle;
 
     use super::*;
     use crate::support;
 
-    /// 临时库建好 app schema,起一个 widget 走 PG 的服务。
-    async fn pg_server(pool: &PgPool) -> (TestServer, PgPool) {
-        support::bootstrap_app_schema(pool)
-            .await
-            .expect("bootstrap app schema + 跑 migrations/app");
-        let runtime_pool = support::runtime_pool(pool)
-            .await
-            .expect("运行时账号连临时库");
-        let server = serve_with(Arc::new(PgWidgetRepo::new(runtime_pool.clone()))).await;
-        (server, runtime_pool)
+    /// 一个 widget 数据、事件都走 PG 的服务。
+    struct PgServer {
+        server: TestServer,
+        runtime_pool: PgPool,
+        /// 收 widget 事件的后台任务和它的关停信号。
+        receiving: JoinHandle<()>,
+        shutdown: watch::Sender<bool>,
+    }
+
+    impl PgServer {
+        /// 临时库建好 app schema,起服务。
+        async fn start(pool: &PgPool) -> Self {
+            support::bootstrap_app_schema(pool)
+                .await
+                .expect("bootstrap app schema + 跑 migrations/app");
+            let runtime_pool = support::runtime_pool(pool)
+                .await
+                .expect("运行时账号连临时库");
+            let events = Arc::new(BrokerEventBus::new_with_postgres(runtime_pool.clone()));
+            let (shutdown, receiver) = watch::channel(false);
+            let receiving = tokio::spawn(events.clone().run(receiver));
+            let repo = Arc::new(PgWidgetRepo::new(runtime_pool.clone()));
+            Self {
+                server: serve_with(repo, events).await,
+                runtime_pool,
+                receiving,
+                shutdown,
+            }
+        }
+
+        /// 收尾:断开全部连接,sqlx 才删得掉这个临时库。
+        async fn stop(self) {
+            self.shutdown.send(true).unwrap();
+            self.receiving.await.unwrap();
+            self.runtime_pool.close().await;
+        }
     }
 
     #[sqlx::test(migrations = false)]
     async fn pg_writes_are_checked_in_order(pool: PgPool) {
-        let (server, runtime_pool) = pg_server(&pool).await;
-        writes_are_checked_in_order(&server).await;
-        runtime_pool.close().await;
+        let pg = PgServer::start(&pool).await;
+        writes_are_checked_in_order(&pg.server).await;
+        pg.stop().await;
     }
 
     #[sqlx::test(migrations = false)]
     async fn pg_events_follow_successful_writes(pool: PgPool) {
-        let (server, runtime_pool) = pg_server(&pool).await;
-        events_follow_successful_writes(&server).await;
-        runtime_pool.close().await;
+        let pg = PgServer::start(&pool).await;
+        events_follow_successful_writes(&pg.server).await;
+        pg.stop().await;
     }
 
     #[sqlx::test(migrations = false)]
     async fn pg_totals_agree_at_every_boundary(pool: PgPool) {
-        let (server, runtime_pool) = pg_server(&pool).await;
-        totals_agree_at_every_boundary(&server).await;
-        runtime_pool.close().await;
+        let pg = PgServer::start(&pool).await;
+        totals_agree_at_every_boundary(&pg.server).await;
+        pg.stop().await;
     }
 
     #[sqlx::test(migrations = false)]
     async fn pg_concurrent_writes_have_one_winner(pool: PgPool) {
-        let (server, runtime_pool) = pg_server(&pool).await;
-        concurrent_writes_have_one_winner(&server).await;
-        runtime_pool.close().await;
+        let pg = PgServer::start(&pool).await;
+        concurrent_writes_have_one_winner(&pg.server).await;
+        pg.stop().await;
     }
 }

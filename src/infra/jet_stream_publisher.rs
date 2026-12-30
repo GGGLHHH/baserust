@@ -1,5 +1,5 @@
 //! JetStream 发布端 —— durable events(P1)的投递通道,relay(P3)拉 [`crate::infra::outbox::OutboxSource`]
-//! 后调本模块发布。**与 `src/features/widget/adapters/bus.rs` 的 `NatsEventBus` 是两条平行路径,互不复用**:
+//! 后调本模块发布。**与 `src/features/widget/adapters/bus.rs` 的 NATS 总线是两条平行路径,互不复用**:
 //! 那条是 core NATS、fire-and-forget、无回放(SSE 场景够用);这条要durable(consumer 可回放)+
 //! server 端去重(`Nats-Msg-Id`),所以上 JetStream —— 语义不同,故意不共享抽象。
 //!
@@ -45,7 +45,7 @@ pub struct JetStreamPublisher {
 }
 
 impl JetStreamPublisher {
-    /// 启动期连接 + **幂等** ensure stream,fail-fast(同 `NatsEventBus::try_new` 的哲学:
+    /// 启动期连接 + **幂等** ensure stream,fail-fast(同 widget 事件总线连 NATS 的哲学:
     /// NATS 挂着进程起不来,好过带着一个连不上的发布端悄悄跑)。
     /// 流已存在就把配置更新成这里写的(改了保留窗口、上限,重启即生效),重复执行结果一样 —— 多进程/重启并发调用安全。
     pub async fn try_new(nats_url: &str) -> anyhow::Result<Self> {

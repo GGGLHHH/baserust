@@ -6,6 +6,7 @@
 //! 端口归**消费方**:widget 只声明"我要什么",窄接口、typed 到自己的领域类型,不做通用总线。
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use uuid::Uuid;
@@ -115,17 +116,20 @@ pub trait UserDirectory: Send + Sync {
 /// 契约(各实现一致,`event_bus_conformance` 一份契约全实现跑):
 /// - **fire-and-forget**:publish 失败只落日志,绝不让写操作失败;
 /// - **best-effort、无回放**:订阅只收订阅之后的事件,断线丢事件(要回放 = 事件表 + 游标,另一个范式);
+/// - **按租户分发**:订阅时说好要哪个租户的,别的租户的事件不会送来、也不会唤醒订阅者。这是省事,不是授权 —— 能不能看
+///   仍由 SSE handler 逐帧判;
 /// - 慢消费者掉队(Lagged)跳过继续,不断流。
 #[async_trait]
 pub trait EventBus: Send + Sync {
     /// fire-and-forget:失败只落日志(warn),**绝不让写操作失败**。
     async fn publish(&self, event: WidgetEvent);
-    /// 新订阅,从订阅时刻起收事件(无回放)。
-    async fn subscribe(&self) -> Result<Box<dyn EventSubscription>, AppError>;
+    /// 新订阅 `tenant` 的事件,从订阅时刻起收(无回放)。
+    async fn subscribe(&self, tenant: TenantId) -> Result<Box<dyn EventSubscription>, AppError>;
 }
 
 /// 一条订阅。`None` = 总线关闭(SSE 流随之正常结束,浏览器 EventSource 自动重连)。
 #[async_trait]
 pub trait EventSubscription: Send {
-    async fn recv(&mut self) -> Option<WidgetEvent>;
+    /// 下一条事件。同一个进程里的订阅者拿到的是同一份(`Arc`),不各拷一遍。
+    async fn recv(&mut self) -> Option<Arc<WidgetEvent>>;
 }

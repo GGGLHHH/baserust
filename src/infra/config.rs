@@ -264,7 +264,7 @@ pub struct Config {
     pub ops_db_sslmode: String,
 
     /// NATS 地址,`NATS_URL`(如 `nats://localhost:2224`,本地 compose 主机端口)—— widget 事件总线选择链的**最高优先**:
-    /// 设了 → NatsEventBus(多实例默认);没设但有 app pool → PgEventBus(LISTEN/NOTIFY 退路);
+    /// 设了 → 走 NATS(多实例默认);没设但有 app pool → 走 PG(LISTEN/NOTIFY 退路);
     /// 都没有 → 内存(单实例,最终 fallback)。装配在组合根 `AppState::try_new`。
     #[serde(default)]
     pub nats_url: Option<String>,

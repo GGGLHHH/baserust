@@ -2,6 +2,7 @@
 //! 互转(`dto`)、调用例(`WidgetService`)。业务规则不写在这里。
 
 use std::convert::Infallible;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::State;
@@ -433,9 +434,9 @@ pub async fn widget_events(
     let access = state
         .policy
         .data_access(&user.0, &scope.0, Permission::WidgetReadAll);
-    let subscription = state.widget_events.subscribe().await?;
+    let subscription = state.widget_events.subscribe(tenant).await?;
     // recv() → SSE 帧;None(总线关)→ 流结束。json_data 对我们的类型不会失败,失败即结束流(ok()?)。
-    // 不在可见域内的帧:continue 跳过(丢帧 ≠ 断流 —— 广播里本就混着别人的事件)。
+    // 不在可见域内的帧:continue 跳过(丢帧 ≠ 断流 —— 同租户的频道里本就混着别人的事件)。
     // 在线连接数指标:守卫随流存活,客户端断开(流被丢弃)时自动 -1。
     let guard = SseConnectionGuard::new("widgets");
     let frames = stream::unfold(
@@ -443,13 +444,13 @@ pub async fn widget_events(
         move |(mut subscription, access, guard)| async move {
             loop {
                 let event = subscription.recv().await?;
-                // 第一道:租户。别的租户的帧连 owner 都不必看。
+                // 第一道:租户。总线在进程内已经按租户分发,正常到不了这里;但那是为了少唤醒,不是授权,能不能看仍在这里判。
                 if event.tenant_id() != tenant || !access.allows_created_by(event.owner()) {
                     continue;
                 }
                 let frame = Event::default()
                     .event(event.name())
-                    .json_data(WidgetEvent::from(event))
+                    .json_data(WidgetEvent::from(Arc::unwrap_or_clone(event)))
                     .ok()?;
                 let item: Result<Event, Infallible> = Ok(frame);
                 return Some((item, (subscription, access, guard)));
