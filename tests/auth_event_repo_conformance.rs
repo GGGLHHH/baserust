@@ -471,6 +471,7 @@ async fn memory_satisfies_auth_event_contract() {
 #[cfg(feature = "pg-conformance")]
 mod pg {
     use super::*;
+    use crate::support;
     use baserust::features::auth_audit::{InMemoryAuthEventRepo, PgAuthEventRepo};
     use sqlx::PgPool;
     use std::env;
@@ -510,6 +511,34 @@ mod pg {
         PgPool::connect(&url)
             .await
             .expect("连 search_system 账号失败(先 `just up` + `just db-ensure-roles`)")
+    }
+
+    /// 积压刚好是整数批也一次删完;正好在界线上的留着。
+    #[sqlx::test(migrations = false)]
+    async fn a_large_backlog_is_deleted_in_one_run(database: PgPool) {
+        let pool =
+            support::migrated_schema(&database, "search", &sqlx::migrate!("migrations/search"))
+                .await;
+        let cutoff = fixture().t;
+        sqlx::query(
+            "insert into auth_event (id, event_type, occurred_at, channel, outcome, event_seq) \
+             select gen_random_uuid(), 'auth.login_succeeded', $1 - age * interval '1 second', 'public', 'success', age \
+             from generate_series(0, 10000) age",
+        )
+        .bind(cutoff)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let repo = PgAuthEventRepo::new(pool.clone());
+
+        assert_eq!(repo.delete_older_than(cutoff).await.unwrap(), 10_000);
+
+        let kept: Vec<OffsetDateTime> = sqlx::query_scalar("select occurred_at from auth_event")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(kept, [cutoff]);
+        pool.close().await;
     }
 
     #[tokio::test]

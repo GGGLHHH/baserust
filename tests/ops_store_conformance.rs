@@ -10,7 +10,8 @@
 use baserust::infra::monitor::histogram::Histogram;
 use baserust::infra::monitor::store::{
     DbOperationTotals, LogEntry, LogPage, LogQuery, MemoryOpsStore, MinuteRecord, OpsStore,
-    PeriodTotals, RouteTotals, SeriesRow, Service, Severity, Tier, hour_start,
+    PeriodTotals, PurgeCounts, Retention, RouteTotals, SeriesRow, Service, Severity, Tier,
+    hour_start,
 };
 use baserust::kernel::time_range::TimeRange;
 use time::{Duration, OffsetDateTime};
@@ -294,18 +295,112 @@ async fn contract(store: &dyn OpsStore, fixture: &Fixture) {
     assert_eq!(store.logs(&base).await.unwrap().total, 0);
 }
 
+/// 写进去的各分钟:距 `now` 多久、多少次请求。请求数是 2 的幂,从合计就看得出留下了哪几行。
+const AGES: [(Duration, u64); 6] = [
+    (Retention::MINUTE, 1),
+    (Retention::MINUTE.saturating_add(Duration::MINUTE), 2),
+    (Retention::DETAIL, 4),
+    (Retention::DETAIL.saturating_add(Duration::HOUR), 8),
+    (Retention::HOUR, 16),
+    (Retention::HOUR.saturating_add(Duration::HOUR), 32),
+];
+
+/// 保留期的边界:刚满期的留着,再早一格的才删。库里不能有别的数据。
+async fn purge_contract(store: &dyn OpsStore, now: OffsetDateTime) -> PurgeCounts {
+    let fixture = Fixture {
+        instance: "retention".into(),
+        hour: now,
+        tag: "retention".into(),
+    };
+    for (age, requests) in AGES {
+        let record = minute_record(&fixture, -age.whole_minutes(), requests, 1);
+        store.record_minute(&record).await.unwrap();
+    }
+    let expiring = -Retention::LOGS.whole_minutes();
+    store
+        .insert_logs(&[
+            log(&fixture, expiring, Severity::Warn, "kept", None),
+            log(&fixture, expiring - 1, Severity::Warn, "expired", None),
+        ])
+        .await
+        .unwrap();
+
+    let purged = store.purge(now).await.unwrap();
+
+    let minutes = store
+        .series(Tier::Minute, since_the_oldest(now), Duration::MINUTE)
+        .await
+        .unwrap();
+    assert_eq!(requests_of(&minutes), [1]);
+    assert_eq!(purged.minutes, 5);
+    let LogPage { logs, total } = store
+        .logs(&LogQuery {
+            page: 1,
+            size: 10,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!((logs[0].entry.body.as_str(), total), ("retention kept", 1));
+    assert_eq!(purged.logs, 1);
+    purged
+}
+
+fn since_the_oldest(now: OffsetDateTime) -> TimeRange {
+    TimeRange {
+        from: now - Retention::HOUR - Duration::DAY,
+        to: now,
+    }
+}
+
+fn requests_of(series: &[SeriesRow]) -> Vec<u64> {
+    series.iter().map(|row| row.totals.requests).collect()
+}
+
 #[tokio::test]
 async fn memory_store_conforms() {
     let store = MemoryOpsStore::new();
     contract(&store, &fixture()).await;
 }
 
+#[tokio::test]
+async fn memory_store_keeps_rows_until_they_expire() {
+    let store = MemoryOpsStore::new();
+    purge_contract(&store, hour_start(OffsetDateTime::now_utc())).await;
+}
+
 #[cfg(feature = "pg-conformance")]
 mod pg {
     use super::*;
+    use crate::support;
     use baserust::infra::monitor::pg_ops_store::PgOpsStore;
     use sqlx::PgPool;
     use std::env;
+
+    /// 小时数据和接口 / 数据库明细在 PG 里单独存,各有各的期限;明细按天的汇总跟着一起减。
+    #[sqlx::test(migrations = false)]
+    async fn pg_store_keeps_rows_until_they_expire(database: PgPool) {
+        let pool =
+            support::migrated_schema(&database, "ops", &sqlx::migrate!("migrations/ops")).await;
+        let store = PgOpsStore::new(pool.clone());
+        let now = hour_start(OffsetDateTime::now_utc());
+
+        let purged = purge_contract(&store, now).await;
+
+        let range = since_the_oldest(now);
+        let hours = store
+            .series(Tier::Hour, range, Duration::HOUR)
+            .await
+            .unwrap();
+        assert_eq!(requests_of(&hours), [16, 8, 4, 2, 1]);
+        assert_eq!(purged.hours, 1);
+        let routes = store.route_totals(range).await.unwrap();
+        assert_eq!(routes[0].totals.requests, 1 + 2 + 4);
+        let operations = store.db_operation_totals(range).await.unwrap();
+        assert_eq!(operations[0].totals.latency.total(), 3 * 2);
+        assert_eq!(purged.details, 3 + 3);
+        pool.close().await;
+    }
 
     #[tokio::test]
     async fn pg_store_conforms() {
