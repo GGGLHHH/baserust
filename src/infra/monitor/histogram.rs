@@ -4,7 +4,8 @@
 pub const BOUNDS_MS: [f64; 13] = [
     1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0, 10000.0,
 ];
-const SLOTS: usize = BOUNDS_MS.len() + 1;
+/// 桶数:[`BOUNDS_MS`] 各桶 + 溢出桶。
+pub const SLOTS: usize = BOUNDS_MS.len() + 1;
 
 /// 延迟直方图:[`BOUNDS_MS`] 各桶 + 溢出桶的累计计数。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -1,19 +1,23 @@
 //! [`OpsStore`] 的 Postgres 实现(ops schema,role=ops;表见 `migrations/ops`)。
 //! 落一分钟 = 一个事务:写分钟表 + 累加进小时表与小时明细(upsert 相加,直方图用 `add_buckets`)。
 
-use std::collections::BTreeMap;
-
 use async_trait::async_trait;
 use serde_json::Value;
 use sqlx::postgres::PgRow;
-use sqlx::{AssertSqlSafe, PgConnection, PgPool, Row};
-use time::OffsetDateTime;
+use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool, Postgres, QueryBuilder, Row};
+use time::{Duration, OffsetDateTime};
 
-use super::histogram::Histogram;
+use super::histogram::{Histogram, SLOTS};
 use super::store::{
     DbOperationTotals, InstanceDbOperationTotals, InstanceRouteTotals, LogEntry, LogPage, LogQuery,
     MinuteRecord, OpsStore, PeriodTotals, PurgeCounts, Retention, RouteTotals, SeriesRow, Service,
     Severity, StoredLog, Tier, hour_start,
+};
+use crate::infra::offset_window::{MatchCount, OffsetWindow, ScanFrom, total_from_page};
+use crate::infra::pg::{BEGIN_READ_SNAPSHOT, saturating_i64};
+use crate::infra::rollup_range::{RollupRange, TimeBounds};
+use crate::infra::substring_search::{
+    BEGIN_LOOKUP, SAMPLE_ROWS, TermLookup, contains_pattern, has_grams,
 };
 use crate::kernel::time_range::TimeRange;
 
@@ -33,11 +37,6 @@ impl PgOpsStore {
 const TOTAL_COLUMNS: &str = "requests, errors_4xx, errors_5xx, latency_buckets, db_calls, db_latency_buckets, \
      outbox_published, outbox_failures, projector_processed, projector_failed, in_flight_max, \
      pool_in_use_max, pool_max, sse_max, projector_pending_max, rss_bytes_max, cpu_percent_max";
-
-/// 计数 → PG bigint(超出范围饱和到 `i64::MAX`)。
-fn saturating_i64(value: u64) -> i64 {
-    i64::try_from(value).unwrap_or(i64::MAX)
-}
 
 /// 取出每条日志的同一个字段,作为批量插入的一列。
 fn column<'log, T>(logs: &'log [LogEntry], field: impl Fn(&'log LogEntry) -> T) -> Vec<T> {
@@ -108,6 +107,334 @@ async fn upsert_totals(
         .map(|_| ())
 }
 
+/// `sum(列)`,别名就是列名。
+fn total(column: &str) -> String {
+    format!("coalesce(sum({column}), 0)::bigint as {column}")
+}
+
+/// 直方图逐桶求和,别名就是列名。按下标逐个 `sum`:比拆成行再聚合快一个数量级;桶数取自 [`Histogram`],两边不会对不上。
+fn bucket_totals(column: &str) -> String {
+    let slots: Vec<String> = (1..=SLOTS)
+        .map(|slot| format!("coalesce(sum({column}[{slot}]), 0)::bigint"))
+        .collect();
+    format!("array[{}] as {column}", slots.join(", "))
+}
+
+/// [`TOTAL_COLUMNS`] 各列的聚合,和 [`PeriodTotals::merge`] 同口径:计数相加、直方图逐桶相加、读数取大。
+fn total_aggregates() -> String {
+    TOTAL_COLUMNS
+        .split(", ")
+        .map(|column| {
+            let column = column.trim();
+            if column.ends_with("_buckets") {
+                bucket_totals(column)
+            } else if column.ends_with("_max") {
+                format!("max({column}) as {column}")
+            } else {
+                total(column)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// 一种明细的两层表(列名相同,时间列分别是 `day` / `bucket`)。
+struct DetailTables {
+    columns: &'static str,
+    daily: &'static str,
+    hourly: &'static str,
+}
+
+/// 范围内的明细行:整天读按天的合计(迁移 0013),头尾不满一天的零头读小时行。
+fn push_detail_slices(query: &mut QueryBuilder<Postgres>, range: TimeRange, tables: DetailTables) {
+    let DetailTables {
+        columns,
+        daily,
+        hourly,
+    } = tables;
+    let cells = RollupRange::new(range.into(), Duration::DAY);
+    query.push(format!("select {columns} from {daily} where "));
+    match cells.whole {
+        Some(TimeBounds {
+            from: Some(from),
+            to: Some(to),
+        }) => {
+            query
+                .push("day >= ")
+                .push_bind(from.date())
+                .push(" and day < ")
+                .push_bind(to.date());
+        }
+        Some(_) | None => {
+            query.push("false");
+        }
+    }
+    for edge in cells.edges {
+        query
+            .push(format!(
+                " union all select {columns} from {hourly} where bucket >= "
+            ))
+            .push_bind(edge.from)
+            .push(" and bucket < ")
+            .push_bind(edge.to);
+    }
+}
+
+/// 没有关键词和请求 id 时,日志总数从 `log_record_hour` 算;那两个条件汇总表里没有这一维。
+fn counted_by_rollup(query: &LogQuery) -> bool {
+    query.query.is_none() && query.request_id.is_none()
+}
+
+/// 汇总表和原始表都有的几个条件(接在 `where true` 后面)。
+fn push_log_kind(sql: &mut QueryBuilder<Postgres>, query: &LogQuery) {
+    // WARN 以上 = 全部(只收 WARN 和 ERROR),不用写条件。
+    match query.min_severity {
+        Some(Severity::Error) => {
+            sql.push(" and severity = 'ERROR'");
+        }
+        Some(Severity::Warn) => {
+            sql.push(" and severity in ('WARN', 'ERROR')");
+        }
+        None => {}
+    }
+    if let Some(instance) = &query.instance {
+        sql.push(" and instance = ").push_bind(instance.clone());
+    }
+    if let Some(service) = query.service {
+        sql.push(" and service = ").push_bind(service.as_str());
+    }
+}
+
+fn push_log_time(sql: &mut QueryBuilder<Postgres>, column: &str, bounds: TimeBounds) {
+    if let Some(from) = bounds.from {
+        sql.push(format!(" and {column} >= ")).push_bind(from);
+    }
+    if let Some(to) = bounds.to {
+        sql.push(format!(" and {column} < ")).push_bind(to);
+    }
+}
+
+/// 日志的查询条件,和其中的关键词怎么找。
+#[derive(Clone, Copy)]
+struct LogSearch<'query> {
+    query: &'query LogQuery,
+    lookup: TermLookup,
+}
+
+/// 日志查询的全部条件(接在 `where true` 后面)。列表和 count 共用。
+fn push_log_filters(sql: &mut QueryBuilder<Postgres>, search: LogSearch<'_>) {
+    let LogSearch { query, lookup } = search;
+    push_log_time(
+        sql,
+        "ts",
+        TimeBounds {
+            from: query.from,
+            to: query.to,
+        },
+    );
+    push_log_kind(sql, query);
+    if let Some(request_id) = &query.request_id {
+        sql.push(" and request_id = ").push_bind(request_id.clone());
+    }
+    if let Some(term) = &query.query {
+        // 少见的词先用二字组索引(迁移 0014)圈候选行,再用 ILIKE 复核(怎么选见 infra::substring_search)。
+        if lookup == TermLookup::Index {
+            sql.push(" and search_grams(body, target, route) @> search_grams(")
+                .push_bind(term.clone())
+                .push(")");
+        }
+        push_log_contains(sql, term);
+    }
+}
+
+/// 正文 / 来源模块 / 接口里有一个包含这个词。
+fn push_log_contains(sql: &mut QueryBuilder<Postgres>, term: &str) {
+    let pattern = contains_pattern(term);
+    sql.push(" and (body ilike ")
+        .push_bind(pattern.clone())
+        .push(" or target ilike ")
+        .push_bind(pattern.clone())
+        .push(" or route ilike ")
+        .push_bind(pattern)
+        .push(")");
+}
+
+fn stored_log(row: &PgRow) -> anyhow::Result<StoredLog> {
+    let severity: String = row.try_get("severity")?;
+    let attributes: String = row.try_get("attributes")?;
+    let service: String = row.try_get("service")?;
+    let status: Option<i32> = row.try_get("status")?;
+    Ok(StoredLog {
+        id: row.try_get("id")?,
+        entry: LogEntry {
+            timestamp: row.try_get("ts")?,
+            instance: row.try_get("instance")?,
+            service: service.parse().unwrap_or(Service::App),
+            severity: severity.parse().unwrap_or(Severity::Warn),
+            target: row.try_get("target")?,
+            body: row.try_get("body")?,
+            request_id: row.try_get("request_id")?,
+            method: row.try_get("method")?,
+            route: row.try_get("route")?,
+            status: status.and_then(|status| u16::try_from(status).ok()),
+            duration_ms: row.try_get("duration_ms")?,
+            attributes: serde_json::from_str(&attributes).unwrap_or_default(),
+        },
+    })
+}
+
+impl PgOpsStore {
+    /// 取一页日志(和顺手带回来的总数):里层只取主键,外层按主键取整行(深翻页时跳过的行不回表)。
+    async fn fetch_logs(
+        connection: &mut PgConnection,
+        search: LogSearch<'_>,
+        window: OffsetWindow,
+        count: MatchCount,
+    ) -> anyhow::Result<(Vec<StoredLog>, Option<u64>)> {
+        if window.take == 0 {
+            return Ok((Vec::new(), None));
+        }
+        let direction = match window.from {
+            ScanFrom::Start => "desc",
+            ScanFrom::End => "asc",
+        };
+        let mut sql: QueryBuilder<Postgres> = QueryBuilder::new(
+            "select id, ts, instance, service, severity, target, body, request_id, method, route, status, \
+             duration_ms, attributes::text as attributes",
+        );
+        sql.push(match count {
+            MatchCount::Include => {
+                ", matched from (select id, count(*) over () as matched from log_record where true"
+            }
+            MatchCount::Skip => " from (select id from log_record where true",
+        });
+        push_log_filters(&mut sql, search);
+        sql.push(format!(" order by ts {direction}, id {direction} limit "))
+            .push_bind(saturating_i64(window.take))
+            .push(" offset ")
+            .push_bind(saturating_i64(window.skip))
+            .push(format!(
+                ") page join log_record using (id) order by ts {direction}, id {direction}"
+            ));
+        let rows = sql.build().fetch_all(connection).await?;
+        let total: Option<i64> = match rows.first() {
+            Some(row) if count == MatchCount::Include => Some(row.try_get("matched")?),
+            Some(_) | None => None,
+        };
+        let logs: anyhow::Result<Vec<StoredLog>> = rows.iter().map(stored_log).collect();
+        Ok((window.restore(logs?), total.map(non_negative_u64)))
+    }
+
+    /// 关键词怎么找:切不出二字组的只能扫;否则抽样看它常不常见。没有关键词时用不到,不查。
+    async fn log_term_lookup(
+        connection: &mut PgConnection,
+        query: &LogQuery,
+    ) -> anyhow::Result<TermLookup> {
+        let Some(term) = query.query.as_deref().filter(|term| has_grams(term)) else {
+            return Ok(TermLookup::Scan);
+        };
+        let mut sql: QueryBuilder<Postgres> =
+            QueryBuilder::new("select count(*) filter (where true");
+        push_log_contains(&mut sql, term);
+        sql.push(
+            ") as matched, count(*) as sampled \
+             from (select body, target, route from log_record order by ts desc, id desc limit ",
+        )
+        .push_bind(SAMPLE_ROWS)
+        .push(") newest");
+        let row = sql.build().fetch_one(connection).await?;
+        Ok(TermLookup::from_sample(
+            row.try_get("matched")?,
+            row.try_get("sampled")?,
+        ))
+    }
+
+    async fn log_page(
+        connection: &mut PgConnection,
+        search: LogSearch<'_>,
+    ) -> anyhow::Result<LogPage> {
+        let query = search.query;
+        let offset = query.offset();
+        if counted_by_rollup(query) {
+            let total = Self::rolled_up_log_total(connection, query).await?;
+            let window = OffsetWindow::new_with_total(offset, query.size, total);
+            let (logs, total) = match window.from {
+                ScanFrom::Start => {
+                    let (logs, _) =
+                        Self::fetch_logs(connection, search, window, MatchCount::Skip).await?;
+                    (logs, total)
+                }
+                // 从末尾数的位置取决于总数:两条语句之间有日志写入或清理就会错位,所以在同一份快照里重读总数再取。
+                ScanFrom::End => {
+                    let mut snapshot = connection.begin_with(BEGIN_READ_SNAPSHOT).await?;
+                    let total = Self::rolled_up_log_total(&mut snapshot, query).await?;
+                    let window = OffsetWindow::new_with_total(offset, query.size, total);
+                    let (logs, _) =
+                        Self::fetch_logs(&mut snapshot, search, window, MatchCount::Skip).await?;
+                    (logs, total)
+                }
+            };
+            return Ok(LogPage { logs, total });
+        }
+        let (logs, matched) = Self::fetch_logs(
+            connection,
+            search,
+            OffsetWindow::new(offset, query.size),
+            match search.lookup {
+                TermLookup::Index => MatchCount::Include,
+                TermLookup::Scan => MatchCount::Skip,
+            },
+        )
+        .await?;
+        let total = match matched.or_else(|| total_from_page(offset, query.size, logs.len())) {
+            Some(total) => total,
+            None => Self::counted_log_total(connection, search).await?,
+        };
+        Ok(LogPage { logs, total })
+    }
+
+    async fn rolled_up_log_total(
+        connection: &mut PgConnection,
+        query: &LogQuery,
+    ) -> anyhow::Result<u64> {
+        let range = RollupRange::new(
+            TimeBounds {
+                from: query.from,
+                to: query.to,
+            },
+            Duration::HOUR,
+        );
+        let mut sql: QueryBuilder<Postgres> = QueryBuilder::new("select 0::bigint");
+        if let Some(whole) = range.whole {
+            sql.push(
+                " + (select coalesce(sum(records), 0)::bigint from log_record_hour where true",
+            );
+            push_log_time(&mut sql, "hour", whole);
+            push_log_kind(&mut sql, query);
+            sql.push(")");
+        }
+        for edge in range.edges {
+            sql.push(" + (select count(*) from log_record where true");
+            push_log_time(&mut sql, "ts", edge.into());
+            push_log_kind(&mut sql, query);
+            sql.push(")");
+        }
+        let total: i64 = sql.build_query_scalar().fetch_one(connection).await?;
+        Ok(non_negative_u64(total))
+    }
+
+    async fn counted_log_total(
+        connection: &mut PgConnection,
+        search: LogSearch<'_>,
+    ) -> anyhow::Result<u64> {
+        let mut sql: QueryBuilder<Postgres> =
+            QueryBuilder::new("select count(*) from log_record where true");
+        push_log_filters(&mut sql, search);
+        let total: i64 = sql.build_query_scalar().fetch_one(connection).await?;
+        Ok(non_negative_u64(total))
+    }
+}
+
 fn totals_from_row(row: &PgRow) -> sqlx::Result<PeriodTotals> {
     let latency_buckets: Vec<i64> = row.try_get("latency_buckets")?;
     let db_latency_buckets: Vec<i64> = row.try_get("db_latency_buckets")?;
@@ -131,15 +458,6 @@ fn totals_from_row(row: &PgRow) -> sqlx::Result<PeriodTotals> {
         rss_bytes_max: rss_bytes_max.map(non_negative_u64),
         cpu_percent_max: row.try_get("cpu_percent_max")?,
     })
-}
-
-/// LIKE 元字符转义 + 包 `%...%`(与内存实现的 `contains` 同口径)。
-fn ilike_contains(term: &str) -> String {
-    let escaped = term
-        .replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_");
-    format!("%{escaped}%")
 }
 
 #[async_trait]
@@ -237,19 +555,27 @@ impl OpsStore for PgOpsStore {
         Ok(())
     }
 
-    async fn series(&self, tier: Tier, range: TimeRange) -> anyhow::Result<Vec<SeriesRow>> {
+    async fn series(
+        &self,
+        tier: Tier,
+        range: TimeRange,
+        step: Duration,
+    ) -> anyhow::Result<Vec<SeriesRow>> {
         let TimeRange { from, to } = range;
         let table = match tier {
             Tier::Minute => "metric_minute",
             Tier::Hour => "metric_hour",
         };
+        // 分格和相加都在库里做:7 天的分钟行有上万条,搬进进程再加要几百毫秒。
         // 表名来自上面的 match(常量),时间是绑定参数。
         let rows = sqlx::query(AssertSqlSafe(format!(
-            "select instance, bucket, {TOTAL_COLUMNS} from {table} \
-             where bucket >= $1 and bucket < $2 order by bucket, instance"
+            "select instance, date_bin(make_interval(secs => $3), bucket, $1) as bucket, {} from {table} \
+             where bucket >= $1 and bucket < $2 group by 1, 2 order by 2, 1",
+            total_aggregates()
         )))
         .bind(from)
         .bind(to)
+        .bind(step.as_seconds_f64())
         .fetch_all(&self.pool)
         .await?;
         let series: sqlx::Result<Vec<SeriesRow>> = rows
@@ -266,147 +592,96 @@ impl OpsStore for PgOpsStore {
     }
 
     async fn route_totals(&self, range: TimeRange) -> anyhow::Result<Vec<InstanceRouteTotals>> {
-        let TimeRange { from, to } = range;
-        let rows = sqlx::query(
-            "select instance, method, route, requests, errors_4xx, errors_5xx, latency_buckets \
-             from route_hour where bucket >= $1 and bucket < $2",
-        )
-        .bind(from)
-        .bind(to)
-        .fetch_all(&self.pool)
-        .await?;
-        let mut by_route: BTreeMap<(String, String, String), RouteTotals> = BTreeMap::new();
-        for row in &rows {
-            let instance: String = row.try_get("instance")?;
-            let method: String = row.try_get("method")?;
-            let route: String = row.try_get("route")?;
-            let latency_buckets: Vec<i64> = row.try_get("latency_buckets")?;
-            let totals = by_route
-                .entry((instance, method.clone(), route.clone()))
-                .or_insert_with(|| RouteTotals {
-                    method,
-                    route,
-                    ..Default::default()
-                });
-            totals.requests += non_negative_u64(row.try_get("requests")?);
-            totals.errors_4xx += non_negative_u64(row.try_get("errors_4xx")?);
-            totals.errors_5xx += non_negative_u64(row.try_get("errors_5xx")?);
-            totals
-                .latency
-                .add(&Histogram::from_counts(&latency_buckets));
-        }
-        Ok(by_route
-            .into_iter()
-            .map(|((instance, _, _), totals)| InstanceRouteTotals { instance, totals })
-            .collect())
+        let mut query: QueryBuilder<Postgres> = QueryBuilder::new(format!(
+            "select instance, method, route, {}, {}, {}, {} from (",
+            total("requests"),
+            total("errors_4xx"),
+            total("errors_5xx"),
+            bucket_totals("latency_buckets"),
+        ));
+        push_detail_slices(
+            &mut query,
+            range,
+            DetailTables {
+                columns: "instance, method, route, requests, errors_4xx, errors_5xx, latency_buckets",
+                daily: "route_day",
+                hourly: "route_hour",
+            },
+        );
+        query.push(
+            r#") details group by instance, method, route
+               order by instance collate "C", method collate "C", route collate "C""#,
+        );
+        let rows = query.build().fetch_all(&self.pool).await?;
+        let totals: sqlx::Result<Vec<InstanceRouteTotals>> = rows
+            .iter()
+            .map(|row| {
+                let latency_buckets: Vec<i64> = row.try_get("latency_buckets")?;
+                Ok(InstanceRouteTotals {
+                    instance: row.try_get("instance")?,
+                    totals: RouteTotals {
+                        method: row.try_get("method")?,
+                        route: row.try_get("route")?,
+                        requests: non_negative_u64(row.try_get("requests")?),
+                        errors_4xx: non_negative_u64(row.try_get("errors_4xx")?),
+                        errors_5xx: non_negative_u64(row.try_get("errors_5xx")?),
+                        latency: Histogram::from_counts(&latency_buckets),
+                    },
+                })
+            })
+            .collect();
+        Ok(totals?)
     }
 
     async fn db_operation_totals(
         &self,
         range: TimeRange,
     ) -> anyhow::Result<Vec<InstanceDbOperationTotals>> {
-        let TimeRange { from, to } = range;
-        let rows = sqlx::query(
-            "select instance, operation, latency_buckets from db_op_hour \
-             where bucket >= $1 and bucket < $2",
-        )
-        .bind(from)
-        .bind(to)
-        .fetch_all(&self.pool)
-        .await?;
-        let mut by_operation: BTreeMap<(String, String), DbOperationTotals> = BTreeMap::new();
-        for row in &rows {
-            let instance: String = row.try_get("instance")?;
-            let operation: String = row.try_get("operation")?;
-            let latency_buckets: Vec<i64> = row.try_get("latency_buckets")?;
-            by_operation
-                .entry((instance, operation.clone()))
-                .or_insert_with(|| DbOperationTotals {
-                    operation,
-                    ..Default::default()
-                })
-                .latency
-                .add(&Histogram::from_counts(&latency_buckets));
-        }
-        Ok(by_operation
-            .into_iter()
-            .map(|((instance, _), totals)| InstanceDbOperationTotals { instance, totals })
-            .collect())
-    }
-
-    async fn logs(&self, query: &LogQuery) -> anyhow::Result<LogPage> {
-        // 条件全部参数化;未给的条件用 `$n is null` 短路,一条 SQL 覆盖所有组合。
-        let severities: Option<Vec<String>> =
-            query.min_severity.map(|min_severity| match min_severity {
-                Severity::Warn => vec!["WARN".to_owned(), "ERROR".to_owned()],
-                Severity::Error => vec!["ERROR".to_owned()],
-            });
-        let pattern = query.query.as_deref().map(ilike_contains);
-        let filter = "($1::timestamptz is null or ts >= $1) \
-             and ($2::timestamptz is null or ts < $2) \
-             and ($3::text[] is null or severity = any($3)) \
-             and ($4::text is null or instance = $4) \
-             and ($5::text is null or request_id = $5) \
-             and ($6::text is null or body ilike $6 or target ilike $6 or route ilike $6) \
-             and ($7::text is null or service = $7)";
-        // filter 是常量,用户输入全部走绑定参数。
-        let total: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
-            "select count(*) from log_record where {filter}"
-        )))
-        .bind(query.from)
-        .bind(query.to)
-        .bind(&severities)
-        .bind(&query.instance)
-        .bind(&query.request_id)
-        .bind(&pattern)
-        .bind(query.service.map(Service::as_str))
-        .fetch_one(&self.pool)
-        .await?;
-        let rows = sqlx::query(AssertSqlSafe(format!(
-            "select id, ts, instance, service, severity, target, body, request_id, method, route, status, duration_ms, attributes::text as attributes \
-             from log_record where {filter} order by ts desc, id desc limit $8 offset $9"
-        )))
-        .bind(query.from)
-        .bind(query.to)
-        .bind(&severities)
-        .bind(&query.instance)
-        .bind(&query.request_id)
-        .bind(&pattern)
-        .bind(query.service.map(Service::as_str))
-        .bind(saturating_i64(query.size))
-        .bind(saturating_i64(query.offset()))
-        .fetch_all(&self.pool)
-        .await?;
-        let items: anyhow::Result<Vec<StoredLog>> = rows
+        let mut query: QueryBuilder<Postgres> = QueryBuilder::new(format!(
+            "select instance, operation, {} from (",
+            bucket_totals("latency_buckets")
+        ));
+        push_detail_slices(
+            &mut query,
+            range,
+            DetailTables {
+                columns: "instance, operation, latency_buckets",
+                daily: "db_op_day",
+                hourly: "db_op_hour",
+            },
+        );
+        query.push(
+            r#") details group by instance, operation
+               order by instance collate "C", operation collate "C""#,
+        );
+        let rows = query.build().fetch_all(&self.pool).await?;
+        let totals: sqlx::Result<Vec<InstanceDbOperationTotals>> = rows
             .iter()
-            .map(|row| -> anyhow::Result<StoredLog> {
-                let severity: String = row.try_get("severity")?;
-                let attributes: String = row.try_get("attributes")?;
-                let service: String = row.try_get("service")?;
-                let status: Option<i32> = row.try_get("status")?;
-                Ok(StoredLog {
-                    id: row.try_get("id")?,
-                    entry: LogEntry {
-                        timestamp: row.try_get("ts")?,
-                        instance: row.try_get("instance")?,
-                        service: service.parse().unwrap_or(Service::App),
-                        severity: severity.parse().unwrap_or(Severity::Warn),
-                        target: row.try_get("target")?,
-                        body: row.try_get("body")?,
-                        request_id: row.try_get("request_id")?,
-                        method: row.try_get("method")?,
-                        route: row.try_get("route")?,
-                        status: status.and_then(|status| u16::try_from(status).ok()),
-                        duration_ms: row.try_get("duration_ms")?,
-                        attributes: serde_json::from_str(&attributes).unwrap_or_default(),
+            .map(|row| {
+                let latency_buckets: Vec<i64> = row.try_get("latency_buckets")?;
+                Ok(InstanceDbOperationTotals {
+                    instance: row.try_get("instance")?,
+                    totals: DbOperationTotals {
+                        operation: row.try_get("operation")?,
+                        latency: Histogram::from_counts(&latency_buckets),
                     },
                 })
             })
             .collect();
-        Ok(LogPage {
-            logs: items?,
-            total: non_negative_u64(total),
-        })
+        Ok(totals?)
+    }
+
+    async fn logs(&self, query: &LogQuery) -> anyhow::Result<LogPage> {
+        let mut connection = self.pool.acquire().await?;
+        let lookup = Self::log_term_lookup(&mut connection, query).await?;
+        let search = LogSearch { query, lookup };
+        match lookup {
+            TermLookup::Index => {
+                let mut transaction = connection.begin_with(BEGIN_LOOKUP).await?;
+                Self::log_page(&mut transaction, search).await
+            }
+            TermLookup::Scan => Self::log_page(&mut connection, search).await,
+        }
     }
 
     async fn purge(&self, now: OffsetDateTime) -> anyhow::Result<PurgeCounts> {

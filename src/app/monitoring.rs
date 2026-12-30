@@ -434,7 +434,9 @@ pub async fn build_history(
     let to = now;
     let details_from = from.max(now - Retention::DETAIL);
 
-    let rows = store.series(range.tier(), TimeRange { from, to }).await?;
+    let rows = store
+        .series(range.tier(), TimeRange { from, to }, step)
+        .await?;
     let mut per_instance: BTreeMap<String, BTreeMap<i64, PeriodTotals>> = BTreeMap::new();
     for row in rows {
         let bin = (row.bucket.unix_timestamp() - from_seconds).div_euclid(step_seconds);

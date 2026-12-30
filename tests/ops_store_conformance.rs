@@ -125,7 +125,12 @@ async fn contract(store: &dyn OpsStore, fixture: &Fixture) {
             .collect::<Vec<_>>()
     };
 
-    let minutes = mine(store.series(Tier::Minute, range).await.unwrap());
+    let minutes = mine(
+        store
+            .series(Tier::Minute, range, Duration::MINUTE)
+            .await
+            .unwrap(),
+    );
     assert_eq!(minutes.len(), 3);
     assert_eq!(minutes[1].totals.requests, 6);
     assert_eq!(
@@ -135,7 +140,12 @@ async fn contract(store: &dyn OpsStore, fixture: &Fixture) {
     );
     assert_eq!(minutes[0].totals.rss_bytes_max, Some(1003));
 
-    let hours = mine(store.series(Tier::Hour, range).await.unwrap());
+    let hours = mine(
+        store
+            .series(Tier::Hour, range, Duration::HOUR)
+            .await
+            .unwrap(),
+    );
     assert_eq!(hours.len(), 2, "两个小时");
     let first_hour = &hours[0].totals;
     assert_eq!(first_hour.requests, 10, "小时 = 分钟相加");
@@ -272,7 +282,15 @@ async fn contract(store: &dyn OpsStore, fixture: &Fixture) {
     // 保留期:1990 年代的数据全都过期
     let purged = store.purge(OffsetDateTime::now_utc()).await.unwrap();
     assert!(purged.minutes >= 3 && purged.logs >= 3, "{purged:?}");
-    assert!(mine(store.series(Tier::Minute, range).await.unwrap()).is_empty());
+    assert!(
+        mine(
+            store
+                .series(Tier::Minute, range, Duration::MINUTE)
+                .await
+                .unwrap()
+        )
+        .is_empty()
+    );
     assert_eq!(store.logs(&base).await.unwrap().total, 0);
 }
 
