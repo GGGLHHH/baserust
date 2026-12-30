@@ -56,8 +56,9 @@ async fn terminate_backend(pid: i32) {
 /// 池里的连接都被占着:等到 `acquire_timeout` 就报 `PoolTimedOut`,并且认得出来(HTTP 侧据此回 503)。
 #[tokio::test]
 async fn exhausted_pool_fails_fast_with_pool_timeout() {
+    // 第一条连接也受这个时限管(建连接算在等连接里):太短的话,机器忙的时候连第一条都来不及建。
     let tuning = PoolTuning {
-        acquire_timeout: Duration::from_millis(300),
+        acquire_timeout: Duration::from_secs(1),
         ..request_tuning()
     };
     let pool = pool(1, tuning).await;
@@ -71,7 +72,7 @@ async fn exhausted_pool_fails_fast_with_pool_timeout() {
         "应是 PoolTimedOut: {error:?}"
     );
     assert!(
-        waited >= Duration::from_millis(250) && waited < Duration::from_secs(3),
+        waited >= Duration::from_millis(900) && waited < Duration::from_secs(4),
         "应在 acquire_timeout 前后放弃,实际等了 {waited:?}"
     );
     assert!(pg::is_pool_timeout(&anyhow::Error::from(error)));
