@@ -20,6 +20,7 @@ mod phone_code_store_conformance;
 mod policy_repo_test;
 mod profile_repo_conformance;
 mod random_conformance;
+mod read_amplification;
 mod redis_conformance;
 mod rls_audit;
 mod s3_object_store_smoke;

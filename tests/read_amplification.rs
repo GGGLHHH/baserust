@@ -1,0 +1,452 @@
+//! **读放大守卫**:翻一页、数一次总数、搜一个少见的词,从表里读的行数不能跟着表一起变大。
+//!
+//! 「走计数表 / 汇总表 / 部分索引」和「老老实实数一遍」返回的结果一样,对拍测试分不出来;写法不小心退回去,只有数据多了
+//! 才显出来。这里在临时库里灌两万行,直接看 Postgres 自己记的读行数(`pg_stat_user_tables`),超出预算就红 ——
+//! 不量时间,所以机器忙不忙都一样。
+//!
+//! 单跑:`cargo test --features pg-conformance --test conformance read_amplification::`(环境变量同 `just test-pg`)。
+#![cfg(feature = "pg-conformance")]
+
+use baserust::features::auth_audit::PgAuthEventRepo;
+use baserust::features::auth_audit::auth_event_repo::AuthEventRepo;
+use baserust::features::auth_audit::model::{
+    AuthEventExclusion, AuthEventQuery, AuthEventType, AuthOutcome,
+};
+use baserust::features::search::{IndexQuery, IndexSort, PgSearchIndexRepo, SearchIndexRepo};
+use baserust::infra::monitor::pg_ops_store::PgOpsStore;
+use baserust::infra::monitor::store::{LogQuery, OpsStore, Severity};
+use baserust::kernel::pagination::PageParams;
+use baserust::kernel::sort_order::SortOrder;
+use baserust::kernel::tenant_id::TenantId;
+use baserust::kernel::time_range::TimeRange;
+use sqlx::migrate::Migrator;
+use sqlx::postgres::PgPoolOptions;
+use sqlx::{AssertSqlSafe, Executor, PgPool};
+use std::env;
+use std::future::Future;
+use time::{Duration, OffsetDateTime};
+use uuid::Uuid;
+
+/// 灌多少行。下面的预算都和它无关。
+const ROWS: i64 = 20_000;
+/// 一页。
+const PAGE: u64 = 20;
+
+/// 临时库里建一个 schema、跑它的迁移,返回以 owner 身份、search_path 落在这个 schema 的池。
+async fn migrated(database: &PgPool, schema: &str, migrations: &Migrator) -> PgPool {
+    database
+        .execute(AssertSqlSafe(format!("create schema {schema}")))
+        .await
+        .unwrap();
+    let options = database
+        .connect_options()
+        .as_ref()
+        .clone()
+        .options([("search_path", schema)]);
+    let owner = PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(options)
+        .await
+        .unwrap();
+    migrations.run(&owner).await.unwrap();
+    owner
+}
+
+/// 被测的仓储用的池:只有一条连接,读行数才能在它上面催着落账。`role` 给了就换成那个账号(只读授权)。
+async fn single_connection(owner: &PgPool, schema: &str, role: Option<&str>) -> PgPool {
+    let mut options = owner.connect_options().as_ref().clone();
+    if let Some(role) = role {
+        owner
+            .execute(AssertSqlSafe(format!(
+                "grant usage on schema {schema} to {role}; grant select on all tables in schema {schema} to {role}"
+            )))
+            .await
+            .unwrap();
+        let password = env::var("SEARCH_DB_PASSWORD").unwrap_or_else(|_| "pwd".to_owned());
+        options = options.username(role).password(&password);
+    }
+    PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap()
+}
+
+/// 读了多少:`heap` = 从表里取出的行(顺序扫 + 按索引回表),`index` = 读过的索引条目。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Reads {
+    heap: i64,
+    index: i64,
+}
+
+async fn total_reads(owner: &PgPool, table: &str) -> Reads {
+    let mut connection = owner.acquire().await.unwrap();
+    connection
+        .execute("select pg_stat_clear_snapshot()")
+        .await
+        .unwrap();
+    let (heap, index): (i64, i64) = sqlx::query_as(
+        "select (select seq_tup_read + coalesce(idx_tup_fetch, 0) from pg_stat_user_tables
+                  where relid = $1::regclass)::bigint,
+                (select coalesce(sum(idx_tup_read), 0) from pg_stat_user_indexes where relid = $1::regclass)::bigint",
+    )
+    .bind(table)
+    .fetch_one(&mut *connection)
+    .await
+    .unwrap();
+    Reads { heap, index }
+}
+
+/// 跑 `action`,返回它从 `table` 读了多少。
+async fn reads_of<T>(
+    owner: &PgPool,
+    reader: &PgPool,
+    table: &str,
+    action: impl Future<Output = T>,
+) -> Reads {
+    let before = total_reads(owner, table).await;
+    action.await;
+    // 统计默认攒着、最多一秒落一次账;催它在这条语句结束时就落。
+    reader
+        .execute("select pg_stat_force_next_flush()")
+        .await
+        .unwrap();
+    let after = total_reads(owner, table).await;
+    Reads {
+        heap: after.heap - before.heap,
+        index: after.index - before.index,
+    }
+}
+
+fn page(number: u64) -> PageParams {
+    PageParams::Offset {
+        page: number,
+        size: PAGE,
+        with_total: true,
+    }
+}
+
+const LAST_PAGE: u64 = ROWS as u64 / PAGE;
+
+#[sqlx::test(migrations = false)]
+async fn account_and_member_lists_read_one_page(database: PgPool) {
+    let owner = migrated(&database, "search", &sqlx::migrate!("migrations/search")).await;
+    let tenant = TenantId::try_new(Uuid::now_v7()).expect("v7 非 nil");
+    owner
+        .execute(AssertSqlSafe(format!(
+            "insert into account_index (user_id, username, display_name, email, created_at, account_updated_at, roles)
+             select gen_random_uuid(), 'user' || number, '张三' || number, number || '@x', now() - number * interval '1 min',
+                    now() - number * interval '1 min', case when number <= 3 then '{{owner}}'::text[] else '{{}}' end
+             from generate_series(1, {ROWS}) number;
+             insert into admin_user_index (tenant_id, user_id, username, display_name, created_at, added_at, roles, status)
+             select '{}', user_id, username, display_name, created_at, created_at, '{{user}}', 'active' from account_index;",
+            tenant.as_uuid()
+        )))
+        .await
+        .unwrap();
+    for table in ["account_index", "admin_user_index"] {
+        owner
+            .execute(AssertSqlSafe(format!("vacuum analyze {table}")))
+            .await
+            .unwrap();
+    }
+    let role = env::var("SEARCH_DB_USER").unwrap_or_else(|_| "search".to_owned());
+    let reader = single_connection(&owner, "search", Some(&role)).await;
+    let repo = PgSearchIndexRepo::new(reader.clone());
+    let hidden = IndexQuery {
+        exclude_platform_roles: vec!["owner".to_owned()],
+        ..IndexQuery::default()
+    };
+
+    for (sort, order) in [
+        (IndexSort::CreatedAt, SortOrder::Desc),
+        (IndexSort::CreatedAt, SortOrder::Asc),
+        (IndexSort::Username, SortOrder::Desc),
+        (IndexSort::Username, SortOrder::Asc),
+        (IndexSort::Email, SortOrder::Desc),
+        (IndexSort::Email, SortOrder::Asc),
+        (IndexSort::DisplayName, SortOrder::Desc),
+        (IndexSort::DisplayName, SortOrder::Asc),
+        (IndexSort::UpdatedAt, SortOrder::Desc),
+        (IndexSort::UpdatedAt, SortOrder::Asc),
+    ] {
+        for (label, number, index_budget) in [
+            ("第一页", 1, 200),
+            ("最后一页", LAST_PAGE, 200),
+            // 中间的页要跳过前面的行,但只在索引里跳,不回表。
+            ("四分之一处", LAST_PAGE / 4, ROWS / 4 + 200),
+        ] {
+            let reads = reads_of(&owner, &reader, "account_index", async {
+                repo.query_accounts(&hidden, sort, order, &page(number))
+                    .await
+                    .unwrap()
+            })
+            .await;
+            assert!(
+                reads.heap <= 100 && reads.index <= index_budget,
+                "账号列表 {sort:?} {order:?} {label}:{reads:?}"
+            );
+        }
+    }
+    for (sort, order) in [
+        (IndexSort::CreatedAt, SortOrder::Desc),
+        (IndexSort::CreatedAt, SortOrder::Asc),
+        (IndexSort::AddedAt, SortOrder::Desc),
+        (IndexSort::AddedAt, SortOrder::Asc),
+    ] {
+        for (label, number) in [("第一页", 1), ("最后一页", LAST_PAGE)] {
+            let reads = reads_of(&owner, &reader, "admin_user_index", async {
+                repo.query(tenant, &hidden, sort, order, &page(number))
+                    .await
+                    .unwrap()
+            })
+            .await;
+            assert!(
+                reads.heap <= 100 && reads.index <= 200,
+                "成员列表 {sort:?} {order:?} {label}:{reads:?}"
+            );
+        }
+    }
+
+    // 时间 cursor 翻到后面也直接定位。
+    let mut after = None;
+    for step in 0..30 {
+        let cursor = PageParams::Cursor { after, limit: 100 };
+        let mut next = None;
+        let reads = reads_of(&owner, &reader, "admin_user_index", async {
+            next = repo
+                .query(
+                    tenant,
+                    &hidden,
+                    IndexSort::AddedAt,
+                    SortOrder::Desc,
+                    &cursor,
+                )
+                .await
+                .unwrap()
+                .next_after;
+        })
+        .await;
+        assert!(reads.heap <= 300, "cursor 第 {step} 页:{reads:?}");
+        after = next;
+        assert!(after.is_some());
+    }
+
+    // 少见的词:抽样看 1000 行,然后只取命中的(命中行一次找全,不再为总数找第二遍)。
+    for term in ["user12345", "三123"] {
+        let filter = IndexQuery {
+            query: Some(term.to_owned()),
+            ..hidden.clone()
+        };
+        let reads = reads_of(&owner, &reader, "account_index", async {
+            repo.query_accounts(&filter, IndexSort::CreatedAt, SortOrder::Desc, &page(1))
+                .await
+                .unwrap()
+        })
+        .await;
+        assert!(reads.heap <= 1_000 + 250, "搜账号 {term}:{reads:?}");
+        let reads = reads_of(&owner, &reader, "admin_user_index", async {
+            repo.query(
+                tenant,
+                &filter,
+                IndexSort::CreatedAt,
+                SortOrder::Desc,
+                &page(1),
+            )
+            .await
+            .unwrap()
+        })
+        .await;
+        assert!(reads.heap <= 300, "搜成员 {term}:{reads:?}");
+    }
+    reader.close().await;
+    owner.close().await;
+}
+
+/// 2026-01-01 零点(UTC)起每分钟一条,约 14 天。
+fn log_start() -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp(1_767_225_600).expect("有效时间戳")
+}
+
+#[sqlx::test(migrations = false)]
+async fn login_log_reads_one_page_and_stats_read_rollups(database: PgPool) {
+    let owner = migrated(&database, "search", &sqlx::migrate!("migrations/search")).await;
+    let hidden_user = Uuid::now_v7();
+    sqlx::query(AssertSqlSafe(format!(
+        "insert into auth_event (id, event_type, occurred_at, channel, auth_method, outcome, failure_reason, user_id, actor,
+                                 identifier_attempted, ip, event_seq)
+         select ('00000000-0000-7000-8000-' || lpad(to_hex(number), 12, '0'))::uuid,
+                case when number % 5000 = 0 then 'auth.password_changed' when number % 7 = 0 then 'auth.login_failed'
+                     else 'auth.refreshed' end,
+                $1 + number * interval '1 minute', 'public', 'password',
+                case when number % 7 = 0 and number % 5000 <> 0 then 'failure' else 'success' end,
+                case when number % 7 = 0 and number % 5000 <> 0 then 'bad_password' end,
+                case when number % 1000 = 1 then $2 else gen_random_uuid() end, 'user' || number, 'user' || number,
+                ('10.0.' || number % 200 || '.1')::inet, number
+         from generate_series(1, {ROWS}) number"
+    )))
+    .bind(log_start())
+    .bind(hidden_user)
+    .execute(&owner)
+    .await
+    .unwrap();
+    owner.execute("vacuum analyze auth_event").await.unwrap();
+    let role = env::var("SEARCH_DB_USER").unwrap_or_else(|_| "search".to_owned());
+    let reader = single_connection(&owner, "search", Some(&role)).await;
+    let repo = PgAuthEventRepo::new(reader.clone());
+    let exclude = || AuthEventExclusion::new(vec![hidden_user], ["owner".to_owned()]);
+    let filter = || AuthEventQuery {
+        exclude: exclude(),
+        ..AuthEventQuery::default()
+    };
+
+    let day = |number: i64| Some(log_start() + Duration::days(number));
+    for (label, filter, number) in [
+        ("第一页", filter(), 1),
+        ("最后一页", filter(), LAST_PAGE),
+        // 跳过上千行:隐藏账号按 id 剔除,跳过的行不回表。
+        ("四分之一处", filter(), LAST_PAGE / 4),
+        (
+            "少见的类型",
+            AuthEventQuery {
+                event_type: Some(AuthEventType::PasswordChanged),
+                ..filter()
+            },
+            1,
+        ),
+        (
+            "只看失败",
+            AuthEventQuery {
+                outcome: Some(AuthOutcome::Failure),
+                ..filter()
+            },
+            1,
+        ),
+        // 较早的一段日期:不用从最新一条一路跳过去。
+        (
+            "较早的一天",
+            AuthEventQuery {
+                from: day(2),
+                to: day(3),
+                ..filter()
+            },
+            1,
+        ),
+    ] {
+        let reads = reads_of(&owner, &reader, "auth_event", async {
+            repo.list(&filter, page(number)).await.unwrap()
+        })
+        .await;
+        assert!(reads.heap <= 300, "登录日志 {label}:{reads:?}");
+    }
+
+    let rare = AuthEventQuery {
+        query: Some("user12345".to_owned()),
+        ..filter()
+    };
+    let reads = reads_of(&owner, &reader, "auth_event", async {
+        repo.list(&rare, page(1)).await.unwrap()
+    })
+    .await;
+    assert!(reads.heap <= 1_000 + 250, "搜登录日志:{reads:?}");
+
+    // 整天对齐的范围:原始行只读隐藏账号的(统计减它、环比再减一次)。
+    let range = TimeRange {
+        from: log_start() + Duration::days(7),
+        to: log_start() + Duration::days(13),
+    };
+    let reads = reads_of(&owner, &reader, "auth_event", async {
+        repo.stats(range, &exclude()).await.unwrap()
+    })
+    .await;
+    assert!(reads.heap <= 100, "统计(整天对齐):{reads:?}");
+    // 不对齐的范围多读两头的零头:ip 统计最多两天(每天 1440 条)。
+    let range = TimeRange {
+        from: range.from + Duration::minutes(90),
+        to: range.to - Duration::minutes(90),
+    };
+    let reads = reads_of(&owner, &reader, "auth_event", async {
+        repo.stats(range, &exclude()).await.unwrap()
+    })
+    .await;
+    assert!(reads.heap <= 2 * 1_440 + 300, "统计(两头有零头):{reads:?}");
+    reader.close().await;
+    owner.close().await;
+}
+
+#[sqlx::test(migrations = false)]
+async fn monitoring_reads_rollups(database: PgPool) {
+    let owner = migrated(&database, "ops", &sqlx::migrate!("migrations/ops")).await;
+    sqlx::query(AssertSqlSafe(format!(
+        "insert into log_record (ts, instance, service, severity, target, body, attributes)
+         select $1 + number * interval '1 minute', 'app', 'app', case when number % 10 = 0 then 'ERROR' else 'WARN' end,
+                'baserust::x', 'body' || number, '{{}}' from generate_series(1, {ROWS}) number"
+    )))
+    .bind(log_start())
+    .execute(&owner)
+    .await
+    .unwrap();
+    // 20 天 × 24 小时 × 40 个接口。
+    sqlx::query(
+        "insert into route_hour (instance, bucket, method, route, requests, errors_4xx, errors_5xx, latency_buckets)
+         select 'app', $1 + hour * interval '1 hour', 'GET', '/r' || route, 1, 0, 0, '{1,2,3}'
+         from generate_series(0, 479) hour, generate_series(1, 40) route",
+    )
+    .bind(log_start())
+    .execute(&owner)
+    .await
+    .unwrap();
+    for table in ["log_record", "route_hour", "route_day"] {
+        owner
+            .execute(AssertSqlSafe(format!("vacuum analyze {table}")))
+            .await
+            .unwrap();
+    }
+    let reader = single_connection(&owner, "ops", None).await;
+    let store = PgOpsStore::new(reader.clone());
+
+    let query = |number: u64| LogQuery {
+        page: number,
+        size: PAGE,
+        ..LogQuery::default()
+    };
+    for (label, query) in [
+        ("第一页", query(1)),
+        ("最后一页", query(LAST_PAGE)),
+        (
+            "只看 ERROR",
+            LogQuery {
+                min_severity: Some(Severity::Error),
+                ..query(1)
+            },
+        ),
+    ] {
+        let reads = reads_of(&owner, &reader, "log_record", async {
+            store.logs(&query).await.unwrap()
+        })
+        .await;
+        assert!(reads.heap <= 100, "日志 {label}:{reads:?}");
+    }
+    let rare = LogQuery {
+        query: Some("body12345".to_owned()),
+        ..query(1)
+    };
+    let reads = reads_of(&owner, &reader, "log_record", async {
+        store.logs(&rare).await.unwrap()
+    })
+    .await;
+    assert!(reads.heap <= 1_000 + 250, "搜日志:{reads:?}");
+
+    let range = TimeRange {
+        from: log_start() + Duration::hours(5),
+        to: log_start() + Duration::days(18) + Duration::hours(3),
+    };
+    let reads = reads_of(&owner, &reader, "route_hour", async {
+        store.route_totals(range).await.unwrap()
+    })
+    .await;
+    // 头上 19 小时 + 尾上 3 小时,每小时 40 行。
+    assert!(reads.heap <= 22 * 40, "接口明细:{reads:?}");
+    reader.close().await;
+    owner.close().await;
+}
