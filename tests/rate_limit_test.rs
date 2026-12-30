@@ -5,7 +5,7 @@ use axum::body;
 use baserust::app::adapters::RemoteAccountPlatformRoles;
 use baserust::app::{AppAuthService, AppContentService};
 use baserust::features::profile::{InMemoryProfileRepo, ProfileService, StaticAvatarProbe};
-use baserust::features::tenants::{StaticMemberProfiles, TenantAdminService};
+use baserust::features::tenants::{MemberEnrichment, TenantAdminService};
 use baserust::features::users::{StaticProfileDirectory, UserAdminService};
 use baserust::features::widget::{EventBus, MemoryEventBus};
 use baserust::kernel::cache::Cache;
@@ -80,7 +80,7 @@ fn rate_limited_app(per_second: u32, burst: u32) -> Router {
             Arc::new(InMemoryUserRepo::new()),
             Arc::new(InMemoryRoleRepo::new()),
             Arc::new(InMemorySessionRepo::new()),
-            Arc::new(StaticMemberProfiles::new()),
+            MemberEnrichment::new_empty(),
             None,
         ),
         phone_codes: Arc::new(PhoneCodeService::new(
@@ -249,7 +249,7 @@ async fn rate_limit_off_by_default_lets_all_through() {
             Arc::new(InMemoryUserRepo::new()),
             Arc::new(InMemoryRoleRepo::new()),
             Arc::new(InMemorySessionRepo::new()),
-            Arc::new(StaticMemberProfiles::new()),
+            MemberEnrichment::new_empty(),
             None,
         ),
         phone_codes: Arc::new(PhoneCodeService::new(

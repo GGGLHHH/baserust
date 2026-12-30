@@ -1,15 +1,17 @@
 //! conformance 测试的 PG 侧辅助:在 #[sqlx::test] 给的干净临时库里复刻 prod 的建库。
 //! (放 tests/support/ 子目录 → 不是独立 test target,由各 conformance `#[path]` 引入。)
-//! idm 的 conformance + bootstrap 已随 idm 抽成独立库迁出(在 rust-idm 仓库的 `tests/`),此处只剩 app 侧。
+//! idm 的 conformance + bootstrap 已随 idm 抽成独立库迁出(在 rust-idm 仓库的 `tests/`),此处是 app 侧的,外加一个给 idm 表
+//! 用的临时 schema([`IdmSchema`])。
 //!
 //! 账号拆分(spec §4.4)之后的形状:`#[sqlx::test]` 用 `DATABASE_URL` = **app_owner** 建临时库、跑迁移
 //! ([`bootstrap_app_schema`]);仓储用**运行时账号**(`APP_DB_USER`,非 owner、NOBYPASSRLS、只有 DML)
 //! 连同一个临时库([`runtime_pool`])—— 和生产一样,RLS 对它真的生效。
 
 use sqlx::migrate::Migrator;
-use sqlx::postgres::PgPoolOptions;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{AssertSqlSafe, Executor, PgPool};
 use std::env;
+use uuid::Uuid;
 
 /// 编译期内嵌 migrations/app(相对 CARGO_MANIFEST_DIR)。唯一迁移真源,不复制 SQL。
 static APP_MIGRATOR: Migrator = sqlx::migrate!("migrations/app");
@@ -70,4 +72,45 @@ pub async fn runtime_pool(owner: &PgPool) -> anyhow::Result<PgPool> {
         "运行时账号 {user} 不该拥有表 / 绕过 RLS(owner={is_owner} bypass={bypass})"
     );
     Ok(runtime_pool)
+}
+
+/// 测试库里一个跑过 idm 迁移的临时 schema,连接池的 search_path 指着它。给要真 PG 的 idm、又会动到全表的测试用:
+/// 各建各的,和共享的 idm schema 互不影响。用完调 [`Self::drop`] 整个删掉。
+pub struct IdmSchema {
+    name: String,
+    pub pool: PgPool,
+}
+
+impl IdmSchema {
+    /// 用 idm 账号(`IDM_DATABASE_URL`)建,schema 名是 `prefix` 加随机后缀。
+    pub async fn create(prefix: &str) -> Self {
+        let url = env_or(
+            "IDM_DATABASE_URL",
+            "postgres://idm:pwd@localhost:5821/baserust?sslmode=disable",
+        );
+        let name = format!("{prefix}_{}", Uuid::now_v7().simple());
+        let options: PgConnectOptions = url.parse().expect("IDM_DATABASE_URL");
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .connect_with(options.options([("search_path", name.as_str())]))
+            .await
+            .expect("连 idm 账号(先 just up + just migrate)");
+        sqlx::query(AssertSqlSafe(format!("create schema {name}")))
+            .execute(&pool)
+            .await
+            .expect("建测试 schema(要 just pg-test-grant 授的 CREATE)");
+        sqlx::migrate!("migrations/idm")
+            .run(&pool)
+            .await
+            .expect("在测试 schema 里跑 idm 迁移");
+        Self { name, pool }
+    }
+
+    pub async fn drop(self) {
+        sqlx::query(AssertSqlSafe(format!("drop schema {} cascade", self.name)))
+            .execute(&self.pool)
+            .await
+            .expect("删测试 schema");
+        self.pool.close().await;
+    }
 }

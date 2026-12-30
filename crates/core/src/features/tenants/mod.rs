@@ -3,18 +3,22 @@
 //! 成员列表的检索投影、资料富化是跨模块能力,走本模块自己的窄端口(实现在组合根 `app/adapters/`)。
 //! HTTP 适配器在主 crate。
 
+mod member_enrichment;
 pub mod model;
 pub mod ports;
+pub mod static_member_platform_roles;
 pub mod static_member_profiles;
 mod tenant_admin_service;
 
+pub use member_enrichment::MemberEnrichment;
 pub use model::{
     AddMember, CreateTenant, ListMembers, MemberSortField, MemberStatus, MemberView,
     ResolvedMember, TenantStatus, TenantView, UpdateTenant,
 };
 pub use ports::{
-    MemberProfile, MemberProfiles, MemberSearchIndex, MemberSearchPage, MemberSearchRow,
-    MemberSearchSort,
+    MemberPlatformRoles, MemberProfile, MemberProfiles, MemberSearchIndex, MemberSearchPage,
+    MemberSearchRow, MemberSearchSort,
 };
+pub use static_member_platform_roles::StaticMemberPlatformRoles;
 pub use static_member_profiles::StaticMemberProfiles;
 pub use tenant_admin_service::TenantAdminService;

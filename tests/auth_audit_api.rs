@@ -6,7 +6,7 @@ use axum::body;
 use baserust::app::{AppAuthService, AppContentService, Mount};
 use baserust::features::auth::ScopedTenant;
 use baserust::features::auth_audit::StaticHiddenAccountDirectory;
-use baserust::features::tenants::{StaticMemberProfiles, TenantAdminService};
+use baserust::features::tenants::{MemberEnrichment, TenantAdminService};
 use baserust::infra::config::Config;
 use baserust::kernel::cache::Cache;
 use baserust::kernel::in_memory_cache_store::InMemoryCacheStore;
@@ -125,7 +125,7 @@ async fn test_app() -> TestApp {
             Arc::new(InMemoryUserRepo::new()),
             Arc::new(InMemoryRoleRepo::new()),
             Arc::new(InMemorySessionRepo::new()),
-            Arc::new(StaticMemberProfiles::new()),
+            MemberEnrichment::new_empty(),
             None,
         ),
         phone_codes: Arc::new(PhoneCodeService::new(
@@ -521,7 +521,7 @@ async fn no_auth_events_backend_is_404_not_panic() {
             Arc::new(InMemoryUserRepo::new()),
             Arc::new(InMemoryRoleRepo::new()),
             Arc::new(InMemorySessionRepo::new()),
-            Arc::new(StaticMemberProfiles::new()),
+            MemberEnrichment::new_empty(),
             None,
         ),
         phone_codes: Arc::new(PhoneCodeService::new(

@@ -6,7 +6,7 @@
 use axum::body;
 use baserust::app::{AppAuthService, AppContentService};
 use baserust::features::profile::ProfileRepo;
-use baserust::features::tenants::{StaticMemberProfiles, TenantAdminService};
+use baserust::features::tenants::{MemberEnrichment, TenantAdminService};
 use baserust::infra::config::Config;
 use baserust::kernel::cache::Cache;
 use baserust::kernel::in_memory_cache_store::InMemoryCacheStore;
@@ -143,7 +143,7 @@ async fn tenancy_app(config: Config) -> Harness {
             Arc::new(InMemoryUserRepo::new()),
             Arc::new(InMemoryRoleRepo::new()),
             Arc::new(InMemorySessionRepo::new()),
-            Arc::new(StaticMemberProfiles::new()),
+            MemberEnrichment::new_empty(),
             None,
         ),
         phone_codes: Arc::new(PhoneCodeService::new(

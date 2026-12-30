@@ -11,7 +11,6 @@
 //!   都在任何写之前判定,对任何调用者(包括它自己)都一样。
 
 use std::collections::{HashMap, HashSet};
-use std::slice;
 use std::sync::Arc;
 
 use garde::Validate;
@@ -21,14 +20,15 @@ use idm::{
 };
 use uuid::Uuid;
 
+use super::member_enrichment::MemberEnrichment;
 use super::model::{
     AddMember, CreateTenant, ListMembers, MemberStatus, MemberView, ResolvedMember, TenantStatus,
     TenantView, UpdateTenant,
 };
-use super::ports::{MemberProfiles, MemberSearchIndex};
+use super::ports::{MemberProfile, MemberSearchIndex};
 use crate::kernel::app_error::AppError;
 use crate::kernel::authorization::{
-    Permission, RoleName, hidden_role_names, holds_platform_role, is_hidden_account,
+    RoleName, hidden_role_names, holds_platform_role, is_hidden_account,
     platform_authority_required,
 };
 use crate::kernel::pagination::{CursorAnchor, OffsetPosition, Page, PageParams};
@@ -69,6 +69,19 @@ fn into_page<T>(
     }
 }
 
+/// 一页成员从 [`MemberEnrichment`] 补来的数据。
+struct EnrichedPage {
+    profiles: HashMap<Uuid, MemberProfile>,
+    platform_roles: HashMap<Uuid, Vec<String>>,
+}
+
+impl EnrichedPage {
+    /// 这个账号持有的平台角色的原始名;不持有 → 空。
+    fn platform_roles_of(&self, user_id: Uuid) -> &[String] {
+        self.platform_roles.get(&user_id).map_or(&[], Vec::as_slice)
+    }
+}
+
 /// 租户与成员管理用例(平台管理员管租户 + 任意租户的成员,租户管理员管本租户的成员)。
 /// `Clone` 廉价(只 clone `Arc`)。
 #[derive(Clone)]
@@ -78,7 +91,7 @@ pub struct TenantAdminService {
     users: Arc<dyn UserRepo>,
     roles: Arc<dyn RoleRepo>,
     sessions: Arc<dyn SessionRepo>,
-    profiles: Arc<dyn MemberProfiles>,
+    enrichment: MemberEnrichment,
     /// 租户成员索引(search 投影);None = 未接 search 后端 → 成员列表回退 idm 直查(`q` → 422)。
     search: Option<Arc<dyn MemberSearchIndex>>,
 }
@@ -90,7 +103,7 @@ impl TenantAdminService {
         users: Arc<dyn UserRepo>,
         roles: Arc<dyn RoleRepo>,
         sessions: Arc<dyn SessionRepo>,
-        profiles: Arc<dyn MemberProfiles>,
+        enrichment: MemberEnrichment,
         search: Option<Arc<dyn MemberSearchIndex>>,
     ) -> Self {
         Self {
@@ -99,7 +112,7 @@ impl TenantAdminService {
             users,
             roles,
             sessions,
-            profiles,
+            enrichment,
             search,
         }
     }
@@ -197,25 +210,26 @@ impl TenantAdminService {
                     )
                     .await?;
                 let ids: Vec<Uuid> = listing.rows.iter().map(|row| row.user_id).collect();
-                let profiles = self.profiles.batch(&ids).await?;
-                let platform = self.platform_roles_of(&ids).await?;
+                let enriched = self.enrich(&ids).await?;
                 let items: Vec<MemberView> = listing
                     .rows
                     .into_iter()
                     .map(|row| {
+                        let platform_roles = enriched.platform_roles_of(row.user_id);
                         Ok(MemberView {
                             id: row.user_id,
                             username: row.username,
                             email: row.email,
                             display_name: row.display_name, // 投影(可搜键)
-                            avatar_url: profiles
+                            avatar_url: enriched
+                                .profiles
                                 .get(&row.user_id)
                                 .and_then(|p| p.avatar_url.clone()),
                             roles: RoleName::parse_lossy(row.roles),
                             status: parse_member_status(row.status.as_deref())?,
                             added_at: row.added_at,
-                            holds_platform_role: platform.contains_key(&row.user_id),
-                            manage_permission: manage_permission(&platform, row.user_id),
+                            holds_platform_role: holds_platform_role(platform_roles),
+                            manage_permission: platform_authority_required(platform_roles),
                         })
                     })
                     .collect::<Result<_, AppError>>()?;
@@ -233,13 +247,14 @@ impl TenantAdminService {
                         "sort_by / order require projection backend".into(),
                     ));
                 }
-                let listing = self
-                    .members
-                    .list_by_tenant(tenant.as_uuid(), &list_page(&page))
-                    .await?;
-                // 隐藏账号:idm 直查没有按平台角色排除的参数,先按角色名查出它们的 id(寥寥几个),本页滤掉;
-                // total 减去其中是本租户成员的个数(本页里那一行少了,和下面「已删账号跳过」同样少一行)。
-                let hidden = self.hidden_account_ids().await?;
+                // 隐藏账号:idm 直查没有按平台角色排除的参数,另按角色名查出它们的 id(寥寥几个),本页滤掉;
+                // 和成员行一起查,都出错时报成员行的。total 减去其中是本租户成员的个数(本页里那一行少了,和下面「已删账号跳过」同样少一行)。
+                let idm_page = list_page(&page);
+                let (listing, hidden) = tokio::join!(
+                    self.members.list_by_tenant(tenant.as_uuid(), &idm_page),
+                    self.hidden_account_ids(),
+                );
+                let (listing, hidden) = (listing?, hidden?);
                 let mut total = listing.total;
                 if total.is_some() {
                     let mut hidden_members = 0u64;
@@ -261,21 +276,17 @@ impl TenantAdminService {
                     .filter(|member| !hidden.contains(&member.user_id))
                     .collect();
                 let ids: Vec<Uuid> = rows.iter().map(|m| m.user_id).collect();
-                let users: HashMap<Uuid, User> = self
-                    .users
-                    .find_by_ids(&ids)
-                    .await?
-                    .into_iter()
-                    .map(|u| (u.id, u))
-                    .collect();
-                let profiles = self.profiles.batch(&ids).await?;
-                let platform = self.platform_roles_of(&ids).await?;
+                let (users, enriched) =
+                    tokio::join!(self.users.find_by_ids(&ids), self.enrich(&ids));
+                let users: HashMap<Uuid, User> = users?.into_iter().map(|u| (u.id, u)).collect();
+                let enriched = enriched?;
                 let items = rows
                     .into_iter()
                     .filter_map(|member| {
                         // 账号已删(成员行还在)→ 跳过,同投影路的基线过滤
                         let user = users.get(&member.user_id)?;
-                        let profile = profiles.get(&member.user_id);
+                        let profile = enriched.profiles.get(&member.user_id);
+                        let platform_roles = enriched.platform_roles_of(member.user_id);
                         Some(MemberView {
                             id: member.user_id,
                             username: user.username.clone(),
@@ -285,8 +296,8 @@ impl TenantAdminService {
                             roles: RoleName::parse_lossy(member.roles),
                             status: member.status.into(),
                             added_at: Some(member.added_at),
-                            holds_platform_role: platform.contains_key(&member.user_id),
-                            manage_permission: manage_permission(&platform, member.user_id),
+                            holds_platform_role: holds_platform_role(platform_roles),
+                            manage_permission: platform_authority_required(platform_roles),
                         })
                     })
                     .collect();
@@ -466,15 +477,19 @@ impl TenantAdminService {
 
     /// 单个成员的视图(写操作的响应)。
     async fn member_view(&self, tenant: TenantId, user_id: Uuid) -> Result<MemberView, AppError> {
-        let membership = self
-            .members
-            .get(member_key(tenant, user_id))
-            .await?
-            .ok_or(AppError::NotFound)?;
-        let user = self.users.find_by_id(user_id).await?;
-        let profiles = self.profiles.batch(&[user_id]).await?;
+        // 四样互不依赖,一起读;出错按这里写的先后报。
+        let ids = [user_id];
+        let (membership, user, profiles, platform_roles) = tokio::join!(
+            self.members.get(member_key(tenant, user_id)),
+            self.users.find_by_id(user_id),
+            self.enrichment.profiles.batch(&ids),
+            self.roles.roles_for_user(user_id),
+        );
+        let membership = membership?.ok_or(AppError::NotFound)?;
+        let user = user?;
+        let profiles = profiles?;
         let profile = profiles.get(&user_id);
-        let platform_roles = self.roles.roles_for_user(user_id).await?;
+        let platform_roles = platform_roles?;
         Ok(MemberView {
             id: user.id,
             username: user.username,
@@ -489,61 +504,21 @@ impl TenantAdminService {
         })
     }
 
-    /// 这批账号各自持有的**平台角色名**(只列持有的;口径同 [`holds_platform_role`]:看原始角色名,闭集外的名字算 ——
-    /// fail-closed)。不逐个账号查(防 N+1):先从角色目录挑出「算平台角色」的名字,再**按名**列出持有者(通常只有几个
-    /// 所有者 / 超管 / 平台管理员),与本页 id 求交 —— 查询次数只随平台角色名的个数增长,与本页人数无关。
-    /// `roles_any` 只匹配平台角色授予(`user_roles`),组织角色不算。
-    async fn platform_roles_of(
-        &self,
-        ids: &[Uuid],
-    ) -> Result<HashMap<Uuid, Vec<String>>, AppError> {
-        let mut found: HashMap<Uuid, Vec<String>> = HashMap::new();
-        if ids.is_empty() {
-            return Ok(found);
-        }
-        let names: Vec<String> = self
-            .roles
-            .list()
-            .await?
-            .into_iter()
-            .map(|r| r.name)
-            .filter(|n| holds_platform_role(slice::from_ref(n)))
-            .collect();
-        let wanted: HashSet<Uuid> = ids.iter().copied().collect();
-        const BATCH: u64 = 200;
-        for name in names {
-            let filter = UserListFilter {
-                roles_any: vec![name.clone()],
-                ..Default::default()
-            };
-            let mut offset = 0;
-            loop {
-                let page = self
-                    .users
-                    .list(
-                        &filter,
-                        UserSortBy::CreatedAt,
-                        SortDirection::Ascending,
-                        &ListPage::Offset {
-                            offset,
-                            limit: BATCH,
-                            with_total: false,
-                        },
-                    )
-                    .await?;
-                let fetched = page.rows.len() as u64;
-                for user in page.rows {
-                    if wanted.contains(&user.id) {
-                        found.entry(user.id).or_default().push(name.clone());
-                    }
-                }
-                if fetched < BATCH {
-                    break;
-                }
-                offset += BATCH;
+    /// 给一页成员补资料和平台角色,两样一起取。都出错时报资料的;一个人都没有的页不问平台角色。
+    async fn enrich(&self, ids: &[Uuid]) -> Result<EnrichedPage, AppError> {
+        let platform_roles = async {
+            if ids.is_empty() {
+                Ok(HashMap::new())
+            } else {
+                self.enrichment.platform_roles.batch(ids).await
             }
-        }
-        Ok(found)
+        };
+        let (profiles, platform_roles) =
+            tokio::join!(self.enrichment.profiles.batch(ids), platform_roles);
+        Ok(EnrichedPage {
+            profiles: profiles?,
+            platform_roles: platform_roles?,
+        })
     }
 
     /// 租户角色名 → 角色 id(去重保序)。平台角色 → 422(成员关系上授平台角色不生效);
@@ -600,14 +575,6 @@ fn parse_member_status(status: Option<&str>) -> Result<MemberStatus, AppError> {
 
 // 单元测试在同目录的 `tenant_admin_service_tests.rs`(比产品代码还长)。用 `#[path]` 挂进来而不是建
 // `tenant_admin_service/` 目录:本文件保持叶子模块。
-/// 管这个成员(改组织角色 / 移出)**额外**要的权限:按他持有的平台角色分级(见 [`platform_authority_required`]);
-/// 不持平台角色 → `None`。
-fn manage_permission(platform: &HashMap<Uuid, Vec<String>>, user_id: Uuid) -> Option<Permission> {
-    platform
-        .get(&user_id)
-        .and_then(|roles| platform_authority_required(roles))
-}
-
 #[cfg(test)]
 #[path = "tenant_admin_service_tests.rs"]
 mod tests;

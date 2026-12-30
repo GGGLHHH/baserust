@@ -2,8 +2,13 @@
 //! `mod tests`(测试比产品代码还长;这样 `tenant_admin_service.rs` 仍是单文件的叶子模块)。
 
 use super::*;
+use crate::features::tenants::static_member_platform_roles::StaticMemberPlatformRoles;
 use crate::features::tenants::static_member_profiles::StaticMemberProfiles;
+use crate::kernel::authorization::Permission;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tokio::sync::Barrier;
+use tokio::time as tokio_time;
 
 use idm::{
     InMemoryMemberRepo, InMemoryRoleRepo, InMemorySessionRepo, InMemoryTenantRepo,
@@ -20,7 +25,8 @@ fn new_user<'fields>(username: &'fields str, email: Option<&'fields str>) -> New
 }
 
 use crate::features::tenants::ports::{
-    MemberProfile, MemberSearchPage, MemberSearchRow, MemberSearchSort,
+    MemberPlatformRoles, MemberProfile, MemberProfiles, MemberSearchPage, MemberSearchRow,
+    MemberSearchSort,
 };
 use crate::kernel::pagination::PageInfo;
 use crate::kernel::sort_order::SortOrder;
@@ -65,7 +71,7 @@ async fn env_with(search: Option<Arc<dyn MemberSearchIndex>>) -> Env {
         users.clone(),
         roles.clone(),
         sessions.clone(),
-        Arc::new(StaticMemberProfiles::new()),
+        MemberEnrichment::new_empty(),
         search,
     );
     Env {
@@ -268,7 +274,7 @@ async fn put_member_falls_back_to_set_roles_on_conflict() {
         env.users.clone(),
         env.roles.clone(),
         env.sessions.clone(),
-        Arc::new(StaticMemberProfiles::new()),
+        MemberEnrichment::new_empty(),
         None,
     );
     let member = racy
@@ -702,25 +708,13 @@ impl MemberProfiles for BrokenProfiles {
     }
 }
 
-/// 角色目录坏了。
-struct BrokenRoles;
+/// 平台角色来源坏了。
+struct BrokenPlatformRoles;
 
 #[async_trait::async_trait]
-impl RoleRepo for BrokenRoles {
-    async fn upsert(&self, _: NewRole<'_>, _: Option<&str>) -> Result<Uuid, IdmError> {
-        unreachable!("列表用不到")
-    }
-    async fn grant(&self, _: idm::RoleGrant, _: Option<&str>) -> Result<(), IdmError> {
-        unreachable!("列表用不到")
-    }
-    async fn roles_for_user(&self, _: Uuid) -> Result<Vec<String>, IdmError> {
-        Err(IdmError::Conflict("roles".into()))
-    }
-    async fn list(&self) -> Result<Vec<idm::Role>, IdmError> {
-        Err(IdmError::Conflict("roles".into()))
-    }
-    async fn set_roles(&self, _: Uuid, _: &[Uuid], _: Option<&str>) -> Result<(), IdmError> {
-        unreachable!("列表用不到")
+impl MemberPlatformRoles for BrokenPlatformRoles {
+    async fn batch(&self, _: &[Uuid]) -> Result<HashMap<Uuid, Vec<String>>, AppError> {
+        Err(AppError::Conflict("roles".into()))
     }
 }
 
@@ -751,18 +745,21 @@ async fn enrichment_errors_surface_in_a_fixed_order() {
         } else {
             Arc::new(BrokenProfiles)
         };
-        let roles: Arc<dyn RoleRepo> = if roles_ok {
-            env.roles.clone()
+        let platform_roles: Arc<dyn MemberPlatformRoles> = if roles_ok {
+            Arc::new(StaticMemberPlatformRoles::new())
         } else {
-            Arc::new(BrokenRoles)
+            Arc::new(BrokenPlatformRoles)
         };
         TenantAdminService::new(
             env.tenants.clone(),
             env.members.clone(),
             env.users.clone(),
-            roles,
+            env.roles.clone(),
             env.sessions.clone(),
-            profiles,
+            MemberEnrichment {
+                profiles,
+                platform_roles,
+            },
             rows.map(|rows| Arc::new(FakeIndex(rows)) as Arc<dyn MemberSearchIndex>),
         )
     };
@@ -801,4 +798,144 @@ async fn enrichment_errors_surface_in_a_fixed_order() {
             PageInfo::Offset { total: Some(0), .. }
         ));
     }
+}
+
+/// 投影里的一行普通成员。
+fn projected(user_id: Uuid, username: &str) -> MemberSearchRow {
+    MemberSearchRow {
+        user_id,
+        username: username.into(),
+        email: None,
+        display_name: None,
+        roles: vec!["user".into()],
+        status: Some("active".into()),
+        added_at: None,
+    }
+}
+
+/// 管一个成员额外要什么权限,只看端口给的原始平台角色名:按最高一级定,闭集外的名字照样算(fail-closed),
+/// 错放进来的组织角色名不算。投影路和 idm 直查路一样。
+#[tokio::test]
+async fn list_flags_members_by_their_raw_platform_roles() {
+    let env = env_with(None).await;
+    let acme = tenant(&env, "acme").await;
+    let cases: [(&str, &[&str], bool, Option<Permission>); 6] = [
+        ("plain", &[], false, None),
+        (
+            "helper",
+            &["platform_admin"],
+            true,
+            Some(Permission::PlatformRoles),
+        ),
+        (
+            "chief",
+            &["platform_admin", "superadmin"],
+            true,
+            Some(Permission::PlatformSuperadmins),
+        ),
+        ("legacy", &["editor"], true, Some(Permission::PlatformRoles)),
+        ("misfiled", &["admin"], false, None),
+        (
+            "both",
+            &["admin", "editor"],
+            true,
+            Some(Permission::PlatformRoles),
+        ),
+    ];
+    let mut roles = HashMap::new();
+    let mut rows = Vec::new();
+    for (name, names, ..) in cases {
+        let id = account(&env, name).await;
+        env.service
+            .put_member(acme, id, &[RoleName::User], None)
+            .await
+            .unwrap();
+        rows.push(projected(id, name));
+        if !names.is_empty() {
+            roles.insert(id, names.iter().map(|name| name.to_string()).collect());
+        }
+    }
+    let enrichment = MemberEnrichment {
+        profiles: Arc::new(StaticMemberProfiles::new()),
+        platform_roles: Arc::new(StaticMemberPlatformRoles(roles)),
+    };
+    for search in [
+        Some(Arc::new(FakeIndex(rows)) as Arc<dyn MemberSearchIndex>),
+        None,
+    ] {
+        let service = TenantAdminService::new(
+            env.tenants.clone(),
+            env.members.clone(),
+            env.users.clone(),
+            env.roles.clone(),
+            env.sessions.clone(),
+            enrichment.clone(),
+            search,
+        );
+        let listing = service
+            .list_members(acme, &ListMembers::default(), page())
+            .await
+            .unwrap();
+        assert_eq!(listing.items.len(), cases.len());
+        for (name, _, holds, permission) in cases {
+            let member = listing
+                .items
+                .iter()
+                .find(|member| member.username == name)
+                .unwrap();
+            assert_eq!(
+                (member.holds_platform_role, member.manage_permission),
+                (holds, permission),
+                "{name}"
+            );
+        }
+    }
+}
+
+/// 两边都到了才放行:只有同时发出去才走得完。
+struct Rendezvous(Barrier);
+
+#[async_trait::async_trait]
+impl MemberProfiles for Rendezvous {
+    async fn batch(&self, _: &[Uuid]) -> Result<HashMap<Uuid, MemberProfile>, AppError> {
+        self.0.wait().await;
+        Ok(HashMap::new())
+    }
+}
+
+#[async_trait::async_trait]
+impl MemberPlatformRoles for Rendezvous {
+    async fn batch(&self, _: &[Uuid]) -> Result<HashMap<Uuid, Vec<String>>, AppError> {
+        self.0.wait().await;
+        Ok(HashMap::new())
+    }
+}
+
+/// 资料和平台角色是同时去取的,不是取完一样再取另一样。
+#[tokio::test]
+async fn list_fetches_profiles_and_platform_roles_together() {
+    let env = env_with(None).await;
+    let acme = tenant(&env, "acme").await;
+    let rendezvous = Arc::new(Rendezvous(Barrier::new(2)));
+    let service = TenantAdminService::new(
+        env.tenants.clone(),
+        env.members.clone(),
+        env.users.clone(),
+        env.roles.clone(),
+        env.sessions.clone(),
+        MemberEnrichment {
+            profiles: rendezvous.clone(),
+            platform_roles: rendezvous,
+        },
+        Some(Arc::new(FakeIndex(vec![projected(Uuid::now_v7(), "bob")]))),
+    );
+    let filter = ListMembers::default();
+    let listing = tokio_time::timeout(
+        Duration::from_secs(5),
+        service.list_members(acme, &filter, page()),
+    )
+    .await
+    .expect("一样等着另一样:没有同时取")
+    .unwrap();
+    assert_eq!(listing.items.len(), 1);
 }

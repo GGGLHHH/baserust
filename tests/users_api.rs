@@ -6,7 +6,7 @@
 use axum::body;
 use baserust::app::{AppAuthService, AppContentService, Mount};
 use baserust::features::auth::ScopedTenant;
-use baserust::features::tenants::{StaticMemberProfiles, TenantAdminService};
+use baserust::features::tenants::{MemberEnrichment, TenantAdminService};
 use baserust::infra::config::Config;
 use baserust::kernel::authorization::PermissionScope;
 use baserust::kernel::cache::Cache;
@@ -128,7 +128,7 @@ async fn test_app() -> TestApp {
             Arc::new(InMemoryUserRepo::new()),
             Arc::new(InMemoryRoleRepo::new()),
             Arc::new(InMemorySessionRepo::new()),
-            Arc::new(StaticMemberProfiles::new()),
+            MemberEnrichment::new_empty(),
             None,
         ),
         phone_codes: Arc::new(PhoneCodeService::new(

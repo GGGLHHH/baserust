@@ -10,8 +10,8 @@ use sqlx::PgPool;
 use time::Duration;
 
 use crate::app::adapters::{
-    ContentAvatarProbe, IdmHiddenAccounts, IdmOutboxSource, InProcessProfileDirectory,
-    InProcessUserDirectory, MemberSearchAdapter, SearchIndexAdapter,
+    ContentAvatarProbe, IdmHiddenAccounts, IdmMemberPlatformRoles, IdmOutboxSource,
+    InProcessProfileDirectory, InProcessUserDirectory, MemberSearchAdapter, SearchIndexAdapter,
 };
 use crate::app::monitoring::MonitoringSetup;
 use crate::app::probes::{ProbePool, Probes};
@@ -33,7 +33,7 @@ use crate::features::profile::{
 };
 use crate::features::search::projector::Projector;
 use crate::features::search::{PgSearchIndexRepo, SearchIndexRepo};
-use crate::features::tenants::{MemberProfiles, MemberSearchIndex, TenantAdminService};
+use crate::features::tenants::{MemberEnrichment, MemberSearchIndex, TenantAdminService};
 use crate::features::users::{ProfileDirectory, UserAdminService, UserSearchIndex};
 use crate::features::widget::{
     EventBus, InMemoryWidgetRepo, MemoryEventBus, NatsEventBus, PgEventBus, PgWidgetRepo,
@@ -561,8 +561,13 @@ impl AppState {
             idm_users.clone(),
             idm_roles.clone(),
             idm_sessions.clone(),
-            Arc::new(InProcessProfileDirectory::new(profile_repo.clone()))
-                as Arc<dyn MemberProfiles>,
+            MemberEnrichment {
+                profiles: Arc::new(InProcessProfileDirectory::new(profile_repo.clone())),
+                platform_roles: Arc::new(IdmMemberPlatformRoles::new(
+                    idm_users.clone(),
+                    idm_roles.clone(),
+                )),
+            },
             member_search,
         );
 
