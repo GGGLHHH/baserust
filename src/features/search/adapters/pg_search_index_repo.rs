@@ -15,11 +15,13 @@
 use async_trait::async_trait;
 use sea_query::extension::postgres::PgBinOper;
 use sea_query::{
-    ArrayType, Cond, Expr, ExprTrait, Func, Iden, NullOrdering, Order, PostgresQueryBuilder, Query,
-    SelectStatement, Value,
+    ArrayType, Cond, DynIden, Expr, ExprTrait, Func, Iden, IntoIden, NullOrdering, Order,
+    PostgresQueryBuilder, Query, SelectStatement, Value,
 };
 use sqlx::postgres::PgRow;
-use sqlx::{AssertSqlSafe, FromRow, PgConnection, PgPool, Postgres, Transaction};
+use sqlx::{
+    AssertSqlSafe, Connection, Executor, FromRow, PgConnection, PgPool, Postgres, Row, Transaction,
+};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -28,7 +30,9 @@ use crate::features::search::model::{
     IndexQueryResult, IndexSort,
 };
 use crate::features::search::search_index_repo::SearchIndexRepo;
+use crate::infra::offset_window::{MatchCount, OffsetWindow, ScanFrom, total_from_page};
 use crate::infra::pg;
+use crate::infra::substring_search::{self, SAMPLE_ROWS, TermLookup, contains_pattern, has_grams};
 use crate::kernel::app_error::AppError;
 use crate::kernel::pagination::PageParams;
 use crate::kernel::sort_order::SortOrder;
@@ -178,10 +182,18 @@ enum AccountIndex {
     Table,
 }
 
-/// 成员列表排除平台角色时,子查询里账号目录的别名(`holder`)—— 和外层成员索引的同名列分开。
+/// 里层只取主键的那一页(见 [`ListQuery::fetch_window`]),外层拿它连回原表取整行。
 #[derive(Iden)]
-enum Holder {
+enum PageKeys {
     Table,
+    /// 符合条件的总行数(窗口函数,每行都一样;只在有搜索词时取)。
+    Matched,
+}
+
+/// 一页行,和顺手带回来的总数。
+struct WindowRows<R> {
+    rows: Vec<R>,
+    total: Option<u64>,
 }
 
 /// 动态查询查哪张表:某租户的成员索引,或全局账号目录。
@@ -196,6 +208,13 @@ impl Target {
         match self {
             Target::Members(_) => "admin_user_index",
             Target::Accounts => "account_index",
+        }
+    }
+
+    fn table_iden(self) -> DynIden {
+        match self {
+            Target::Members(_) => AdminUserIndex::Table.into_iden(),
+            Target::Accounts => AccountIndex::Table.into_iden(),
         }
     }
 }
@@ -233,24 +252,32 @@ const QUERY_COLUMNS: [AdminUserIndex; 15] = [
     AdminUserIndex::MemberSeq,
 ];
 
-/// 动态查询的固定起手式:半行(username 未落地)、已删账号永不出现;成员索引再加「只看本租户」
-/// (RLS 之外再写一遍,走索引)+「已移出的成员不出现」。
+/// 「看得见的行」:半行(username 未落地)、已删账号永不出现;成员再加「已移出的不出现」。
+///
+/// 写成字面量、不绑定参数:要和部分索引的谓词(迁移 0006 / 0007)对得上,规划器才认得出这些索引能用。
+fn visible(target: Target) -> Expr {
+    Expr::cust(match target {
+        Target::Members(_) => {
+            r#""username" IS NOT NULL AND NOT "admin_user_index"."deleted" AND NOT "removed""#
+        }
+        Target::Accounts => r#""username" IS NOT NULL AND NOT "account_index"."deleted""#,
+    })
+}
+
+/// 动态查询的固定起手式:只看得见的行([`visible`]);成员索引再加「只看本租户」(RLS 之外再写一遍,走索引)。
 fn base_select(target: Target) -> SelectStatement {
     let mut query = Query::select();
     match target {
         Target::Members(tenant) => {
             query
                 .from(AdminUserIndex::Table)
-                .and_where(Expr::col(AdminUserIndex::TenantId).eq(tenant.as_uuid()))
-                .and_where(Expr::col(AdminUserIndex::Removed).eq(false));
+                .and_where(Expr::col(AdminUserIndex::TenantId).eq(tenant.as_uuid()));
         }
         Target::Accounts => {
             query.from(AccountIndex::Table);
         }
     }
-    query
-        .and_where(Expr::col(AdminUserIndex::Username).is_not_null())
-        .and_where(Expr::col(AdminUserIndex::Deleted).eq(false));
+    query.and_where(visible(target));
     query
 }
 
@@ -262,42 +289,99 @@ fn roles_array(roles: &[String]) -> Value {
     )
 }
 
-/// 转义 LIKE 元字符(`\ % _`)+ 包 `%...%`,口径逐字对齐 idm `PgUserRepo::list`(与内存 `contains`
-/// parity)。`q`/`username` 两个独立子串过滤共用这一套转义,后者按 ILIKE 默认转义字符(反斜杠)
-/// 生效——等价于显式 `ESCAPE '\'`,不需要重复声明。
-fn ilike_contains(term: &str) -> String {
-    let escaped = term
-        .replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_");
-    format!("%{escaped}%")
+/// 去掉首尾空白后还有内容的搜索词;空的等于没给这个条件。
+fn search_term(term: Option<&str>) -> Option<&str> {
+    term.map(str::trim).filter(|term| !term.is_empty())
+}
+
+/// 子串搜索匹配哪几列。
+#[derive(Clone, Copy)]
+enum SearchedColumns {
+    /// 用户名或显示名。
+    UsernameOrDisplayName,
+    Username,
+}
+
+/// 「包含 `term`」的原始判定(大小写不敏感子串),在当前这张表自己的列上判。
+fn contains_term(columns: SearchedColumns, term: &str) -> Cond {
+    use sea_query::extension::postgres::PgExpr;
+
+    let pattern = contains_pattern(term);
+    let username = Expr::col(AdminUserIndex::Username).ilike(pattern.clone());
+    match columns {
+        SearchedColumns::UsernameOrDisplayName => Cond::any()
+            .add(username)
+            .add(Expr::col(AdminUserIndex::DisplayName).ilike(pattern)),
+        SearchedColumns::Username => Cond::all().add(username),
+    }
+}
+
+/// 把子串搜索套到 select 上。少见的词先用二字组索引(迁移 0006)圈出候选行,再用 ILIKE 复核;常见的词只有 ILIKE
+/// (怎么选见 `infra::substring_search`)。结果只由 ILIKE 决定。
+///
+/// 成员索引开了 RLS,`@>` / ILIKE 不是 leakproof,规划器不会拿它们当索引条件(要先过 RLS)。所以先在账号目录里找出
+/// 候选账号,再按主键取成员行:两张表的 username / display_name 由同一个事务一起写,成员行匹配则账号行必匹配。
+fn apply_term(
+    query: &mut SelectStatement,
+    target: Target,
+    columns: SearchedColumns,
+    term: &str,
+    lookup: TermLookup,
+) {
+    let grams = || {
+        Expr::cust_with_values(
+            r#"search_grams("username", "display_name") @> search_grams($1)"#,
+            [term],
+        )
+    };
+    match (lookup, target) {
+        (TermLookup::Index, Target::Accounts) => {
+            query.and_where(grams());
+        }
+        (TermLookup::Index, Target::Members(_)) => {
+            let candidates = base_select(Target::Accounts)
+                .column(AdminUserIndex::UserId)
+                .and_where(grams())
+                .cond_where(contains_term(columns, term))
+                .take();
+            query.and_where(Expr::col(AdminUserIndex::UserId).in_subquery(candidates));
+        }
+        (TermLookup::Scan, _) => {}
+    }
+    query.cond_where(contains_term(columns, term));
+}
+
+/// 持有这些平台角色之一的账号 id(账号目录全局、不开 RLS,租户事务里的运行时账号也读得到;roles 上有 GIN 索引)。
+fn platform_role_holders(roles: &[String]) -> SelectStatement {
+    Query::select()
+        .column(AdminUserIndex::UserId)
+        .from(AccountIndex::Table)
+        .and_where(
+            Expr::col(AdminUserIndex::Roles)
+                .binary(PgBinOper::Overlap, Expr::val(roles_array(roles))),
+        )
+        .take()
 }
 
 /// 动态 filter 套到 select 上。主查询与 `COUNT` 查询共用,保证 total 与 rows 同一过滤口径。
-fn apply_query_filters(query: &mut SelectStatement, target: Target, filter: &IndexQuery) {
-    use sea_query::extension::postgres::PgExpr;
-
-    if let Some(term) = filter
-        .query
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let pattern = ilike_contains(term);
-        query.cond_where(
-            Cond::any()
-                .add(Expr::col(AdminUserIndex::Username).ilike(pattern.clone()))
-                .add(Expr::col(AdminUserIndex::DisplayName).ilike(pattern)),
+fn apply_query_filters(
+    query: &mut SelectStatement,
+    target: Target,
+    filter: &IndexQuery,
+    lookup: TermLookup,
+) {
+    if let Some(term) = search_term(filter.query.as_deref()) {
+        apply_term(
+            query,
+            target,
+            SearchedColumns::UsernameOrDisplayName,
+            term,
+            lookup,
         );
     }
     // username:仅 username 的子串,与上面的 q(username OR display_name)是独立分支,AND 组合。
-    if let Some(term) = filter
-        .username
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        query.and_where(Expr::col(AdminUserIndex::Username).ilike(ilike_contains(term)));
+    if let Some(term) = search_term(filter.username.as_deref()) {
+        apply_term(query, target, SearchedColumns::Username, term, lookup);
     }
     if !filter.roles_any.is_empty() {
         query.and_where(Expr::col(AdminUserIndex::Roles).binary(
@@ -305,68 +389,225 @@ fn apply_query_filters(query: &mut SelectStatement, target: Target, filter: &Ind
             Expr::val(roles_array(&filter.roles_any)),
         ));
     }
-    if !filter.roles_none.is_empty() {
-        query.and_where(
-            Expr::col(AdminUserIndex::Roles)
-                .binary(
-                    PgBinOper::Overlap,
-                    Expr::val(roles_array(&filter.roles_none)),
-                )
-                .not(),
-        );
-    }
     if let Some(from) = filter.created_from {
         query.and_where(Expr::col(AdminUserIndex::CreatedAt).gte(from));
     }
     if let Some(to) = filter.created_to {
         query.and_where(Expr::col(AdminUserIndex::CreatedAt).lte(to));
     }
-    if !filter.exclude_platform_roles.is_empty() {
-        let excluded = Expr::val(roles_array(&filter.exclude_platform_roles));
-        match target {
-            // 成员索引的 roles 是租户角色:按 user_id 去账号目录(同一个 search schema)看平台角色 ——
-            // `NOT EXISTS (SELECT 1 FROM account_index holder WHERE holder.user_id = admin_user_index.user_id
-            // AND holder.roles && $n)`。账号目录全局、不开 RLS,租户事务里的运行时账号也读得到。
-            Target::Members(_) => {
-                let holders = Query::select()
-                    .expr(Expr::val(1))
-                    .from_as(AccountIndex::Table, Holder::Table)
-                    .and_where(
-                        Expr::col((Holder::Table, AdminUserIndex::UserId))
-                            .equals((AdminUserIndex::Table, AdminUserIndex::UserId)),
-                    )
-                    .and_where(
-                        Expr::col((Holder::Table, AdminUserIndex::Roles))
-                            .binary(PgBinOper::Overlap, excluded),
-                    )
-                    .take();
-                query.and_where(Expr::not_exists(holders));
+    // 要排除的角色只有少数人持有:先(走 GIN)查出是哪些账号,再按 id 剔除。逐行比 roles 得为跳过的每一行回表。
+    match target {
+        // 账号目录:roles 就是平台角色,两个条件并成一个集合。
+        Target::Accounts => {
+            let excluded = accounts_excluded_roles(filter);
+            if !excluded.is_empty() {
+                query.and_where(
+                    Expr::col(AdminUserIndex::UserId)
+                        .not_in_subquery(platform_role_holders(&excluded)),
+                );
             }
-            // 账号目录:本行就是账号,直接比 roles(同 roles_none)。
-            Target::Accounts => {
+        }
+        // 成员索引的 roles 是租户角色,就地比;平台角色按 user_id 去账号目录看。
+        Target::Members(_) => {
+            if !filter.roles_none.is_empty() {
                 query.and_where(
                     Expr::col(AdminUserIndex::Roles)
-                        .binary(PgBinOper::Overlap, excluded)
+                        .binary(
+                            PgBinOper::Overlap,
+                            Expr::val(roles_array(&filter.roles_none)),
+                        )
                         .not(),
+                );
+            }
+            if !filter.exclude_platform_roles.is_empty() {
+                query.and_where(
+                    Expr::col(AdminUserIndex::UserId)
+                        .not_in_subquery(platform_role_holders(&filter.exclude_platform_roles)),
                 );
             }
         }
     }
 }
 
-/// 排序主键表达式:字符串列加 `COLLATE "C"` 强制字节序,与内存 `str Ord` parity(否则 PG 按列
-/// collation 可能大小写混排漂移);时间列无 collation。
-fn sort_expr(target: Target, sort: IndexSort) -> Expr {
-    let collated =
-        |column: &str| Expr::cust(format!(r#""{}"."{column}" COLLATE "C""#, target.table()));
-    match sort {
-        IndexSort::CreatedAt => Expr::col(AdminUserIndex::CreatedAt),
-        IndexSort::Username => collated("username"),
-        IndexSort::DisplayName => collated("display_name"),
-        IndexSort::Email => collated("email"),
-        IndexSort::UpdatedAt => Expr::col(AdminUserIndex::AccountUpdatedAt),
-        IndexSort::AddedAt => Expr::col(AdminUserIndex::AddedAt),
+/// 账号目录上要排除的平台角色:`roles_none` 与 `exclude_platform_roles` 的并集。
+fn accounts_excluded_roles(filter: &IndexQuery) -> Vec<String> {
+    filter
+        .roles_none
+        .iter()
+        .chain(&filter.exclude_platform_roles)
+        .cloned()
+        .collect()
+}
+
+/// 除了「排除某些平台角色」之外没有别的过滤条件 → 总数 = 计数表的数 - 被排除的人数,不用数整张表。
+fn counted_by_tally(target: Target, filter: &IndexQuery) -> bool {
+    let unfiltered = search_term(filter.query.as_deref()).is_none()
+        && search_term(filter.username.as_deref()).is_none()
+        && filter.roles_any.is_empty()
+        && filter.created_from.is_none()
+        && filter.created_to.is_none();
+    match target {
+        Target::Accounts => unfiltered,
+        // 成员的 roles_none 比的是租户角色(持有的人可能很多),照常数。
+        Target::Members(_) => unfiltered && filter.roles_none.is_empty(),
     }
+}
+
+/// 从计数表(迁移 0008,触发器随写入维护)取总数,减掉被排除的那几个账号。
+async fn tallied_total(
+    connection: &mut PgConnection,
+    target: Target,
+    filter: &IndexQuery,
+) -> Result<u64, AppError> {
+    let total: i64 = match target {
+        Target::Accounts => {
+            sqlx::query_scalar(
+                "select coalesce((select visible from account_index_tally), 0) - (\
+                 select count(*) from account_index \
+                 where username is not null and not deleted and roles && $1)",
+            )
+            .bind(accounts_excluded_roles(filter))
+            .fetch_one(connection)
+            .await
+        }
+        Target::Members(tenant) => {
+            sqlx::query_scalar(
+                "select coalesce((select visible from admin_user_index_tally where tenant_id = $1), 0) - (\
+                 select count(*) from admin_user_index \
+                 where tenant_id = $1 and username is not null and not deleted and not removed \
+                   and user_id in (select user_id from account_index where roles && $2))",
+            )
+            .bind(tenant.as_uuid())
+            .bind(&filter.exclude_platform_roles)
+            .fetch_one(connection)
+            .await
+        }
+    }
+    .map_err(internal)?;
+    Ok(u64::try_from(total).unwrap_or_default())
+}
+
+/// 账号目录里最新的一批账号,其中多少符合条件。
+#[derive(FromRow)]
+struct Sample {
+    matched: i64,
+    sampled: i64,
+}
+
+/// 搜索词怎么找:切不出二字组的只能扫;否则抽样看它常不常见。`q` 和 `username` 都给了时,看两个条件同时成立的比例。
+/// 成员搜索的候选也来自账号目录,抽样同样看账号目录。
+async fn term_lookup(
+    connection: &mut PgConnection,
+    filter: &IndexQuery,
+) -> Result<TermLookup, AppError> {
+    let query = search_term(filter.query.as_deref());
+    let username = search_term(filter.username.as_deref());
+    let searching = query.is_some() || username.is_some();
+    if !searching || !query.into_iter().chain(username).all(has_grams) {
+        return Ok(TermLookup::Scan);
+    }
+    let Sample { matched, sampled }: Sample = sqlx::query_as(
+        "select count(*) filter (where ($1::text is null or username ilike $1 or display_name ilike $1) \
+                                   and ($2::text is null or username ilike $2)) as matched, \
+                count(*) as sampled \
+         from (select username, display_name from account_index order by user_id desc limit $3) newest",
+    )
+    .bind(query.map(contains_pattern))
+    .bind(username.map(contains_pattern))
+    .bind(SAMPLE_ROWS)
+    .fetch_one(connection)
+    .await
+    .map_err(internal)?;
+    Ok(TermLookup::from_sample(matched, sampled))
+}
+
+/// COUNT(user_id) 同 filter,去 limit/offset/order,保证与 rows 同口径。
+async fn counted_total(
+    connection: &mut PgConnection,
+    target: Target,
+    filter: &IndexQuery,
+    lookup: TermLookup,
+) -> Result<u64, AppError> {
+    use sea_query_sqlx::SqlxBinder;
+
+    let mut count_query = base_select(target);
+    apply_query_filters(&mut count_query, target, filter, lookup);
+    count_query.expr(Func::count(Expr::col(AdminUserIndex::UserId)));
+    let (count_sql, count_values) = count_query.build_sqlx(PostgresQueryBuilder);
+    let count: i64 = sqlx::query_scalar_with(AssertSqlSafe(count_sql), count_values)
+        .fetch_one(connection)
+        .await
+        .map_err(internal)?;
+    Ok(count.unsigned_abs())
+}
+
+/// 排序主键:表达式 + 可不可能为空。
+struct SortKey {
+    expression: Expr,
+    /// 可空列恒 NULLS LAST(升降序都是)。username 在看得见的行里恒非空,不写 NULLS:这样升序、降序是同一个索引的
+    /// 正反两个方向。
+    nullable: bool,
+}
+
+/// 排序主键表达式:字符串列加 `COLLATE "C"` 强制字节序,与内存 `str Ord` parity(否则 PG 按列
+/// collation 可能大小写混排漂移);时间列无 collation。列名带表名:取整行那一层同时有「这一页的主键」和原表。
+fn sort_key(target: Target, sort: IndexSort) -> SortKey {
+    let table = target.table();
+    let collated = |column: &str| Expr::cust(format!(r#""{table}"."{column}" COLLATE "C""#));
+    let timestamp = |column: &str| Expr::cust(format!(r#""{table}"."{column}""#));
+    match sort {
+        IndexSort::CreatedAt => SortKey {
+            expression: timestamp("created_at"),
+            nullable: true,
+        },
+        IndexSort::Username => SortKey {
+            expression: collated("username"),
+            nullable: false,
+        },
+        IndexSort::DisplayName => SortKey {
+            expression: collated("display_name"),
+            nullable: true,
+        },
+        IndexSort::Email => SortKey {
+            expression: collated("email"),
+            nullable: true,
+        },
+        IndexSort::UpdatedAt => SortKey {
+            expression: timestamp("account_updated_at"),
+            nullable: true,
+        },
+        IndexSort::AddedAt => SortKey {
+            expression: timestamp("added_at"),
+            nullable: true,
+        },
+    }
+}
+
+/// 套上排序:排序主键(可空列 NULLS LAST)+ user_id 兜底。`from` = [`ScanFrom::End`] 时整个倒过来
+/// (方向和 NULLS 的位置都反),正好是同一个索引倒着扫。
+fn apply_order(
+    query: &mut SelectStatement,
+    target: Target,
+    sort: IndexSort,
+    order: SortOrder,
+    from: ScanFrom,
+) {
+    let (order, nulls) = match (from, order) {
+        (ScanFrom::Start, order) => (order, NullOrdering::Last),
+        (ScanFrom::End, SortOrder::Asc) => (SortOrder::Desc, NullOrdering::First),
+        (ScanFrom::End, SortOrder::Desc) => (SortOrder::Asc, NullOrdering::First),
+    };
+    let direction: Order = pg::order(order);
+    let key = sort_key(target, sort);
+    if key.nullable {
+        query.order_by_expr_with_nulls(key.expression, direction.clone(), nulls);
+    } else {
+        query.order_by_expr(key.expression, direction.clone());
+    }
+    query.order_by_expr(
+        Expr::cust(format!(r#""{}"."user_id""#, target.table())),
+        direction,
+    );
 }
 
 /// 按「列 + user_id」keyset 翻页的键对应的列(`IndexSort::is_timestamp_keyset`);其余键 → `None`(按 user_id keyset)。
@@ -381,92 +622,260 @@ fn timestamp_column(sort: IndexSort) -> Option<AdminUserIndex> {
     }
 }
 
-/// 时间列 keyset 的「越过锚点」条件,和 offset 的 `ORDER BY 列 <order> NULLS LAST, user_id <order>` 同序:
-/// 锚点有值 → `列` 越过它、或同值且 user_id 越过、或 `列` 为空(空值恒在最后);锚点为空 → 只剩空值里 user_id 越过的。
-fn timestamp_after(
-    column: AdminUserIndex,
+/// 动态列表的公共部分:查哪张表、取哪些列、过滤、排序。
+struct ListQuery<'a> {
+    target: Target,
+    columns: &'a [AdminUserIndex],
+    filter: &'a IndexQuery,
+    sort: IndexSort,
     order: SortOrder,
+    /// 有搜索词时怎么找([`term_lookup`]);没有搜索词时用不到。
+    lookup: TermLookup,
+}
+
+impl ListQuery<'_> {
+    /// offset 翻页取一页。里层只在索引里走、取这一页的主键(跳过的行不回表),外层再按主键取整行;外层重排一遍,
+    /// 因为连接不保证保留里层的顺序(只有一页,不费事)。
+    async fn fetch_window<R>(
+        &self,
+        connection: &mut PgConnection,
+        window: OffsetWindow,
+        count: MatchCount,
+    ) -> Result<WindowRows<R>, AppError>
+    where
+        R: for<'r> FromRow<'r, PgRow> + Send + Unpin,
+    {
+        use sea_query_sqlx::SqlxBinder;
+
+        if window.take == 0 {
+            return Ok(WindowRows {
+                rows: Vec::new(),
+                total: None,
+            });
+        }
+        let mut keys = base_select(self.target);
+        keys.column(AdminUserIndex::UserId);
+        if count == MatchCount::Include {
+            keys.expr_as(Expr::cust("count(*) over ()"), PageKeys::Matched);
+        }
+        apply_query_filters(&mut keys, self.target, self.filter, self.lookup);
+        apply_order(&mut keys, self.target, self.sort, self.order, window.from);
+        keys.limit(window.take).offset(window.skip);
+
+        let mut page = Query::select();
+        for column in self.columns {
+            page.column((self.target.table_iden(), *column));
+        }
+        if count == MatchCount::Include {
+            page.column((PageKeys::Table, PageKeys::Matched));
+        }
+        page.from_subquery(keys, PageKeys::Table);
+        let on_user = Expr::col((self.target.table_iden(), AdminUserIndex::UserId))
+            .equals((PageKeys::Table, AdminUserIndex::UserId));
+        match self.target {
+            Target::Accounts => page.inner_join(AccountIndex::Table, on_user),
+            Target::Members(tenant) => page.inner_join(
+                AdminUserIndex::Table,
+                on_user.and(
+                    Expr::col((AdminUserIndex::Table, AdminUserIndex::TenantId))
+                        .eq(tenant.as_uuid()),
+                ),
+            ),
+        };
+        apply_order(&mut page, self.target, self.sort, self.order, window.from);
+        let (sql, values) = page.build_sqlx(PostgresQueryBuilder);
+        let rows = sqlx::query_with(AssertSqlSafe(sql), values)
+            .fetch_all(connection)
+            .await
+            .map_err(internal)?;
+        let total: Option<i64> = match rows.first() {
+            Some(row) if count == MatchCount::Include => {
+                Some(row.try_get("matched").map_err(internal)?)
+            }
+            Some(_) | None => None,
+        };
+        let rows: sqlx::Result<Vec<R>> = rows.iter().map(R::from_row).collect();
+        Ok(WindowRows {
+            rows: window.restore(rows.map_err(internal)?),
+            total: total.map(i64::unsigned_abs),
+        })
+    }
+
+    /// cursor 翻页取一段:`bound` 是「越过锚点」的条件,最多取 `limit` 行。
+    async fn fetch_after<R>(
+        &self,
+        connection: &mut PgConnection,
+        sort: Option<IndexSort>,
+        bound: Option<Expr>,
+        limit: u64,
+    ) -> Result<Vec<R>, AppError>
+    where
+        R: for<'r> FromRow<'r, PgRow> + Send + Unpin,
+    {
+        use sea_query_sqlx::SqlxBinder;
+
+        let mut query = base_select(self.target);
+        query.columns(self.columns.iter().copied());
+        apply_query_filters(&mut query, self.target, self.filter, self.lookup);
+        if let Some(bound) = bound {
+            query.and_where(bound);
+        }
+        match sort {
+            Some(sort) => {
+                apply_order(&mut query, self.target, sort, self.order, ScanFrom::Start);
+            }
+            None => {
+                query.order_by(AdminUserIndex::UserId, pg::order(self.order));
+            }
+        }
+        query.limit(limit);
+        let (sql, values) = query.build_sqlx(PostgresQueryBuilder);
+        sqlx::query_as_with(AssertSqlSafe(sql), values)
+            .fetch_all(connection)
+            .await
+            .map_err(internal)
+    }
+
+    /// 时间列 keyset 的一页,和 offset 的 `ORDER BY 列 <order> NULLS LAST, user_id <order>` 同序:先取非空的
+    /// (`(列, user_id)` 整体越过锚点,索引直接定位),不够一页再接着取空值的(空值恒在最后,里面按 user_id 排)。
+    /// 分成两条是因为写成一个 OR 条件时索引定位不了,翻到后面和 offset 一样慢;第二条只在翻到末尾时才发。
+    async fn fetch_after_timestamp<R>(
+        &self,
+        connection: &mut PgConnection,
+        column: AdminUserIndex,
+        after: Option<TimestampAnchor>,
+        limit: u64,
+    ) -> Result<Vec<R>, AppError>
+    where
+        R: for<'r> FromRow<'r, PgRow> + Send + Unpin,
+    {
+        let mut rows: Vec<R> = Vec::new();
+        let anchor_in_nulls = after.is_some_and(|anchor| anchor.value.is_none());
+        if !anchor_in_nulls {
+            let bound = match after {
+                Some(TimestampAnchor {
+                    value: Some(value),
+                    id,
+                }) => {
+                    let position =
+                        Expr::tuple([Expr::col(column), Expr::col(AdminUserIndex::UserId)]);
+                    let anchor = Expr::tuple([Expr::val(value), Expr::val(id)]);
+                    match self.order {
+                        SortOrder::Asc => position.gt(anchor),
+                        SortOrder::Desc => position.lt(anchor),
+                    }
+                }
+                Some(TimestampAnchor { value: None, .. }) | None => Expr::col(column).is_not_null(),
+            };
+            rows = self
+                .fetch_after(connection, Some(self.sort), Some(bound), limit)
+                .await?;
+        }
+        let missing = limit.saturating_sub(rows.len() as u64);
+        if missing > 0 {
+            let nulls = Expr::col(column).is_null();
+            let bound = match after {
+                Some(TimestampAnchor { value: None, id }) => nulls.and(id_after(self.order, id)),
+                Some(TimestampAnchor { value: Some(_), .. }) | None => nulls,
+            };
+            let tail: Vec<R> = self
+                .fetch_after(connection, Some(self.sort), Some(bound), missing)
+                .await?;
+            rows.extend(tail);
+        }
+        Ok(rows)
+    }
+}
+
+/// 时间列 keyset 的锚点:上一页最后一行的 (时间列的值, user_id)。
+#[derive(Clone, Copy)]
+struct TimestampAnchor {
     value: Option<OffsetDateTime>,
     id: Uuid,
-) -> Cond {
-    let id_after = match order {
+}
+
+/// user_id 按 `order` 方向越过 `id`。
+fn id_after(order: SortOrder, id: Uuid) -> Expr {
+    match order {
         SortOrder::Asc => Expr::col(AdminUserIndex::UserId).gt(id),
         SortOrder::Desc => Expr::col(AdminUserIndex::UserId).lt(id),
-    };
-    match value {
-        Some(value) => {
-            let value_after = match order {
-                SortOrder::Asc => Expr::col(column).gt(value),
-                SortOrder::Desc => Expr::col(column).lt(value),
-            };
-            Cond::any()
-                .add(value_after)
-                .add(Cond::all().add(Expr::col(column).eq(value)).add(id_after))
-                .add(Expr::col(column).is_null())
-        }
-        None => Cond::all().add(Expr::col(column).is_null()).add(id_after),
     }
 }
 
 /// 动态 filter + 排序 + 分页的执行(两张表共用;`connection` 由调用方给 —— 成员索引是租户事务,账号目录是池连接)。
-/// offset:按 `sort` 排(NULLS LAST)+ user_id 兜底,带 total 时同口径 COUNT;cursor:时间 keyset 键
-/// (`UpdatedAt` / `AddedAt`)按「列 + user_id」keyset(和 offset 同一个 ORDER BY),其余键恒按 user_id keyset,
-/// 方向随 `order`(镜像 idm `PgUserRepo::list`;只有默认 created_at 排序时边界才放行 cursor),取 limit+1 判 has_more。
-/// `key` 取一行的 (user_id, 时间 keyset 列的值) 组下一页锚点。
-#[expect(
-    clippy::too_many_arguments,
-    reason = "查询参数逐个透传(两张表共用),拆参数结构体不值当"
-)]
+/// offset:按 `sort` 排(NULLS LAST)+ user_id 兜底,带 total 时同口径的总数(没有过滤条件读计数表,一页没取满直接推出来,
+/// 其余 COUNT);cursor:时间 keyset 键(`UpdatedAt` / `AddedAt`)按「列 + user_id」keyset(和 offset 同一个 ORDER BY),
+/// 其余键恒按 user_id keyset,方向随 `order`(镜像 idm `PgUserRepo::list`;只有默认 created_at 排序时边界才放行 cursor),
+/// 取 limit+1 判 has_more。`key` 取一行的 (user_id, 时间 keyset 列的值) 组下一页锚点。
 async fn run_query<R>(
     connection: &mut PgConnection,
-    target: Target,
-    columns: &[AdminUserIndex],
-    filter: &IndexQuery,
-    sort: IndexSort,
-    order: SortOrder,
+    list: ListQuery<'_>,
     page: &PageParams,
     key: fn(&R) -> (Uuid, Option<OffsetDateTime>),
 ) -> Result<IndexQueryResult<R>, AppError>
 where
     R: for<'r> FromRow<'r, PgRow> + Send + Unpin,
 {
-    use sea_query_sqlx::SqlxBinder;
-
-    let direction: Order = pg::order(order);
-    let mut query = base_select(target);
-    query.columns(columns.iter().copied());
-    apply_query_filters(&mut query, target, filter);
+    let ListQuery {
+        target,
+        filter,
+        sort,
+        order,
+        ..
+    } = list;
     match page {
         PageParams::Offset {
             page,
             size,
             with_total,
         } => {
-            query
-                .order_by_expr_with_nulls(
-                    sort_expr(target, sort),
-                    direction.clone(),
-                    NullOrdering::Last,
-                )
-                .order_by(AdminUserIndex::UserId, direction)
-                .limit(*size)
-                .offset((page.saturating_sub(1)) * size);
-            let (sql, values) = query.build_sqlx(PostgresQueryBuilder);
-            let rows: Vec<R> = sqlx::query_as_with(AssertSqlSafe(sql), values)
-                .fetch_all(&mut *connection)
-                .await
-                .map_err(internal)?;
+            let offset = page.saturating_sub(1).saturating_mul(*size);
+            if *with_total && counted_by_tally(target, filter) {
+                let total = tallied_total(connection, target, filter).await?;
+                let window = OffsetWindow::new_with_total(offset, *size, total);
+                // 从末尾数的位置取决于总数:两条语句之间有人写入就会错位,必须看同一份快照。成员列表整个在快照事务里;
+                // 账号目录平时不开事务(第一页不多花一次往返),要从末尾扫时才开一个,在里面重读总数。
+                let (page, total): (WindowRows<R>, u64) = match (window.from, target) {
+                    (ScanFrom::End, Target::Accounts) => {
+                        let mut snapshot = connection
+                            .begin_with(pg::BEGIN_READ_SNAPSHOT)
+                            .await
+                            .map_err(internal)?;
+                        let total = tallied_total(&mut snapshot, target, filter).await?;
+                        let window = OffsetWindow::new_with_total(offset, *size, total);
+                        let page = list
+                            .fetch_window(&mut snapshot, window, MatchCount::Skip)
+                            .await?;
+                        (page, total)
+                    }
+                    (ScanFrom::End, Target::Members(_)) | (ScanFrom::Start, _) => {
+                        let page = list
+                            .fetch_window(connection, window, MatchCount::Skip)
+                            .await?;
+                        (page, total)
+                    }
+                };
+                return Ok(IndexQueryResult {
+                    rows: page.rows,
+                    total: Some(total),
+                    next_after: None,
+                });
+            }
+            let count = if *with_total && list.lookup == TermLookup::Index {
+                MatchCount::Include
+            } else {
+                MatchCount::Skip
+            };
+            let WindowRows { rows, total } = list
+                .fetch_window(connection, OffsetWindow::new(offset, *size), count)
+                .await?;
             let total = if *with_total {
-                // COUNT(user_id) 同 filter,去 limit/offset/order,保证与 rows 同口径。
-                let mut count_query = base_select(target);
-                apply_query_filters(&mut count_query, target, filter);
-                count_query.expr(Func::count(Expr::col(AdminUserIndex::UserId)));
-                let (count_sql, count_values) = count_query.build_sqlx(PostgresQueryBuilder);
-                let count: i64 = sqlx::query_scalar_with(AssertSqlSafe(count_sql), count_values)
-                    .fetch_one(&mut *connection)
-                    .await
-                    .map_err(internal)?;
-                Some(count as u64)
+                Some(
+                    match total.or_else(|| total_from_page(offset, *size, rows.len())) {
+                        Some(total) => total,
+                        None => counted_total(connection, target, filter, list.lookup).await?,
+                    },
+                )
             } else {
                 None
             };
@@ -477,38 +886,23 @@ where
             })
         }
         PageParams::Cursor { after, limit } => {
-            if let Some(column) = timestamp_column(sort) {
-                if let Some(anchor) = after {
-                    query.cond_where(timestamp_after(
-                        column,
-                        order,
-                        anchor.timestamp()?,
-                        anchor.id,
-                    ));
-                }
-                query
-                    .order_by_expr_with_nulls(
-                        Expr::col(column),
-                        direction.clone(),
-                        NullOrdering::Last,
-                    )
-                    .order_by(AdminUserIndex::UserId, direction);
+            let wanted = *limit + 1;
+            let mut rows: Vec<R> = if let Some(column) = timestamp_column(sort) {
+                let anchor = after
+                    .as_ref()
+                    .map(|anchor| {
+                        Ok::<_, AppError>(TimestampAnchor {
+                            value: anchor.timestamp()?,
+                            id: anchor.id,
+                        })
+                    })
+                    .transpose()?;
+                list.fetch_after_timestamp(connection, column, anchor, wanted)
+                    .await?
             } else {
-                if let Some(anchor) = after {
-                    let condition = match order {
-                        SortOrder::Asc => Expr::col(AdminUserIndex::UserId).gt(anchor.id),
-                        SortOrder::Desc => Expr::col(AdminUserIndex::UserId).lt(anchor.id),
-                    };
-                    query.and_where(condition);
-                }
-                query.order_by(AdminUserIndex::UserId, direction);
-            }
-            query.limit(*limit + 1);
-            let (sql, values) = query.build_sqlx(PostgresQueryBuilder);
-            let mut rows: Vec<R> = sqlx::query_as_with(AssertSqlSafe(sql), values)
-                .fetch_all(&mut *connection)
-                .await
-                .map_err(internal)?;
+                let bound = after.as_ref().map(|anchor| id_after(order, anchor.id));
+                list.fetch_after(connection, None, bound, wanted).await?
+            };
             let has_more = rows.len() as u64 > *limit;
             let next_after = if has_more {
                 rows.truncate(*limit as usize);
@@ -969,14 +1363,15 @@ impl SearchIndexRepo for PgSearchIndexRepo {
         let sql = format!(
             "select {MEMBER_COLUMNS} from admin_user_index where tenant_id = $1 and user_id = $2"
         );
-        let mut transaction = self.tenant_transaction(tenant).await?;
+        let mut transaction = pg::tenant_read_transaction(&self.pool, tenant)
+            .await
+            .map_err(internal)?;
         let row: Option<MemberRecord> = sqlx::query_as(AssertSqlSafe(sql))
             .bind(tenant.as_uuid())
             .bind(user_id)
             .fetch_optional(&mut *transaction)
             .await
             .map_err(internal)?;
-        transaction.commit().await.map_err(internal)?;
         row.map(AdminUserIndexRow::try_from).transpose()
     }
 
@@ -990,20 +1385,31 @@ impl SearchIndexRepo for PgSearchIndexRepo {
         page: &PageParams,
     ) -> Result<IndexQueryResult, AppError> {
         sort.ensure_member_sort()?;
-        // 读在租户事务里(运行时账号受 RLS 约束,只看得见本租户);SQL 里也写了 tenant_id = $1。
-        let mut transaction = self.tenant_transaction(tenant).await?;
+        // 读在租户事务里(运行时账号受 RLS 约束,只看得见本租户);SQL 里也写了 tenant_id = $1。只读,用完丢掉。
+        let mut transaction = pg::tenant_read_transaction(&self.pool, tenant)
+            .await
+            .map_err(internal)?;
+        let lookup = term_lookup(&mut transaction, filter).await?;
+        if lookup == TermLookup::Index {
+            transaction
+                .execute(substring_search::SET_LOOKUP_MEMORY)
+                .await
+                .map_err(internal)?;
+        }
         let raw: IndexQueryResult<MemberRecord> = run_query(
             &mut transaction,
-            Target::Members(tenant),
-            &QUERY_COLUMNS,
-            filter,
-            sort,
-            order,
+            ListQuery {
+                target: Target::Members(tenant),
+                columns: &QUERY_COLUMNS,
+                filter,
+                sort,
+                order,
+                lookup,
+            },
             page,
             |record: &MemberRecord| (record.user_id, record.added_at),
         )
         .await?;
-        transaction.commit().await.map_err(internal)?;
         Ok(IndexQueryResult {
             rows: decode_members(raw.rows)?,
             total: raw.total,
@@ -1022,17 +1428,26 @@ impl SearchIndexRepo for PgSearchIndexRepo {
         sort.ensure_account_sort()?;
         // 账号目录是全局表(不开 RLS),运行时池直接读。
         let mut connection = self.pool.acquire().await.map_err(internal)?;
-        let raw: IndexQueryResult<AccountRecord> = run_query(
-            &mut connection,
-            Target::Accounts,
-            &ACCOUNT_QUERY_COLUMNS,
+        let lookup = term_lookup(&mut connection, filter).await?;
+        let list = ListQuery {
+            target: Target::Accounts,
+            columns: &ACCOUNT_QUERY_COLUMNS,
             filter,
             sort,
             order,
-            page,
-            |record: &AccountRecord| (record.user_id, record.account_updated_at),
-        )
-        .await?;
+            lookup,
+        };
+        let key = |record: &AccountRecord| (record.user_id, record.account_updated_at);
+        let raw: IndexQueryResult<AccountRecord> = match lookup {
+            TermLookup::Index => {
+                let mut transaction = connection
+                    .begin_with(substring_search::BEGIN_LOOKUP)
+                    .await
+                    .map_err(internal)?;
+                run_query(&mut transaction, list, page, key).await?
+            }
+            TermLookup::Scan => run_query(&mut connection, list, page, key).await?,
+        };
         Ok(IndexQueryResult {
             rows: raw.rows.into_iter().map(AccountIndexRow::from).collect(),
             total: raw.total,
