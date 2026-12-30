@@ -476,12 +476,12 @@ impl PgAuthEventRepo {
     }
 
     /// 一页怎么取。没有搜索词时按 id 顺序走(别的条件各有索引,或者由汇总表框住了 id 范围);有搜索词先看最新的一批事件里多不多
-    /// (列表本来就从最新的开始,这一批都在缓存里)。
+    /// (列表本来就从最新的开始,这一批都在缓存里)。单个字母没有索引可查,先找全就是把整张表过一遍,按顺序走最坏也不过如此。
     async fn gathering(
         connection: &mut PgConnection,
         filter: &AuthEventQuery,
     ) -> Result<PageGathering, AppError> {
-        let Some(term) = search_term(filter) else {
+        let Some(term) = search_term(filter).filter(|term| has_grams(term)) else {
             return Ok(PageGathering::InOrder);
         };
         let mut query: QueryBuilder<Postgres> =
@@ -540,9 +540,20 @@ impl PgAuthEventRepo {
                     };
                     return Ok(Page::new_with_offset(page.rows, position, Some(total)));
                 }
+                // 没有索引可查的词(单个字母)先数:数能几个进程一起数,顺着列表找不行。一条都没有(或者这一页在末尾之后)就不找了。
+                let counted =
+                    if with_total && search_term(filter).is_some_and(|term| !has_grams(term)) {
+                        Some(Self::counted_total(connection, search).await?)
+                    } else {
+                        None
+                    };
+                if counted.is_some_and(|total| offset >= total) {
+                    return Ok(Page::new_with_offset(Vec::new(), position, counted));
+                }
                 let EventWindow { rows, total } =
                     Self::fetch_window(connection, search, None, OffsetWindow::new(offset, size))
                         .await?;
+                let total = counted.or(total);
                 let total = if with_total {
                     Some(
                         match total.or_else(|| total_from_page(offset, size, rows.len())) {

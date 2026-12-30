@@ -455,6 +455,22 @@ async fn login_log_reads_one_page_and_stats_read_rollups(database: PgPool) {
         .await;
         assert!(reads.heap <= SEARCH_BUDGET, "搜登录日志 {term}:{reads:?}");
     }
+    // 单个字母没有索引可查,数一遍省不掉;除此之外,常见的只多读一页,一条都没有的不再找第二遍。
+    for letter in ["u", "z"] {
+        let one_letter = AuthEventQuery {
+            query: Some(letter.to_owned()),
+            ..filter()
+        };
+        let reads = reads_of(&owner, &reader, "auth_event", async || {
+            repo.list(&one_letter, page(1)).await.unwrap()
+        })
+        .await;
+        assert!(
+            reads.heap <= ROWS + 100,
+            "搜登录日志 {letter}(预算 {}):{reads:?}",
+            ROWS + 100
+        );
+    }
 
     // 整天对齐的范围:原始行只读隐藏账号的(统计减它、环比再减一次)。
     let range = TimeRange {
