@@ -222,6 +222,7 @@ async fn writes_are_checked_in_order(server: &TestServer) {
 
     // 404 先于 422 / 409:不存在、已删、同组织别人建的、别的组织的 —— 名字是空的、撞名的、好的都一样。
     let too_long = "x".repeat(101);
+    let with_nul = "a\0b"; // Postgres 存不了,得在写之前挡住
     let out_of_reach = [
         (&cast.author, &missing),
         (&cast.author, &gone),
@@ -231,7 +232,7 @@ async fn writes_are_checked_in_order(server: &TestServer) {
         (&cast.outsider, &mine),
     ];
     for (client, id) in out_of_reach {
-        for name in ["", too_long.as_str(), "taken", "fine"] {
+        for name in ["", too_long.as_str(), with_nul, "taken", "fine"] {
             expect_error(
                 rename(client, id, name).await,
                 StatusCode::NOT_FOUND,
@@ -249,13 +250,11 @@ async fn writes_are_checked_in_order(server: &TestServer) {
 
     // 够得着:422 先于 409;撞名 409。
     for client in [&cast.author, &cast.admin] {
-        for name in ["", too_long.as_str()] {
-            expect_error(
-                rename(client, &mine, name).await,
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "validation",
-            )
-            .await;
+        for name in ["", too_long.as_str(), with_nul] {
+            let created = client.post_json(WIDGETS, &json!({ "name": name })).await;
+            for refused in [created, rename(client, &mine, name).await] {
+                expect_error(refused, StatusCode::UNPROCESSABLE_ENTITY, "validation").await;
+            }
         }
         expect_error(
             rename(client, &mine, "taken").await,
