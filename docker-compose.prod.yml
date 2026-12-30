@@ -249,8 +249,9 @@ services:
       - SEARCH_DB_SYSTEM_PASSWORD
       - OPS_DB_USER
       - OPS_DB_PASSWORD
-    # 运行参数。缺省值就是 postgres 自己的缺省(只多开了慢查询日志),机器内存富余再在 .env 里调:
-    #   PG_SHARED_BUFFERS         共享缓冲区,一般给机器内存的 1/4(同时把 PG_SHM_SIZE 调到比它大)
+    # 运行参数。缺省值就是 postgres 自己的缺省(只多开了慢查询日志),机器内存富余再在 .env 里调;各种机器建议设多少、要注意
+    # 什么,见 baserust-stack 的 scripts/prod/README.md「资源」。改这里的任何一项,下次部署都会重建一次数据库容器。
+    #   PG_SHARED_BUFFERS         共享缓冲区。用的是匿名内存,不占 /dev/shm,不用跟着调 PG_SHM_SIZE
     #   PG_EFFECTIVE_CACHE_SIZE   给优化器的提示(操作系统缓存 + shared_buffers 大概有多少),不占内存
     #   PG_MAX_CONNECTIONS        app / idm 两个进程按缺省连接池最多约 72 条;调大 DB_POOL_MAX 之前先算这个
     #   PG_LOG_MIN_DURATION       超过这个时长的语句记进日志(-1 = 关)

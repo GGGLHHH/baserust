@@ -17,6 +17,15 @@ host="${PG_HOST:-pg}"
 port="${PG_PORT:-5432}"
 db="${POSTGRES_DB:-baserust}"
 
+# PG_MIGRATE_MEM(可选):建索引能用的内存,只管迁移自己的连接(sqlx 会读 PGOPTIONS)。不设 = 按数据库的设置来。
+# 连接参数压得过数据库的启动参数,所以 PG_EXTRA_ARGS 里已经写了的那一项不带。
+if [ -n "${PG_MIGRATE_MEM:-}" ]; then
+  configured="$(printf '%s' "${PG_EXTRA_ARGS:-}" | tr - _)"   # --maintenance-work-mem=… 是另一种写法
+  for option in "maintenance_work_mem=$PG_MIGRATE_MEM" max_parallel_maintenance_workers=4; do
+    case "$configured" in *"${option%%=*}"*) ;; *) export PGOPTIONS="${PGOPTIONS:-} -c $option" ;; esac
+  done
+fi
+
 usage() {
   echo "用法: migrate-all.sh [run|info|revert] [schema] [sqlx 选项…]" >&2
   echo "  run(缺省)/ info 不指名 schema = 全部 schema;revert 必须指名 schema" >&2
