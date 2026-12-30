@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::Context;
+use async_nats::connection::State;
 use async_nats::header::{
     NATS_BATCH_COMMIT, NATS_BATCH_COMMIT_FINAL, NATS_BATCH_ID, NATS_BATCH_SEQUENCE, NATS_MESSAGE_ID,
 };
@@ -17,6 +18,7 @@ use async_nats::jetstream::stream::Config as StreamConfig;
 use async_nats::jetstream::{self, ErrorCode};
 use async_nats::{Client, HeaderMap};
 use async_trait::async_trait;
+use tokio::time;
 use uuid::Uuid;
 
 use crate::infra::outbox::{EventPublisher, OutboundEvent, PublishedPrefix, publish_one_by_one};
@@ -45,6 +47,9 @@ const MAX_BYTES: i64 = 1024 * 1024 * 1024;
 /// 不满这么多条就逐条发。原子批的开销是固定的(服务端先把整批另存一份,几次落盘),条数少时反而更慢;平时一轮只有几条,
 /// 走的就是逐条,积压时才用得上整批。
 const ATOMIC_BATCH_MIN: usize = 256;
+
+/// 往客户端的发送队列里放一整批最多等多久(和 async-nats 等确认的缺省一样)。正常只要几毫秒。
+const ENQUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// server 端去重窗口:同一 `Nats-Msg-Id` 在此窗口内重复 publish 只落一次 —— relay 崩溃重试的安全网。
 const DUPLICATE_WINDOW: Duration = Duration::from_secs(120);
@@ -114,9 +119,36 @@ impl JetStreamPublisher {
             .with_context(|| format!("等待 JetStream ack 失败(subject={subject})"))?;
         Ok(())
     }
+}
 
-    /// 一批事件**要么全部按先后进流、要么一条都不进**(ADR-50 的原子批):每条带批号和批内序号,只有最后一条带提交标记、只等
-    /// 它一个确认。中间缺了一条(断线)、或者有一条的去重键已经在流里,服务端整批拒收。
+/// 「整批还是逐条」要用到的发布端能力。单列成 trait,是为了不连 NATS 也能单测这个取舍([`publish_preferring_whole`])。
+#[async_trait]
+trait AtomicBatches: EventPublisher {
+    /// 现在值不值得试整批。
+    fn takes_batches(&self) -> bool;
+
+    /// 服务端明说做不了:以后都逐条发,不必每批先碰一次壁。
+    fn stop_batches(&self);
+
+    /// 一批事件**要么全部按先后进流、要么一条都不进**。
+    async fn publish_atomically(&self, events: &[OutboundEvent<'_>]) -> anyhow::Result<()>;
+}
+
+#[async_trait]
+impl AtomicBatches for JetStreamPublisher {
+    fn takes_batches(&self) -> bool {
+        // 断线时不试:发出去的只是在客户端里排队,没有失败也没有日志,几批就把队列塞满,之后一直卡到重连、连关停都等不到它。
+        // 逐条那条路等不到确认就报失败。
+        self.atomic_batches.load(Ordering::Relaxed)
+            && self.client.connection_state() == State::Connected
+    }
+
+    fn stop_batches(&self) {
+        self.atomic_batches.store(false, Ordering::Relaxed);
+    }
+
+    /// ADR-50 的原子批:每条带批号和批内序号,只有最后一条带提交标记、只等它一个确认。中间缺了一条(断线)、或者有一条的
+    /// 去重键已经在流里,服务端整批拒收。
     async fn publish_atomically(&self, events: &[OutboundEvent<'_>]) -> anyhow::Result<()> {
         let Some((last, others)) = events.split_last() else {
             return Ok(());
@@ -129,16 +161,23 @@ impl JetStreamPublisher {
             headers.insert(NATS_BATCH_SEQUENCE, sequence.to_string());
             headers
         };
-        for (nth, event) in others.iter().enumerate() {
-            let headers = headers_of(event, nth + 1);
-            self.client
-                .publish_with_headers(
-                    event.subject.to_owned(),
-                    headers,
-                    event.payload.to_vec().into(),
-                )
-                .await?;
-        }
+        let enqueue = async {
+            for (nth, event) in others.iter().enumerate() {
+                let headers = headers_of(event, nth + 1);
+                self.client
+                    .publish_with_headers(
+                        event.subject.to_owned(),
+                        headers,
+                        event.payload.to_vec().into(),
+                    )
+                    .await?;
+            }
+            anyhow::Ok(())
+        };
+        // 限时:对端悄悄没了、心跳还没超时的那几分钟,连接状态仍是「连着」,可是没人往外取,队列满了会一直等到重连。
+        time::timeout(ENQUEUE_TIMEOUT, enqueue)
+            .await
+            .context("客户端的发送队列满了,放不进去")??;
         let mut headers = headers_of(last, events.len());
         headers.insert(NATS_BATCH_COMMIT, NATS_BATCH_COMMIT_FINAL);
         let ack = self
@@ -178,29 +217,116 @@ impl EventPublisher for JetStreamPublisher {
         JetStreamPublisher::publish(self, event).await
     }
 
-    /// 条数多(见 [`ATOMIC_BATCH_MIN`])先试原子批,没成就退回逐条。
-    ///
-    /// 退回总是安全的,不管原子批没成是因为什么:它要么整批在流里(确认丢了、超时了),逐条重发时每一条都被去重键认出来;要么
-    /// 一条都不在,逐条发就是第一次发。晚到的原子批也插不进来 —— 逐条已经发过的去重键会让它整批被拒。上一个进程发到一半就
-    /// 退出、有几条已经在流里时,同样是整批被拒、逐条补齐。
     async fn publish_batch(&self, events: &[OutboundEvent<'_>]) -> PublishedPrefix {
-        if events.len() >= ATOMIC_BATCH_MIN && self.atomic_batches.load(Ordering::Relaxed) {
-            match self.publish_atomically(events).await {
-                Ok(()) => {
-                    return PublishedPrefix {
-                        count: events.len(),
-                        failure: None,
-                    };
-                }
-                Err(error) if atomic_batches_unsupported(&error) => {
-                    tracing::warn!(%error, "流 {STREAM_NAME} 不能原子批发布,之后都逐条发");
-                    self.atomic_batches.store(false, Ordering::Relaxed);
-                }
-                Err(error) => {
-                    tracing::info!(%error, events = events.len(), "整批发布没成,退回逐条");
-                }
+        publish_preferring_whole(self, events).await
+    }
+}
+
+/// 条数多(见 [`ATOMIC_BATCH_MIN`])先试整批,没成就退回逐条:发一截就返回,调用方标记之后拿剩下的再来,那时重新试整批。
+///
+/// 退回总是安全的,不管原子批没成是因为什么:它要么整批在流里(确认丢了、超时了),逐条重发时每一条都被去重键认出来;要么
+/// 一条都不在,逐条发就是第一次发。晚到的原子批也插不进来 —— 逐条已经发过的去重键会让它整批被拒。上一个进程发到一半就
+/// 退出、有几条已经在流里时,同样是整批被拒、逐条补齐。
+async fn publish_preferring_whole<P: AtomicBatches>(
+    publisher: &P,
+    events: &[OutboundEvent<'_>],
+) -> PublishedPrefix {
+    if events.len() >= ATOMIC_BATCH_MIN && publisher.takes_batches() {
+        match publisher.publish_atomically(events).await {
+            Ok(()) => {
+                return PublishedPrefix {
+                    count: events.len(),
+                    failure: None,
+                };
+            }
+            Err(error) if atomic_batches_unsupported(&error) => {
+                tracing::warn!(%error, "流 {STREAM_NAME} 不能原子批发布,之后都逐条发");
+                publisher.stop_batches();
+            }
+            Err(error) => {
+                tracing::info!(%error, events = events.len(), "整批发布没成,退回逐条");
             }
         }
-        publish_one_by_one(self, events).await
+    }
+    publish_one_by_one(publisher, events).await
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+    use tokio::time::Instant;
+
+    use super::*;
+    use crate::infra::offline_jet_stream;
+
+    fn events(count: usize, payload: &[u8]) -> Vec<OutboundEvent<'_>> {
+        let event = OutboundEvent {
+            subject: "events.idm.test",
+            event_id: "idm-1",
+            payload,
+        };
+        vec![event; count]
+    }
+
+    fn publisher(context: jetstream::Context) -> JetStreamPublisher {
+        JetStreamPublisher {
+            client: context.client(),
+            context,
+            atomic_batches: AtomicBool::new(true),
+        }
+    }
+
+    /// 发一批比客户端的发送队列(2048 条)还多的积压,返回隔了多久才报失败。时钟是假的:没有别的事可做就直接跳到下一个定时。
+    async fn time_to_failure(publisher: &JetStreamPublisher, payload: &[u8]) -> Duration {
+        let started = Instant::now();
+        let backlog = events(3000, payload);
+        let prefix = time::timeout(Duration::from_secs(60), publisher.publish_batch(&backlog))
+            .await
+            .expect("卡在发送队列里了");
+        assert_eq!(prefix.count, 0);
+        assert!(prefix.failure.is_some());
+        started.elapsed()
+    }
+
+    /// 断着线:不试整批,等一条的确认(5 秒)就报失败。不然中继既没有失败日志,也关不掉。
+    #[tokio::test(start_paused = true)]
+    async fn a_backlog_fails_fast_while_disconnected() {
+        let publisher = publisher(offline_jet_stream::context().await);
+        assert!(!publisher.takes_batches());
+        assert!(time_to_failure(&publisher, b"{}").await < Duration::from_secs(6));
+    }
+
+    /// 对端悄悄没了(握过手,之后不读也不回):连接状态还是「连着」,整批塞不进发送队列也要按时报失败,不等心跳超时、重连。
+    #[tokio::test]
+    async fn a_backlog_does_not_hang_on_a_silent_peer() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let peer = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let info = json!({ "server_id": "x", "version": "2.15.3", "headers": true, "max_payload": 1_048_576 });
+            socket
+                .write_all(format!("INFO {info}\r\n").as_bytes())
+                .await
+                .unwrap();
+            let (reader, mut writer) = socket.split();
+            let mut lines = BufReader::new(reader).lines();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if line == "PING" {
+                    break;
+                }
+            }
+            writer.write_all(b"PONG\r\n").await.unwrap();
+            socket // 不再读,也不断开
+        });
+        let client = async_nats::connect(address.to_string()).await.unwrap();
+        let _socket = peer.await.unwrap();
+        let publisher = publisher(jetstream::new(client));
+        assert!(publisher.takes_batches());
+
+        time::pause();
+        // 每条 16 KB:收发缓冲装满之后,剩下的才会压在队列里
+        time_to_failure(&publisher, &[b'x'; 16 * 1024]).await;
     }
 }

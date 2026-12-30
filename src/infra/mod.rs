@@ -10,6 +10,8 @@ pub mod http;
 pub mod jet_stream_publisher;
 pub mod message_batches;
 pub mod monitor;
+#[cfg(test)]
+pub(crate) mod offline_jet_stream;
 pub mod offset_window;
 pub mod openapi;
 pub mod operation_permissions;
