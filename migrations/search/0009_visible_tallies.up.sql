@@ -100,15 +100,33 @@ begin
     return null;
 end $$;
 
--- 先挡住写入再回填、再挂触发器,三步在同一个事务里:中间写进来的行不会漏数、也不会数两遍。
-lock table account_index, admin_user_index in share row exclusive mode;
+-- 重新数一遍。挡住写入直到事务提交,读不受影响;怀疑计数不对时可以随时手工跑。
+--
+-- **只导数据进来之后一定要跑**(`pg_restore --data-only`,自己换库、只挪一个 schema 时会这么做):导入原表时触发器已经数了一遍,
+-- 计数表自己的行又原样导进来,变成两倍(先导哪张看表名,有的会报主键重复,有的一声不吭)。导的时候加 `--disable-triggers`
+-- (要超级用户)就没有这回事;结构和数据一起恢复的(部署脚本的 restore.sh)也没有。
+-- 同样要重算的还有 recount_auth_events(0010)、ops 的 recount_day_rollups / recount_log_hours、app 的 track_visible_rows(每张
+-- 登记过的表一次)。
+--
+-- 要用看得见所有组织的账号跑(表的属主、超级用户):受行级安全约束的账号一行成员都看不见,会数成 0,所以直接拦下。
+create function recount_account_tallies() returns void language plpgsql set search_path from current as $$
+begin
+    if row_security_active('admin_user_index') then
+        raise exception 'recount_account_tallies: % 受行级安全约束,看不见全部成员;换表的属主来跑', current_user;
+    end if;
+    lock table account_index, admin_user_index in share row exclusive mode;
+    delete from account_index_tally;
+    insert into account_index_tally (visible)
+    select count(*) from account_index where username is not null and not deleted;
+    delete from admin_user_index_tally;
+    insert into admin_user_index_tally (tenant_id, visible)
+    select tenant_id, count(*) from admin_user_index
+    where username is not null and not deleted and not removed
+    group by tenant_id;
+end $$;
 
-insert into account_index_tally (visible)
-select count(*) from account_index where username is not null and not deleted;
-insert into admin_user_index_tally (tenant_id, visible)
-select tenant_id, count(*) from admin_user_index
-where username is not null and not deleted and not removed
-group by tenant_id;
+-- 先挡住写入再回填、再挂触发器,在同一个事务里:中间写进来的行不会漏数、也不会数两遍。
+select recount_account_tallies();
 
 create trigger account_index_tally_insert after insert on account_index
     referencing new table as new_rows for each statement execute function account_index_tally_change();

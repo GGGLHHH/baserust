@@ -68,7 +68,7 @@ Go→Rust 后端**脚手架**:提供可复用的**范式**(不是业务逻辑)�
   - **总数和统计读汇总表,不现数**:search 的 `account_index_tally` / `admin_user_index_tally` / `auth_event_hour` / `auth_event_ip_day`,ops 的 `route_day` / `db_op_day` /
     `log_record_hour`。时间范围两头不满一格的零头仍读原始行(`infra::rollup_range`),结果和直接数逐个相等。汇总由**语句级触发器**维护,哪条写入路径都不会漏;
     新加汇总照抄 `migrations/search/0010`:函数带 `set search_path from current`、处理 TRUNCATE,迁移里先 `lock table … in share row exclusive mode` 再回填、再挂触发器,
-    收回运行时账号的写权限。**一个迁移文件只独占一张表**:一个事务先后锁两张,会和还在跑的旧版本互相等死。
+    收回运行时账号的写权限,再带一个重算的函数(`recount_…`:只导数据的恢复会让汇总翻倍,要靠它算回来)。**一个迁移文件只独占一张表**:一个事务先后锁两张,会和还在跑的旧版本互相等死。
   - **每种排序、两个方向都有同形状的部分索引**(可空列的 `NULLS LAST` 正反各一个);谓词写字面量,绑成参数就认不出索引。里层只在索引里取这一页的主键,外层再取整行。
   - **一页怎么取由抽样定**(`infra::page_gathering`):符合条件的行常见就按顺序走、取满就停;少见就先找全(带 `count(*) over ()`)再取。别靠规划器猜,它会顺着排序索引逐行回表。
   - **子串搜索**:`search_grams` 二字组 GIN 圈候选 + 原来的 ILIKE 复核(结果只由 ILIKE 定)。开了 RLS 的表用不上它(`@>` / ILIKE 不是 leakproof):把要搜的列 `include` 进列表索引,

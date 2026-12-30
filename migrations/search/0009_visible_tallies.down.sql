@@ -6,6 +6,7 @@ drop trigger account_index_tally_truncate on account_index;
 drop trigger account_index_tally_delete on account_index;
 drop trigger account_index_tally_update on account_index;
 drop trigger account_index_tally_insert on account_index;
+drop function recount_account_tallies();
 drop function admin_user_index_tally_change();
 drop function account_index_tally_change();
 drop table admin_user_index_tally;

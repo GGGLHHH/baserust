@@ -99,16 +99,23 @@ begin
     return null;
 end $$;
 
--- 先挡住写入再回填、再挂触发器(同一个事务):不漏数、不重数。
-lock table auth_event in share row exclusive mode;
+-- 重新算一遍(什么时候要跑,见 0009 的 recount_account_tallies)。挡住写入直到事务提交,读不受影响。
+create function recount_auth_events() returns void language plpgsql set search_path from current as $$
+begin
+    lock table auth_event in share row exclusive mode;
+    delete from auth_event_hour;
+    insert into auth_event_hour (hour, event_type, outcome, failure_reason, events, first_id, last_id)
+    select date_trunc('hour', occurred_at, 'UTC'), event_type, outcome, coalesce(failure_reason, ''), count(*),
+           min(id::text collate "C")::uuid, max(id::text collate "C")::uuid
+    from auth_event group by 1, 2, 3, 4;
+    delete from auth_event_ip_day;
+    insert into auth_event_ip_day (day, ip, events, failures)
+    select (occurred_at at time zone 'UTC')::date, ip, count(*), count(*) filter (where outcome = 'failure')
+    from auth_event where ip is not null group by 1, 2 order by 1, 2;
+end $$;
 
-insert into auth_event_hour (hour, event_type, outcome, failure_reason, events, first_id, last_id)
-select date_trunc('hour', occurred_at, 'UTC'), event_type, outcome, coalesce(failure_reason, ''), count(*),
-       min(id::text collate "C")::uuid, max(id::text collate "C")::uuid
-from auth_event group by 1, 2, 3, 4;
-insert into auth_event_ip_day (day, ip, events, failures)
-select (occurred_at at time zone 'UTC')::date, ip, count(*), count(*) filter (where outcome = 'failure')
-from auth_event where ip is not null group by 1, 2 order by 1, 2;
+-- 先挡住写入再回填、再挂触发器(同一个事务):不漏数、不重数。
+select recount_auth_events();
 
 create trigger auth_event_rollup_insert after insert on auth_event
     referencing new table as new_rows for each statement execute function auth_event_rollup_change();

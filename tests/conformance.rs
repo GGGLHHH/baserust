@@ -27,6 +27,7 @@ mod read_amplification;
 mod redis_conformance;
 mod relay_delivery;
 mod rls_audit;
+mod rollup_recount_pg;
 mod s3_object_store_smoke;
 mod search_rebuild_conformance;
 mod search_repo_conformance;

@@ -6,6 +6,7 @@ drop trigger route_day_truncate on route_hour;
 drop trigger route_day_delete on route_hour;
 drop trigger route_day_update on route_hour;
 drop trigger route_day_insert on route_hour;
+drop function recount_day_rollups();
 drop function db_op_day_change();
 drop function route_day_change();
 drop table db_op_day;

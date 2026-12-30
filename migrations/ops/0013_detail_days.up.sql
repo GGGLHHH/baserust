@@ -119,16 +119,23 @@ begin
     return null;
 end $$;
 
--- 先挡住写入再回填、再挂触发器(同一个事务):不漏数、不重数。
-lock table route_hour, db_op_hour in share row exclusive mode;
+-- 重新算一遍(什么时候要跑,见 search/0009 的 recount_account_tallies)。挡住写入直到事务提交,读不受影响。
+create function recount_day_rollups() returns void language plpgsql set search_path from current as $$
+begin
+    lock table route_hour, db_op_hour in share row exclusive mode;
+    delete from route_day;
+    insert into route_day (instance, day, method, route, requests, errors_4xx, errors_5xx, latency_buckets)
+    select instance, (bucket at time zone 'UTC')::date, method, route,
+           sum(requests), sum(errors_4xx), sum(errors_5xx), sum_buckets(latency_buckets)
+    from route_hour group by 1, 2, 3, 4;
+    delete from db_op_day;
+    insert into db_op_day (instance, day, operation, calls, latency_buckets)
+    select instance, (bucket at time zone 'UTC')::date, operation, sum(calls), sum_buckets(latency_buckets)
+    from db_op_hour group by 1, 2, 3;
+end $$;
 
-insert into route_day (instance, day, method, route, requests, errors_4xx, errors_5xx, latency_buckets)
-select instance, (bucket at time zone 'UTC')::date, method, route,
-       sum(requests), sum(errors_4xx), sum(errors_5xx), sum_buckets(latency_buckets)
-from route_hour group by 1, 2, 3, 4;
-insert into db_op_day (instance, day, operation, calls, latency_buckets)
-select instance, (bucket at time zone 'UTC')::date, operation, sum(calls), sum_buckets(latency_buckets)
-from db_op_hour group by 1, 2, 3;
+-- 先挡住写入再回填、再挂触发器(同一个事务):不漏数、不重数。
+select recount_day_rollups();
 
 create trigger route_day_insert after insert on route_hour
     referencing new table as new_rows for each statement execute function route_day_change();

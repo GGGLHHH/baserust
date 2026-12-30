@@ -106,7 +106,8 @@ begin
 end $$;
 
 -- 开始给一张表计数:挡住写入 → 现数一遍 → 挂触发器,三步在同一个事务里,中间写进来的行不会漏数、也不会数两遍。
--- 可以重复调用,等于重新数一遍(怀疑计数不对时手工跑)。挡住写入直到事务提交,读不受影响。
+-- 可以重复调用,等于重新数一遍。挡住写入直到事务提交,读不受影响。怀疑计数不对时手工跑;**只导数据进来之后一定要跑**
+-- (`pg_restore --data-only`:触发器数了一遍,计数表自己的行又导进来,变成两倍,而且不报错;加 --disable-triggers 就没有这回事)。
 create function track_visible_rows(target regclass) returns void
 language plpgsql set search_path from current as $$
 declare

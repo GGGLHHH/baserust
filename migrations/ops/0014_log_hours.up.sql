@@ -43,9 +43,16 @@ begin
     return null;
 end $$;
 
-lock table log_record in share row exclusive mode;
-insert into log_record_hour (hour, instance, service, severity, records)
-select date_trunc('hour', ts, 'UTC'), instance, service, severity, count(*) from log_record group by 1, 2, 3, 4;
+-- 重新算一遍(什么时候要跑,见 search/0009 的 recount_account_tallies)。挡住写入直到事务提交,读不受影响。
+create function recount_log_hours() returns void language plpgsql set search_path from current as $$
+begin
+    lock table log_record in share row exclusive mode;
+    delete from log_record_hour;
+    insert into log_record_hour (hour, instance, service, severity, records)
+    select date_trunc('hour', ts, 'UTC'), instance, service, severity, count(*) from log_record group by 1, 2, 3, 4;
+end $$;
+
+select recount_log_hours();
 
 create trigger log_record_hour_insert after insert on log_record
     referencing new table as new_rows for each statement execute function log_record_hour_change();
