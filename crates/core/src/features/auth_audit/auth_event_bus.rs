@@ -9,7 +9,11 @@ use tokio::sync::broadcast;
 
 use super::model::AuthEventRow;
 
-/// 认证事件的进程内广播总线(容量 256;慢订阅者掉队即丢旧事件,SSE 场景可接受)。`Clone` 廉价(共享同一个发送端)。
+/// 最多攒多少条没来得及发给浏览器的。有积压时投影器一批接一批落库、一批接一批推,每秒几千条;攒得太少,跟得上的订阅者也会掉队。
+/// 收过的不占着内存,只有真的落后了才攒得起来(每条几百字节)。
+const CAPACITY: usize = 4096;
+
+/// 认证事件的进程内广播总线(慢订阅者落后 [`CAPACITY`] 条以上就丢旧事件,SSE 场景可接受)。`Clone` 廉价(共享同一个发送端)。
 #[derive(Clone)]
 pub struct AuthEventBus {
     tx: broadcast::Sender<AuthEventRow>,
@@ -18,7 +22,7 @@ pub struct AuthEventBus {
 impl AuthEventBus {
     #[must_use]
     pub fn new() -> Self {
-        let (sender, _receiver) = broadcast::channel(256);
+        let (sender, _receiver) = broadcast::channel(CAPACITY);
         Self { tx: sender }
     }
 
@@ -37,5 +41,51 @@ impl AuthEventBus {
 impl Default for AuthEventBus {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use time::OffsetDateTime;
+    use tokio::sync::broadcast::error::TryRecvError;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::features::auth_audit::model::{AuthChannel, AuthEventType, AuthOutcome};
+
+    fn event(number: u128) -> AuthEventRow {
+        AuthEventRow {
+            id: Uuid::from_u128(number),
+            event_type: AuthEventType::Refreshed,
+            occurred_at: OffsetDateTime::UNIX_EPOCH,
+            channel: AuthChannel::Public,
+            user_id: None,
+            identifier_attempted: None,
+            session_id: None,
+            actor: None,
+            outcome: AuthOutcome::Success,
+            failure_reason: None,
+            ip: None,
+            user_agent: None,
+            country: None,
+            city: None,
+            os: None,
+            browser: None,
+            tenant_id: None,
+        }
+    }
+
+    /// 有积压时几十批一口气推过来,订阅者还没来得及收:一条都不丢,先后不变。
+    #[test]
+    fn a_backlog_waits_for_the_subscriber() {
+        let bus = AuthEventBus::new();
+        let mut receiver = bus.subscribe();
+        for number in 0..4_000 {
+            bus.publish(event(number));
+        }
+        for number in 0..4_000 {
+            assert_eq!(receiver.try_recv().unwrap().id, Uuid::from_u128(number));
+        }
+        assert_eq!(receiver.try_recv(), Err(TryRecvError::Empty));
     }
 }

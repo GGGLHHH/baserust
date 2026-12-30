@@ -10,8 +10,7 @@ use futures_util::stream::ReadyChunks;
 use futures_util::{Stream, StreamExt};
 use tokio::task;
 
-/// 一批最多几条:登录日志推送总线容量(`AuthEventBus`,256)的一半。一批是一口气推出去的,再大,跟得上的订阅者也会掉队丢帧
-/// (压测里一批 500 条就丢过)。积压时吞吐还能再涨一些,但事务更长,也不值得拿丢帧去换。
+/// 一批最多几条。再大,积压时吞吐还能涨一些,但事务更长,一口气推给登录日志订阅者的也更多(`AuthEventBus` 攒得下几十批)。
 const MAX_BATCH: usize = 128;
 
 /// 一个消费者的消息流,一批一批地取。`Messages` 只有单测里才换成别的。
