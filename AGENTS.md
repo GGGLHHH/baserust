@@ -48,6 +48,8 @@ Go→Rust 后端**脚手架**:提供可复用的**范式**(不是业务逻辑)�
 - **统一不泄露错误契约**:所有出错(含 panic / timeout)→ `ErrorBody` JSON `{code,error}`,原始细节只进日志。
 - **config 零环境变量静默启动**:全字段有默认,不设任何 env 也能跑(内存模式)。
 - **认证**:httponly cookie + Bearer 兜底;app 进程只 decode JWT(roles 在 claim 里),不查 idm 库。
+  验过的令牌按摘要记在校验器自己的进程内缓存里(`features/auth/adapters/verified_token_cache.rs`),有效期内不重复验签,过期每次重判;
+  以后要是能单独撤销 access token,撤销名单在命中之后查,别写进这份缓存(每个进程各有一份)。
   前台、后台**各一个会话**(`access_token` / `refresh_token` 与 `admin_access_token` / `admin_refresh_token`),同一个浏览器里两边各登各的账号、互不覆盖;
   一个请求用哪一对按 `x-auth-surface` 请求头 → `/api/v1/admin` 路径 → 来源页 Referer 认(`features/auth/adapters/http/auth_surface.rs`),
   读写 cookie 的 handler 收 `AuthSurface` 提取器,别再写死 cookie 名。测试里后台会话用 `TestServer::login_admin` / `admin_browser`(自动带头)。

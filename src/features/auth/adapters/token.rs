@@ -5,6 +5,7 @@
 //! 替代 idm 默认的 `Hs256Tokens`。**要加自定义 claim(tenant_id / 权限位 / 设备指纹…)就改 `AppClaims`**
 //! —— sign 时从 `TokenClaims`(或外部源)补字段、verify 时读出,不必碰 idm 库。
 
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use idm::{AuthUser, IdmError, TokenClaims, TokenSigner, TokenVerifier, VerifiedToken};
@@ -12,6 +13,7 @@ use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::verified_token_cache::{TokenDigest, VerifiedTokenCache};
 use crate::infra::authorization::TokenTenant;
 use crate::infra::config;
 use crate::kernel::authorization::Permission;
@@ -142,9 +144,12 @@ fn encode_eddsa(claims: &AppClaims, key: &EncodingKey) -> Result<String, IdmErro
         .map_err(|e| IdmError::Internal(anyhow::anyhow!("JWT 签发失败: {e}")))
 }
 
-/// 验证半边(公钥)。所有进程装配;只验不签。
+/// 验证半边(公钥)。所有进程装配;只验不签。验过的令牌记在自己的缓存里,有效期内不重复验签
+/// (为什么不影响安全性见 [`VerifiedTokenCache`] 所在模块的文档)。
 pub struct AppTokenVerifier {
     decoding: DecodingKey,
+    validation: Validation,
+    verified: VerifiedTokenCache,
 }
 
 impl AppTokenVerifier {
@@ -153,6 +158,8 @@ impl AppTokenVerifier {
         Ok(Self {
             decoding: DecodingKey::from_ed_pem(pem.as_bytes())
                 .map_err(|e| anyhow::anyhow!("JWT 公钥 PEM 无效: {e}"))?,
+            validation: Validation::new(Algorithm::EdDSA),
+            verified: VerifiedTokenCache::new(),
         })
     }
 
@@ -174,13 +181,35 @@ impl AppTokenVerifier {
             .unwrap_or_default()
     }
 
-    /// **单次 decode** 同时产出身份、scope 与当前租户 —— 鉴权中间件热路径专用,
-    /// 避免 authenticate_token + scope_of 各做一次完整 Ed25519 验签。
+    /// 一次产出身份、scope 与当前租户 —— 鉴权中间件热路径专用,避免 authenticate_token + scope_of 各验一遍。
+    /// 验过的令牌在有效期内直接用上次的结果,过期每次都重新判。
     pub fn verify_with_scope(&self, token: &str) -> Result<VerifiedAccess, IdmError> {
-        let validation = Validation::new(Algorithm::EdDSA);
-        let claims: AppClaims = jsonwebtoken::decode(token, &self.decoding, &validation)
+        // 和 jsonwebtoken 判 `exp` 同一条线:`exp` 早于「现在 − 宽限」就是过期。
+        let earliest_expiry = jsonwebtoken::get_current_timestamp() - self.validation.leeway;
+        let digest = TokenDigest::new(token);
+        if let Some(access) = self.verified.get(&digest, earliest_expiry) {
+            return Ok(VerifiedAccess::clone(&access));
+        }
+        let claims: AppClaims = jsonwebtoken::decode(token, &self.decoding, &self.validation)
             .map(|data| data.claims)
             .map_err(|_| IdmError::Unauthorized)?;
+        let expires_at = u64::try_from(claims.exp).map_err(|_| IdmError::Unauthorized)?;
+        let access = VerifiedAccess::try_from(claims)?;
+        self.verified.insert(
+            digest,
+            Arc::new(access.clone()),
+            expires_at,
+            earliest_expiry,
+        );
+        Ok(access)
+    }
+}
+
+/// 校验过的 claims → 身份 + scope + 租户。
+impl TryFrom<AppClaims> for VerifiedAccess {
+    type Error = IdmError;
+
+    fn try_from(claims: AppClaims) -> Result<Self, Self::Error> {
         let user_id: Uuid = claims.sub.parse().map_err(|_| IdmError::Unauthorized)?;
         let tenant = claims.tenant_id.map(|id| TokenTenant {
             id,
@@ -630,6 +659,43 @@ MCowBQYDK2VwAyEAumo0Rm5V+h4e0LXhVM+Wrm/iQ8rwzhHes8dztR2HWXE=
                 });
             }
         });
+    }
+
+    /// 只有完整验过的令牌进缓存;坏的、过期的、别的钥签的都不留,多少次都从头验。
+    #[test]
+    fn only_verified_tokens_are_remembered() {
+        let verifier = AppTokenVerifier::new_with_development_key();
+        let rogue = AppTokenSigner::try_new(ROGUE_PRIVATE)
+            .unwrap()
+            .mint_scoped(Uuid::nil(), "a", vec![], None, vec![], 900)
+            .unwrap();
+        let good = signed(&claims_expiring_at(unix_now() + 900));
+        for bad in [
+            "",
+            "not-a-token",
+            "a.b.c",
+            &rogue,
+            &format!("{good}x"),
+            &signed(&claims_expiring_at(unix_now() - 120)),
+        ] {
+            for _ in 0..2 {
+                assert!(verifier.verify_with_scope(bad).is_err(), "{bad}");
+            }
+        }
+        assert_eq!(verifier.verified.len(), 0);
+        for _ in 0..3 {
+            assert!(verifier.verify_with_scope(&good).is_ok());
+        }
+        assert_eq!(verifier.verified.len(), 1);
+    }
+
+    /// 命中缓存时只重判了 `exp`,因为校验配置里别的时间条件都没开。打开 `nbf` 或「提前拒绝」的话,命中那条路也要跟着判。
+    #[test]
+    fn expiry_is_the_only_time_rule() {
+        let validation = AppTokenVerifier::new_with_development_key().validation;
+        assert!(validation.validate_exp);
+        assert!(!validation.validate_nbf);
+        assert_eq!(validation.reject_tokens_expiring_in_less_than, 0);
     }
 
     /// NoopSigner:一调即 panic(拓扑不变量)。
