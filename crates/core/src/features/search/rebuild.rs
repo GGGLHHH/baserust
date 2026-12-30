@@ -71,11 +71,8 @@ pub struct RebuildCounts {
 /// 成员行的 `member_seq` 也设为 `watermarks.idm`(成员事件和账号事件同在 idm.outbox,同一个水位序列)。
 ///
 /// **不做"扫掉快照外残留行"那一刀**,尽管模块头注的"漂移恢复"因此对删除只是半程:
-/// 要扫,前提是这份存活快照**完整**;而上游分页给不了这个保证 —— idm 的 cursor 谓词恒是
-/// `users.id > after`,ORDER BY 却是 `created_at, id`,两把键只是被**假定**一致:`id` 是
-/// `Uuid::now_v7()` 在 `pool.begin()` **之前**取的,`created_at` 是事务的 `now()`,池竞争下
-/// 两个并发创建完全可能 `id_A < id_B` 而 `created_at_A > created_at_B` → 翻页跳过 A;
-/// 而 `UserSortBy` 没有 `Id` 变体,本地无从对齐。换回 offset 也不行(并发删除左移窗口,同样跳)。
+/// 要扫,前提是这份存活快照**完整**;而逐页读给不了这个保证 —— `id` 是 `Uuid::now_v7()` 在 `pool.begin()`
+/// **之前**取的,翻过去之后才提交的账号(id 比游标小)这一轮读不到,只能等它自己的 `user.created` 事件。
 /// 快照一旦漏人,扫这一刀就会把**活人**从搜索里删掉 —— 恰好发生在你已怀疑漂移、跑本工具抢修时。
 /// 「已删用户还搜得到」是陈旧读;「活人被工具删掉」是工具自己造成的数据损失,后者更坏,
 /// 故宁可不收敛也不误删。(用 run_id/时间戳打标再扫**同样不行**:被跳过的用户压根没被 upsert,
@@ -105,12 +102,12 @@ async fn rebuild_accounts(
     let mut written = 0usize;
     let mut after: Option<Uuid> = None;
     loop {
-        // keyset 而非 offset:offset 在并发删除下会左移窗口。两者都可能跳行(见上),
-        // 但**没有扫删**时跳行只意味着"这轮没刷新到那一行",不会误删,可接受。
+        // 按 id 排、按 id 翻:游标和排序是同一把键,一个不漏,每页都是一次索引范围扫描(按建号时刻排,翻到后面每页都要
+        // 把剩下的账号重排一遍)。不用 offset:并发删除会左移窗口。
         let page = users
             .list(
                 &UserListFilter::default(),
-                UserSortBy::CreatedAt,
+                UserSortBy::Id,
                 SortDirection::Ascending,
                 &ListPage::Cursor {
                     after,
