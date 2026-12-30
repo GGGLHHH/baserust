@@ -62,10 +62,28 @@ Go→Rust 后端**脚手架**:提供可复用的**范式**(不是业务逻辑)�
   - **要自己用 Redis 数据结构**(计数、去重、待落库的数据)的适配器拿 `AppState.redis`:键一律经 `RedisClient::key`,多步操作写成 Lua 脚本;写明 Redis 不可用时怎么办;契约测试内存 / Redis 各跑一遍(`just test-redis`)。
   - 淘汰策略是 `volatile-lru`:**带有效期的键会被淘汰,没设有效期的不会** —— 还没写进数据库的数据不要设有效期,缓存必须设。不支持 Redis Cluster(脚本会同时动几个键)。
 - **后台任务**:都在 `app/runtime.rs` 的 `spawn_background_tasks` 里经 `app::supervisor::Supervisor` 起,不直接 `tokio::spawn`:任务写成「循环到 shutdown 置位为止」(`run(self: Arc<Self>, shutdown)`),panic 或提前返回由看管者记 error、退避重启,不带走整个进程。关停分两步:先停收请求、排空最多 10 秒,再停后台任务、等收尾最多 5 秒(加起来要小于 compose 的 `stop_grace_period`)。
-- **连接池按用途建**(`infra::pg::PoolUsage`):请求路径等连接 5 秒就放弃(→ 503 `unavailable`)、语句时限 35 秒;后台任务 / 运维工具不设语句时限。新的长任务用 system 池或 `connect_for_schema_as(.., PoolUsage::Background)`,别跑在请求路径的池上。
-- **只增不减的表要有保留期**:已发布的 outbox 7 天、失效会话 30 天(`infra::table_retention`,最新一行 outbox 永远留着当 `rebuild_search` 的水位)、登录日志 90 天、ops 各表见下。新加这类表时一起加清理。
+- **连接池按用途建**(`infra::pg::PoolUsage`):请求路径等连接 5 秒就放弃(→ 503 `unavailable`)、语句时限 35 秒;后台任务 / 运维工具不设语句时限。应用的连接一律关 JIT(几万行的聚合,编译比执行还久);search / ops 的池每次按参数值规划
+  (`PlanCache::ByValue`),其余让 Postgres 自己决定。同一个请求**别在同一个池里并行占几条连接**,池满时会成倍地更早 503;不同的池可以并行。新的长任务用 system 池或 `connect_for_schema_as(.., PoolUsage::Background)`,别跑在请求路径的池上。
+- **大表上的列表 / 搜索 / 统计**(账号目录、成员索引、登录日志、监控;百万行也是毫秒级):
+  - **总数和统计读汇总表,不现数**:search 的 `account_index_tally` / `admin_user_index_tally` / `auth_event_hour` / `auth_event_ip_day`,ops 的 `route_day` / `db_op_day` /
+    `log_record_hour`。时间范围两头不满一格的零头仍读原始行(`infra::rollup_range`),结果和直接数逐个相等。汇总由**语句级触发器**维护,哪条写入路径都不会漏;
+    新加汇总照抄 `migrations/search/0010`:函数带 `set search_path from current`、处理 TRUNCATE,迁移里先 `lock table … in share row exclusive mode` 再回填、再挂触发器,
+    收回运行时账号的写权限。**一个迁移文件只独占一张表**:一个事务先后锁两张,会和还在跑的旧版本互相等死。
+  - **每种排序、两个方向都有同形状的部分索引**(可空列的 `NULLS LAST` 正反各一个);谓词写字面量,绑成参数就认不出索引。里层只在索引里取这一页的主键,外层再取整行。
+  - **一页怎么取由抽样定**(`infra::page_gathering`):符合条件的行常见就按顺序走、取满就停;少见就先找全(带 `count(*) over ()`)再取。别靠规划器猜,它会顺着排序索引逐行回表。
+  - **子串搜索**:`search_grams` 二字组 GIN 圈候选 + 原来的 ILIKE 复核(结果只由 ILIKE 定)。开了 RLS 的表用不上它(`@>` / ILIKE 不是 leakproof):把要搜的列 `include` 进列表索引,
+    在索引里走一遍本组织。
+  - **深翻页离哪头近从哪头扫**(`infra::offset_window`);「先读总数、再从末尾数」的两条语句必须在同一份快照里(`tenant_read_transaction` / `BEGIN_READ_SNAPSHOT`),否则并发写入时错行。
+  - **守卫**:`tests/random_conformance.rs` 随机条件下内存 ↔ PG 逐行对拍;`tests/read_amplification.rs` 看翻一页读了多少行,写法退回去就红。大数据量复测 → `scripts/bench/README.md`。
+- **中继和投影器有积压时成批处理,平时一条一条来**:
+  - 中继一轮最多 1000 条,满 256 条走 NATS 原子批(一起进流、编号先后不变);服务器不支持、没连上就逐条发,每 128 条标记一次。投递仍是**至少一次**,崩溃或确认丢失时
+    可能重复最多一轮的量,消费端必须幂等。
+  - 投影器一批最多 128 条一个事务,提交后才逐条 ack;整批失败退回逐条,重试、跳过的规则只写在逐条那条路。批量写和逐条写**结果必须一样**(`tests/random_conformance.rs`
+    随机对拍),新事件类型两边一起加;投影和 `rebuild_search` 用一把 advisory lock 轮流写。
+  - 同一个 durable 只该有一个投影器在消费:多实例、滚动升级新旧重叠时,同一账号的前后事件可能分给两个进程,小编号的会被水位守卫丢掉 —— 重叠过就跑一次 `rebuild_search`。
+- **只增不减的表要有保留期**:已发布的 outbox 7 天、失效会话 7 天(`infra::table_retention`,最新一行 outbox 永远留着当 `rebuild_search` 的水位;分批删,一批一个短事务)、登录日志 90 天、ops 各表见下。新加这类表时一起加清理。
 - **密码哈希**经 `infra::bounded_hasher` 限并发(核数),而且只在 `spawn_blocking` 里调。
-- **监控**:后台「系统监控」页(`/api/v1/admin/monitoring` 实时 + `/history` + `/logs`,需 `ops:read`,系统所有者独占)。实时数据在进程内存(`src/infra/monitor/`,15s 一个快照、留 1 小时);每分钟落盘到 **`ops` schema**(`OPS_DB_HOST`;分钟级 15 天 / 小时级 13 个月 / 明细 30 天),WARN 及以上日志 + 5xx + 慢请求经采集层进 `ops.log_record`(15 天、入库前脱敏);前端错误经 `POST /api/v1/public/client-errors`(`app/client_errors.rs`,免登录、进程内限流)直接写同一张表,service = `web`。不配 ops 库 = 内存里最近 24 小时。分进程时 app 经 `IDM_INTERNAL_URL` 汇总 idm 实时数据(`app/monitoring.rs`)。埋点函数在 `src/infra/telemetry.rs`(同时写给外部抓取用的 `/metrics`);`/readyz` 逐项检查依赖(`app/probes.rs`)。不引入外部监控套件。`migrations/ops` 的 0003、0004 是拆走的「批量建站」留下的(运维已是单独的项目 ops-stack),表没人用;**文件别删别改**,跑过它们的库会对不上。新的 ops 迁移从 **0013** 开始,0005–0012 被运维项目用掉了。
+- **监控**:后台「系统监控」页(`/api/v1/admin/monitoring` 实时 + `/history` + `/logs`,需 `ops:read`,系统所有者独占)。实时数据在进程内存(`src/infra/monitor/`,15s 一个快照、留 1 小时);每分钟落盘到 **`ops` schema**(`OPS_DB_HOST`;分钟级 15 天 / 小时级 13 个月 / 明细 30 天),WARN 及以上日志 + 5xx + 慢请求经采集层进 `ops.log_record`(15 天、入库前脱敏);前端错误经 `POST /api/v1/public/client-errors`(`app/client_errors.rs`,免登录、进程内限流)直接写同一张表,service = `web`。不配 ops 库 = 内存里最近 24 小时。分进程时 app 经 `IDM_INTERNAL_URL` 汇总 idm 实时数据(`app/monitoring.rs`)。埋点函数在 `src/infra/telemetry.rs`(同时写给外部抓取用的 `/metrics`);`/readyz` 逐项检查依赖(`app/probes.rs`)。不引入外部监控套件。`migrations/ops` 的 0003、0004 是拆走的「批量建站」留下的(运维已是单独的项目 ops-stack),表没人用;**文件别删别改**,跑过它们的库会对不上。新的 ops 迁移从 **0015** 开始,0005–0012 被运维项目用掉了。
 
 ## API 约定
 

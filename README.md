@@ -179,7 +179,8 @@ just deny          # 依赖的漏洞公告 / 许可证 / 来源(cargo-deny,配�
 (`[profile.dev.package."*"] debug = false`),重编时间和 `target/` 的体积都降到原来的几分之一。
 
 要量「改了某处有没有变快」:`examples/loadgen.rs` 是一个只依赖 reqwest + tokio 的压测小工具(并发请求、吞吐、延迟分位数),
-用法见它的文件头。
+用法见它的文件头。列表 / 搜索 / 统计这些只有数据多了才看得出快慢的,用 `just bench-seed` 往专用的空库里灌百万级数据、
+再 `just bench` 逐个接口量,见 `scripts/bench/README.md`。
 
 防漂移:`widget_repo_contract` 一份契约,内存实现和 PG 实现各跑一遍,任一方在软删过滤/分页/幂等/审计上偏离立刻被抓。
 
