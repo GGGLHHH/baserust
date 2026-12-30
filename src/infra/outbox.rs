@@ -107,6 +107,8 @@ pub trait EventPublisher: Send + Sync {
     /// **先后是契约**:后面的事件不能在前面的之前进流。同一账号的旧事件晚到,会被投影器的水位守卫当成过期的丢掉,它独有的改动
     /// 就永远没了。所以「先全发出去、再一起等确认」不行:发到一半断线,写进旧连接的几条丢了,排在后面的重连后照样发出去。
     /// 缺省逐条发、逐条等确认;能整批要么全进、要么全不进的实现可以换掉它。
+    ///
+    /// **可以只发前面一截**(至少一条;`count` 没到头、也没有 `failure`):调用方先把这些标记成已发布,再拿剩下的接着调。
     async fn publish_batch(&self, events: &[OutboundEvent<'_>]) -> PublishedPrefix {
         publish_one_by_one(self, events).await
     }
@@ -117,15 +119,20 @@ pub trait EventPublisher: Send + Sync {
 pub struct PublishedPrefix {
     /// 从头起连续发布成功的条数。
     pub count: usize,
-    /// 没全发出去时,第 `count` 条(从 0 数)失败的原因。
+    /// 第 `count` 条(从 0 数)没发出去的原因。没有失败时为空,这时 `count` 也可能没到头:只发了前面一截。
     pub failure: Option<anyhow::Error>,
 }
 
-/// 逐条发、逐条等确认,首次失败即停。
+/// 逐条发时,发够这么多条就先回去标记一次。逐条发得慢,攒到一整轮(1000 条)才标记的话,进程发到一半反复重启时每次都从头
+/// 重来,迟迟标记不上。
+const ONE_BY_ONE_MAX: usize = 128;
+
+/// 逐条发、逐条等确认,首次失败即停;一次最多发 [`ONE_BY_ONE_MAX`] 条。
 pub(crate) async fn publish_one_by_one<P: EventPublisher + ?Sized>(
     publisher: &P,
     events: &[OutboundEvent<'_>],
 ) -> PublishedPrefix {
+    let events = &events[..events.len().min(ONE_BY_ONE_MAX)];
     for (count, event) in events.iter().enumerate() {
         if let Err(error) = publisher.publish(*event).await {
             return PublishedPrefix {
@@ -225,6 +232,7 @@ impl OutboxRelay {
     }
 
     /// 发布一批(id 升序,首次失败即停)→ 标记已发布前缀。返回发布了多少、标记成没成。
+    /// 发布端可能一次只发前面一截:发一截、标记一截,进程半路没了,下次从标记到的地方接着发。
     async fn publish_batch(&self, items: Vec<OutboxItem>) -> PublishedBatch {
         let events: Vec<OutboundEvent<'_>> = items
             .iter()
@@ -234,28 +242,33 @@ impl OutboxRelay {
                 payload: &item.payload,
             })
             .collect();
-        let PublishedPrefix { count, failure } = self.publisher.publish_batch(&events).await;
-        if let Some(error) = failure {
-            telemetry::outbox_publish_failed(self.name);
-            tracing::warn!(
-                error = %error,
-                event_id = events.get(count).map(|event| event.event_id),
-                "outbox publish 失败,停止本批以保序,下轮重试"
-            );
-        }
-        let published_ids: Vec<i64> = items.iter().take(count).map(|item| item.id).collect();
-
+        let mut published = 0;
         let mut marked = true;
-        if !published_ids.is_empty()
-            && let Err(error) = self.source.mark_published(&published_ids).await
-        {
-            tracing::warn!(error = %error, "outbox mark_published 失败,下轮重试(可能重复发布)");
-            marked = false;
+        while marked && published < events.len() {
+            let rest = &events[published..];
+            let PublishedPrefix { count, failure } = self.publisher.publish_batch(rest).await;
+            let ids: Vec<i64> = items[published..][..count]
+                .iter()
+                .map(|item| item.id)
+                .collect();
+            if !ids.is_empty()
+                && let Err(error) = self.source.mark_published(&ids).await
+            {
+                tracing::warn!(error = %error, "outbox mark_published 失败,下轮重试(可能重复发布)");
+                marked = false;
+            }
+            published += count;
+            if let Some(error) = failure {
+                telemetry::outbox_publish_failed(self.name);
+                tracing::warn!(
+                    error = %error,
+                    event_id = events.get(published).map(|event| event.event_id),
+                    "outbox publish 失败,停止本批以保序,下轮重试"
+                );
+                break;
+            }
         }
-        PublishedBatch {
-            published: published_ids.len(),
-            marked,
-        }
+        PublishedBatch { published, marked }
     }
 
     /// 后台循环:poll_once → 睡 `poll_interval` 或等 shutdown。`shutdown` 置 `true`
@@ -288,7 +301,10 @@ impl OutboxRelay {
 
 #[cfg(test)]
 mod tests {
+    use std::pin::pin;
     use std::sync::Mutex;
+
+    use futures_util::future;
 
     use super::*;
 
@@ -407,10 +423,11 @@ mod tests {
     }
 
     /// fake 发布端:记录发布顺序;`fail_event_ids` 中的 event_id 发布时返回 Err
-    /// (测试用它模拟"这轮失败、下轮恢复")。
+    /// (测试用它模拟"这轮失败、下轮恢复");`hang_event_id` 发布时一直等不到确认。
     struct FakePublisher {
         published: Mutex<Vec<String>>,
         fail_event_ids: Mutex<Vec<String>>,
+        hang_event_id: Option<&'static str>,
     }
 
     impl FakePublisher {
@@ -418,6 +435,7 @@ mod tests {
             Self {
                 published: Mutex::new(Vec::new()),
                 fail_event_ids: Mutex::new(Vec::new()),
+                hang_event_id: None,
             }
         }
 
@@ -440,6 +458,9 @@ mod tests {
     impl EventPublisher for FakePublisher {
         async fn publish(&self, event: OutboundEvent<'_>) -> anyhow::Result<()> {
             let event_id = event.event_id;
+            if self.hang_event_id == Some(event_id) {
+                future::pending::<()>().await;
+            }
             if self
                 .fail_event_ids
                 .lock()
@@ -481,6 +502,33 @@ mod tests {
         );
         time::sleep(poll_interval).await;
         assert_eq!(publisher.published.lock().unwrap().len(), 25);
+    }
+
+    /// 逐条发到一半进程没了:发出去的大半都标记过,下次从标记到的地方接着发,不从这一轮的第一条重来。
+    #[tokio::test]
+    async fn a_crash_while_publishing_one_by_one_keeps_the_progress() {
+        let source = Arc::new(FakeSource::new((1..=1000).map(item).collect()));
+        let publisher = FakePublisher {
+            hang_event_id: Some("evt-300"),
+            ..FakePublisher::new()
+        };
+        let relay = OutboxRelay::new(source.clone(), Arc::new(publisher), Duration::ZERO, 1000);
+        {
+            let mut round = pin!(relay.poll_once());
+            assert!(
+                future::poll_immediate(&mut round).await.is_none(),
+                "停在第 300 条"
+            );
+        }
+        let marked: Vec<i64> = (1..=256).collect();
+        assert_eq!(*source.marked.lock().unwrap(), marked, "每 128 条标记一次");
+
+        let restarted = Arc::new(FakePublisher::new());
+        let relay = OutboxRelay::new(source.clone(), restarted.clone(), Duration::ZERO, 1000);
+        assert!(!relay.poll_once().await, "没有积压了");
+        let sent = restarted.published.lock().unwrap();
+        assert_eq!((sent[0].as_str(), sent.len()), ("evt-257", 744));
+        assert!(source.unpublished.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
