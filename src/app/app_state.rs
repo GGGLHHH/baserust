@@ -784,9 +784,10 @@ async fn build_outbox_relays(
     }
     // 与 BrokerEventBus::try_new_with_nats 同哲学:nats 挂着起不来。
     let publisher: Arc<dyn EventPublisher> = Arc::new(JetStreamPublisher::try_new(nats_url).await?);
-    // poll_interval/batch:P1 纯轮询的合理默认;P2 叠 NOTIFY 降延迟。
+    // poll_interval:P1 纯轮询的合理默认;P2 叠 NOTIFY 降延迟。
     let poll_interval = Duration::from_secs(1);
-    let batch = 128;
+    // 一轮最多取多少条。平时一轮只有几条;有积压时一批越大,每条摊到的落盘越少。1000 = NATS 一个原子批的上限。
+    let batch = 1000;
     let mut relays = Vec::new();
     if let Some(pool) = idm_source {
         let repo: Arc<dyn OutboxRepo> = Arc::new(PgOutboxRepo::new(pool.clone()));

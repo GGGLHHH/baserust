@@ -6,14 +6,20 @@
 //! stream 名 `USER_SEARCH_EVENTS`,收敛 idm/app 两个 schema 的 outbox 事件(subject 前缀
 //! `events.idm.>` / `events.app.>`,与 `outbox::build_outbox_item` 拼的 subject 对齐)。
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::Context;
+use async_nats::header::{
+    NATS_BATCH_COMMIT, NATS_BATCH_COMMIT_FINAL, NATS_BATCH_ID, NATS_BATCH_SEQUENCE, NATS_MESSAGE_ID,
+};
 use async_nats::jetstream::stream::Config as StreamConfig;
-use async_nats::{HeaderMap, jetstream};
+use async_nats::jetstream::{self, ErrorCode};
+use async_nats::{Client, HeaderMap};
 use async_trait::async_trait;
+use uuid::Uuid;
 
-use crate::infra::outbox::{EventPublisher, OutboundEvent};
+use crate::infra::outbox::{EventPublisher, OutboundEvent, PublishedPrefix, publish_one_by_one};
 
 /// JetStream 流名。relay/projector 读同一个流,名字只在这定义一处。
 pub(crate) const STREAM_NAME: &str = "USER_SEARCH_EVENTS";
@@ -36,12 +42,19 @@ const MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 /// (如新账号的初始化)它补不了,要把发件箱(留 7 天)里那段的 `published_at` 改回 null 重发。
 const MAX_BYTES: i64 = 1024 * 1024 * 1024;
 
+/// 不满这么多条就逐条发。原子批的开销是固定的(服务端先把整批另存一份,几次落盘),条数少时反而更慢;平时一轮只有几条,
+/// 走的就是逐条,积压时才用得上整批。
+const ATOMIC_BATCH_MIN: usize = 256;
+
 /// server 端去重窗口:同一 `Nats-Msg-Id` 在此窗口内重复 publish 只落一次 —— relay 崩溃重试的安全网。
 const DUPLICATE_WINDOW: Duration = Duration::from_secs(120);
 
 /// JetStream 发布端。持有 `Context`(内部即 `Client` 的 Arc 句柄,廉价 Clone)。
 pub struct JetStreamPublisher {
     context: jetstream::Context,
+    client: Client,
+    /// 这个流能不能原子批发布(NATS 2.12 起,流配置 `allow_atomic`)。不能就一直逐条发。
+    atomic_batches: AtomicBool,
 }
 
 impl JetStreamPublisher {
@@ -59,17 +72,27 @@ impl JetStreamPublisher {
             max_age: MAX_AGE,
             max_bytes: MAX_BYTES,
             duplicate_window: DUPLICATE_WINDOW,
+            allow_atomic_publish: true,
             ..Default::default()
         };
-        if let Err(error) = context.create_or_update_stream(config).await {
-            // 流在、只是配置没更新成(比如磁盘剩的不够 NATS 预留 1 GB):照旧能用,不因此让整个服务起不来。
-            context
-                .get_stream(STREAM_NAME)
-                .await
-                .with_context(|| format!("ensure JetStream 流 {STREAM_NAME} 失败: {error}"))?;
-            tracing::warn!(%error, "更新 JetStream 流 {STREAM_NAME} 的配置失败,沿用现有配置");
-        }
-        Ok(Self { context })
+        let config = match context.create_or_update_stream(config).await {
+            Ok(info) => info.config,
+            Err(error) => {
+                // 流在、只是配置没更新成(比如磁盘剩的不够 NATS 预留 1 GB):照旧能用,不因此让整个服务起不来。
+                let stream = context
+                    .get_stream(STREAM_NAME)
+                    .await
+                    .with_context(|| format!("ensure JetStream 流 {STREAM_NAME} 失败: {error}"))?;
+                tracing::warn!(%error, "更新 JetStream 流 {STREAM_NAME} 的配置失败,沿用现有配置");
+                stream.cached_info().config.clone()
+            }
+        };
+        Ok(Self {
+            client: context.client(),
+            context,
+            // 看服务端回的配置,不看自己写的:2.12 之前的服务端不认识这一项,会当没有。
+            atomic_batches: AtomicBool::new(config.allow_atomic_publish),
+        })
     }
 
     /// 发布一条事件到 `event.subject`,带 `Nats-Msg-Id: event.event_id`(server 端去重键)。
@@ -82,7 +105,7 @@ impl JetStreamPublisher {
             payload,
         } = event;
         let mut headers = HeaderMap::new();
-        headers.insert("Nats-Msg-Id", event_id);
+        headers.insert(NATS_MESSAGE_ID, event_id);
         self.context
             .publish_with_headers(subject.to_owned(), headers, payload.to_vec().into())
             .await
@@ -91,6 +114,61 @@ impl JetStreamPublisher {
             .with_context(|| format!("等待 JetStream ack 失败(subject={subject})"))?;
         Ok(())
     }
+
+    /// 一批事件**要么全部按先后进流、要么一条都不进**(ADR-50 的原子批):每条带批号和批内序号,只有最后一条带提交标记、只等
+    /// 它一个确认。中间缺了一条(断线)、或者有一条的去重键已经在流里,服务端整批拒收。
+    async fn publish_atomically(&self, events: &[OutboundEvent<'_>]) -> anyhow::Result<()> {
+        let Some((last, others)) = events.split_last() else {
+            return Ok(());
+        };
+        let batch_id = Uuid::now_v7().simple().to_string();
+        let headers_of = |event: &OutboundEvent<'_>, sequence: usize| {
+            let mut headers = HeaderMap::new();
+            headers.insert(NATS_MESSAGE_ID, event.event_id);
+            headers.insert(NATS_BATCH_ID, batch_id.as_str());
+            headers.insert(NATS_BATCH_SEQUENCE, sequence.to_string());
+            headers
+        };
+        for (nth, event) in others.iter().enumerate() {
+            let headers = headers_of(event, nth + 1);
+            self.client
+                .publish_with_headers(
+                    event.subject.to_owned(),
+                    headers,
+                    event.payload.to_vec().into(),
+                )
+                .await?;
+        }
+        let mut headers = headers_of(last, events.len());
+        headers.insert(NATS_BATCH_COMMIT, NATS_BATCH_COMMIT_FINAL);
+        let ack = self
+            .context
+            .publish_with_headers(
+                last.subject.to_owned(),
+                headers,
+                last.payload.to_vec().into(),
+            )
+            .await?
+            .await?;
+        anyhow::ensure!(
+            ack.batch_id.as_deref() == Some(batch_id.as_str())
+                && ack.batch_size == Some(events.len() as u64),
+            "服务端没有按原子批提交:{ack:?}"
+        );
+        Ok(())
+    }
+}
+
+/// 服务端明说做不了原子批(流没开、或版本太老):以后都逐条发,不必每批先碰一次壁。
+fn atomic_batches_unsupported(error: &anyhow::Error) -> bool {
+    let code = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<jetstream::Error>())
+        .map(jetstream::Error::error_code);
+    matches!(
+        code,
+        Some(ErrorCode::ATOMIC_PUBLISH_DISABLED | ErrorCode::ATOMIC_PUBLISH_UNSUPPORTED_HEADER)
+    )
 }
 
 /// relay(`OutboxRelay`)靠这个 trait 脱离具体客户端单测;此处只转调上面的 inherent 方法。
@@ -98,5 +176,31 @@ impl JetStreamPublisher {
 impl EventPublisher for JetStreamPublisher {
     async fn publish(&self, event: OutboundEvent<'_>) -> anyhow::Result<()> {
         JetStreamPublisher::publish(self, event).await
+    }
+
+    /// 条数多(见 [`ATOMIC_BATCH_MIN`])先试原子批,没成就退回逐条。
+    ///
+    /// 退回总是安全的,不管原子批没成是因为什么:它要么整批在流里(确认丢了、超时了),逐条重发时每一条都被去重键认出来;要么
+    /// 一条都不在,逐条发就是第一次发。晚到的原子批也插不进来 —— 逐条已经发过的去重键会让它整批被拒。上一个进程发到一半就
+    /// 退出、有几条已经在流里时,同样是整批被拒、逐条补齐。
+    async fn publish_batch(&self, events: &[OutboundEvent<'_>]) -> PublishedPrefix {
+        if events.len() >= ATOMIC_BATCH_MIN && self.atomic_batches.load(Ordering::Relaxed) {
+            match self.publish_atomically(events).await {
+                Ok(()) => {
+                    return PublishedPrefix {
+                        count: events.len(),
+                        failure: None,
+                    };
+                }
+                Err(error) if atomic_batches_unsupported(&error) => {
+                    tracing::warn!(%error, "流 {STREAM_NAME} 不能原子批发布,之后都逐条发");
+                    self.atomic_batches.store(false, Ordering::Relaxed);
+                }
+                Err(error) => {
+                    tracing::info!(%error, events = events.len(), "整批发布没成,退回逐条");
+                }
+            }
+        }
+        publish_one_by_one(self, events).await
     }
 }

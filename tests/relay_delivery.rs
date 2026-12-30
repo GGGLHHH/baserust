@@ -19,7 +19,7 @@ use baserust::kernel::app_error::AppError;
 use futures_util::{StreamExt, future};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{RwLock, watch};
 use tokio::time;
 use uuid::Uuid;
 
@@ -29,6 +29,9 @@ fn nats_url() -> String {
 
 /// 中继一轮最多取几条。取得够多,整批发布那条路才走得到(条数少时发布端就逐条发)。
 const BATCH: i64 = 300;
+
+/// 流是共享的:关掉原子批的那条用例要独占它,不然同时在跑的用例会悄悄退回逐条,整批那条路就没测到。
+static STREAM_CONFIG: RwLock<()> = RwLock::const_new(());
 
 /// 假的发件箱表:一批编号连续的行,记着哪些已标成「已发布」。
 struct OutboxTable {
@@ -132,6 +135,15 @@ async fn stored(subject: &str) -> Vec<(String, Vec<u8>)> {
         .collect()
 }
 
+/// 这个主题的消息上某个头的全部取值。
+async fn stored_headers(subject: &str, name: &str) -> HashSet<Option<String>> {
+    let messages = read_back(subject).await;
+    messages
+        .iter()
+        .map(|message| header(message, name))
+        .collect()
+}
+
 fn header(message: &jetstream::Message, name: &str) -> Option<String> {
     let headers = message.headers.as_ref()?;
     headers.get(name).map(ToString::to_string)
@@ -187,6 +199,7 @@ async fn assert_stored_in_order(table: &OutboxTable, situation: &str) {
 /// 积压几批(空 / 不足一批 / 刚好一批 / 一批多一条 / 好几批,以及逐条和整批的分界两边):按编号先后全部进流;整个重发一遍,流里不多一条。
 #[tokio::test(flavor = "multi_thread")]
 async fn a_backlog_is_stored_in_order_exactly_once() {
+    let _shared = STREAM_CONFIG.read().await;
     for count in [0, 1, 2, 255, 256, 300, 301, 1000] {
         let table = OutboxTable::new(count);
         relay_until_drained(&table, &nats_url()).await;
@@ -197,9 +210,42 @@ async fn a_backlog_is_stored_in_order_exactly_once() {
     }
 }
 
+/// 真的是整批发的(不是悄悄退回了逐条);流上关掉原子批(比如旧版本的进程启动时把流配置改了回去)之后,
+/// 手上的发布端照样发得出去、先后不变。
+#[tokio::test(flavor = "multi_thread")]
+async fn batches_go_out_whole_and_survive_a_stream_without_them() {
+    let _alone = STREAM_CONFIG.write().await;
+    let table = OutboxTable::new(BATCH * 3);
+    relay_until_drained(&table, &nats_url()).await;
+    let batches: HashSet<Option<String>> = stored_headers(&table.subject, "Nats-Batch-Id").await;
+    assert_eq!(batches.len(), 3, "{batches:?}");
+    assert!(!batches.contains(&None), "每一条都带批号");
+
+    let publisher = JetStreamPublisher::try_new(&nats_url()).await.unwrap();
+    let context = jetstream::new(async_nats::connect(nats_url()).await.unwrap());
+    let mut config = context
+        .get_stream("USER_SEARCH_EVENTS")
+        .await
+        .unwrap()
+        .cached_info()
+        .config
+        .clone();
+    config.allow_atomic_publish = false;
+    context.update_stream(config).await.unwrap();
+    let table = OutboxTable::new(BATCH * 2);
+    relay_with(&table, publisher).await;
+    assert_stored_in_order(&table, "流上关掉了原子批").await;
+
+    // 新版本的进程再启动一次就又打开了。
+    JetStreamPublisher::try_new(&nats_url()).await.unwrap();
+    let stream = context.get_stream("USER_SEARCH_EVENTS").await.unwrap();
+    assert!(stream.cached_info().config.allow_atomic_publish);
+}
+
 /// 上一个进程发到一半就没了:前面若干条已经在流里、发件箱还没标。接着发的这一轮补齐剩下的,不重复、不乱序。
 #[tokio::test(flavor = "multi_thread")]
 async fn a_half_published_batch_is_completed_without_duplicates() {
+    let _shared = STREAM_CONFIG.read().await;
     let publisher = JetStreamPublisher::try_new(&nats_url()).await.unwrap();
     for already_stored in [1, 40, 300, 450] {
         let table = OutboxTable::new(700);
@@ -282,6 +328,7 @@ async fn forward(client: TcpStream, server: TcpStream, cut_after: Option<usize>)
 /// 还有一截压在客户端里、重连之后才出门 —— 「全发出去再一起等确认」就是在这里乱序的。
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dropped_connection_keeps_the_order() {
+    let _shared = STREAM_CONFIG.read().await;
     let scenarios = [
         (200, 400, vec![3_000]),
         (200, 400, vec![20_000, 9_000]),

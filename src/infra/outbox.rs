@@ -101,6 +101,43 @@ fn payload_tenant(payload: &Value) -> Option<Uuid> {
 pub trait EventPublisher: Send + Sync {
     /// 发布一条事件,**服务端确认持久化后**才返回 `Ok`;`event.event_id` 是去重键。
     async fn publish(&self, event: OutboundEvent<'_>) -> anyhow::Result<()>;
+
+    /// 按给定的先后发布一批,第一条发不出去就停。返回从头起连续发布成功(服务端已确认)的条数。
+    ///
+    /// **先后是契约**:后面的事件不能在前面的之前进流。同一账号的旧事件晚到,会被投影器的水位守卫当成过期的丢掉,它独有的改动
+    /// 就永远没了。所以「先全发出去、再一起等确认」不行:发到一半断线,写进旧连接的几条丢了,排在后面的重连后照样发出去。
+    /// 缺省逐条发、逐条等确认;能整批要么全进、要么全不进的实现可以换掉它。
+    async fn publish_batch(&self, events: &[OutboundEvent<'_>]) -> PublishedPrefix {
+        publish_one_by_one(self, events).await
+    }
+}
+
+/// [`EventPublisher::publish_batch`] 的结果。
+#[derive(Debug)]
+pub struct PublishedPrefix {
+    /// 从头起连续发布成功的条数。
+    pub count: usize,
+    /// 没全发出去时,第 `count` 条(从 0 数)失败的原因。
+    pub failure: Option<anyhow::Error>,
+}
+
+/// 逐条发、逐条等确认,首次失败即停。
+pub(crate) async fn publish_one_by_one<P: EventPublisher + ?Sized>(
+    publisher: &P,
+    events: &[OutboundEvent<'_>],
+) -> PublishedPrefix {
+    for (count, event) in events.iter().enumerate() {
+        if let Err(error) = publisher.publish(*event).await {
+            return PublishedPrefix {
+                count,
+                failure: Some(error),
+            };
+        }
+    }
+    PublishedPrefix {
+        count: events.len(),
+        failure: None,
+    }
 }
 
 /// 要发布的一条事件([`EventPublisher::publish`] 的入参):subject 与去重键都是字符串,按名字区分。
@@ -122,7 +159,7 @@ struct PublishedBatch {
     marked: bool,
 }
 
-/// 通用发件箱中继:轮询 [`OutboxSource`] → 按 id 升序逐条发布到 [`EventPublisher`] →
+/// 通用发件箱中继:轮询 [`OutboxSource`] → 按 id 升序整批发布到 [`EventPublisher`] →
 /// 只标记发布成功的前缀。发布失败即停止本批(避免标记未发的、避免乱序),
 /// 未标记的记录留到下一轮重试 —— at-least-once,JetStream `Nats-Msg-Id` 去重兜底。
 pub struct OutboxRelay {
@@ -158,7 +195,7 @@ impl OutboxRelay {
         self
     }
 
-    /// 一轮:poll → 逐条 publish(id 升序,首次失败即停)→ 标记已发布前缀。
+    /// 一轮:poll → publish(id 升序,首次失败即停)→ 标记已发布前缀。
     /// 返回后面是不是多半还有积压:取满了一批、而且全发出去并标记好了。
     /// 拆成独立方法是为了脱离真实 sleep/shutdown 循环单测(见 tests)。
     async fn poll_once(&self) -> bool {
@@ -187,31 +224,26 @@ impl OutboxRelay {
         drained && i64::try_from(polled).is_ok_and(|polled| polled >= self.batch_size)
     }
 
-    /// 逐条发布(id 升序,首次失败即停)→ 标记已发布前缀。返回发布了多少、标记成没成。
+    /// 发布一批(id 升序,首次失败即停)→ 标记已发布前缀。返回发布了多少、标记成没成。
     async fn publish_batch(&self, items: Vec<OutboxItem>) -> PublishedBatch {
-        let mut published_ids = Vec::with_capacity(items.len());
-        for item in items {
-            match self
-                .publisher
-                .publish(OutboundEvent {
-                    subject: &item.subject,
-                    event_id: &item.event_id,
-                    payload: &item.payload,
-                })
-                .await
-            {
-                Ok(()) => published_ids.push(item.id),
-                Err(error) => {
-                    telemetry::outbox_publish_failed(self.name);
-                    tracing::warn!(
-                        error = %error,
-                        event_id = %item.event_id,
-                        "outbox publish 失败,停止本批以保序,下轮重试"
-                    );
-                    break;
-                }
-            }
+        let events: Vec<OutboundEvent<'_>> = items
+            .iter()
+            .map(|item| OutboundEvent {
+                subject: &item.subject,
+                event_id: &item.event_id,
+                payload: &item.payload,
+            })
+            .collect();
+        let PublishedPrefix { count, failure } = self.publisher.publish_batch(&events).await;
+        if let Some(error) = failure {
+            telemetry::outbox_publish_failed(self.name);
+            tracing::warn!(
+                error = %error,
+                event_id = events.get(count).map(|event| event.event_id),
+                "outbox publish 失败,停止本批以保序,下轮重试"
+            );
         }
+        let published_ids: Vec<i64> = items.iter().take(count).map(|item| item.id).collect();
 
         let mut marked = true;
         if !published_ids.is_empty()
