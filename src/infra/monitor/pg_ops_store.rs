@@ -32,6 +32,37 @@ impl PgOpsStore {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
     }
+
+    /// 删光 `table` 里 `time_column` 早于 `cutoff` 的行,返回删了多少。`table` / `time_column` 只会是常量。
+    ///
+    /// 分批,每批一个短事务:日志风暴 15 天后一起到期、或者停了很多天再启动时,一条 DELETE 会是删几百万行的大事务,
+    /// 期间整个库的 vacuum 都清不掉新的死行,中途失败还得从头来。
+    async fn delete_expired(
+        &self,
+        table: &str,
+        time_column: &str,
+        cutoff: OffsetDateTime,
+    ) -> sqlx::Result<u64> {
+        const BATCH: u64 = 5000;
+        // 按时间从旧到新取,走时间列的索引;拿行的物理位置删,不用每张表各写各的主键。
+        let sql = format!(
+            "delete from {table} where ctid = any(array(\
+             select ctid from {table} where {time_column} < $1 order by {time_column} limit $2))"
+        );
+        let mut total = 0;
+        loop {
+            let deleted = sqlx::query(AssertSqlSafe(sql.clone()))
+                .bind(cutoff)
+                .bind(saturating_i64(BATCH))
+                .execute(&self.pool)
+                .await?
+                .rows_affected();
+            total += deleted;
+            if deleted < BATCH {
+                return Ok(total);
+            }
+        }
+    }
 }
 
 const TOTAL_COLUMNS: &str = "requests, errors_4xx, errors_5xx, latency_buckets, db_calls, db_latency_buckets, \
@@ -670,41 +701,21 @@ impl OpsStore for PgOpsStore {
     }
 
     async fn purge(&self, now: OffsetDateTime) -> anyhow::Result<PurgeCounts> {
-        let delete_before = |sql: &'static str, cutoff: OffsetDateTime| {
-            let pool = self.pool.clone();
-            async move {
-                sqlx::query(sql)
-                    .bind(cutoff)
-                    .execute(&pool)
-                    .await
-                    .map(|result| result.rows_affected())
-            }
-        };
-        let minutes = delete_before(
-            "delete from metric_minute where bucket < $1",
-            now - Retention::MINUTE,
-        )
-        .await?;
-        let hours = delete_before(
-            "delete from metric_hour where bucket < $1",
-            now - Retention::HOUR,
-        )
-        .await?;
-        let routes = delete_before(
-            "delete from route_hour where bucket < $1",
-            now - Retention::DETAIL,
-        )
-        .await?;
-        let db_operations = delete_before(
-            "delete from db_op_hour where bucket < $1",
-            now - Retention::DETAIL,
-        )
-        .await?;
-        let logs = delete_before(
-            "delete from log_record where ts < $1",
-            now - Retention::LOGS,
-        )
-        .await?;
+        let minutes = self
+            .delete_expired("metric_minute", "bucket", now - Retention::MINUTE)
+            .await?;
+        let hours = self
+            .delete_expired("metric_hour", "bucket", now - Retention::HOUR)
+            .await?;
+        let routes = self
+            .delete_expired("route_hour", "bucket", now - Retention::DETAIL)
+            .await?;
+        let db_operations = self
+            .delete_expired("db_op_hour", "bucket", now - Retention::DETAIL)
+            .await?;
+        let logs = self
+            .delete_expired("log_record", "ts", now - Retention::LOGS)
+            .await?;
         Ok(PurgeCounts {
             minutes,
             hours,
