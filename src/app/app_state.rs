@@ -1,6 +1,7 @@
 //! 组合根的装配:`AppState`(应用级依赖容器)+ 后台任务 + 各 schema 的连接池入口。
 //! 按挂载范围与配置在启动时决定每个端口注入哪个实现(内存 / PG / NATS …)。
 
+use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -97,17 +98,39 @@ pub type AppAuthService =
 pub type AppContentService =
     ContentService<Arc<dyn ContentRepo>, Arc<dyn ObjectRepo>, Arc<dyn ObjectStore>>;
 
-/// 应用级依赖容器。范式(替代 DI 框架):
-/// - 用 axum 的 `State` 提取器注入到每个 handler。
+/// 应用级依赖容器:[`AppComponents`] 的共享句柄,用 axum 的 `State` 提取器注入到每个 handler。字段直接 `state.xxx` 读。
+///
+/// **克隆只加一次引用计数**,单独成一个类型就为这个:axum 的路由每过一层中间件,就把里面剩下的整条链连同 handler 拿着的
+/// 状态克隆一遍,一个请求要克隆好多次。字段直接摊在被克隆的结构体里时,每次要动几十个所有核共用的计数器,
+/// 并发一高,核之间互相等的时间比干活的时间还长。
+///
+/// 改字段(只有测试装配时改)是写时复制:已经交出去的克隆不受影响。
+#[derive(Clone)]
+pub struct AppState(Arc<AppComponents>);
+
+impl Deref for AppState {
+    type Target = AppComponents;
+
+    fn deref(&self) -> &AppComponents {
+        &self.0
+    }
+}
+
+impl DerefMut for AppState {
+    fn deref_mut(&mut self) -> &mut AppComponents {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+/// [`AppState`] 里装的东西。范式(替代 DI 框架):
 /// - 字段是 service;service 内部持 `Arc<dyn Trait>` 仓储端口,启动时决定注入哪个实现。
-/// - 廉价 `Clone`(字段都是 Arc),axum 每请求 clone 一份。
-/// - 加业务模块 = 在这里加一个 service 字段 + 在 `try_new` 里装配它。
+/// - 加业务模块 = 在这里加一个 service 字段 + 在 [`AppState::try_new`] 里装配它。
 ///
 /// 端口用 `Arc<dyn Port>` 共享,依据风格指南「Avoid `Rc` and `Arc`」的例外(借用结构会
 /// *unreasonably complex*):axum 的 `State` 与 `tokio::spawn` 都要求 `'static`,同一实例被多个用例 /
 /// 后台任务共享;「Generics versus `dyn Trait`」只约束库,这里是应用代码,且实现要在启动时按配置二选一。
 #[derive(Clone)]
-pub struct AppState {
+pub struct AppComponents {
     /// widget 用例(app schema;创建者经 idm 富化)。
     pub widgets: WidgetService,
     /// 用户资料(app schema;头像经 content 富化,适配器见 app/adapters)。
@@ -205,6 +228,12 @@ pub struct BackgroundTasks {
 }
 
 impl AppState {
+    /// 由装配好的各部分组成(测试按字段造状态用;进程启动走 [`Self::try_new`])。
+    #[must_use]
+    pub fn new(components: AppComponents) -> Self {
+        Self(Arc::new(components))
+    }
+
     /// 按 `mount` 只装配本进程真正用到的库:app 进程连 app DB(widget)、idm 进程连 idm DB(auth/me),
     /// 各自不连对方的库 —— 省掉闲置连接,也让 readyz 探针 ping 的是本进程主库。
     /// app 进程的鉴权中间件只 decode JWT(roles 在 claim 里),不查 idm 库,故 idm 用内存占位即可。
@@ -644,7 +673,7 @@ impl AppState {
         let probes = Probes::new(probe_pools, probe_nats, redis.clone());
 
         Ok(AssembledApp {
-            state: Self {
+            state: Self::new(AppComponents {
                 widgets: WidgetService::new(widget_repo, user_directory, widget_events.clone()),
                 profiles,
                 widget_events,
@@ -669,7 +698,7 @@ impl AppState {
                 app_system_pool,
                 content_system_pool,
                 search_system_pool,
-            },
+            }),
             background_tasks: BackgroundTasks {
                 relays: outbox_relays,
                 projector,
@@ -907,6 +936,8 @@ fn should_apply_mock(config: &Config, mount: Mount) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::{mem, ptr};
+
     use super::*;
     use crate::infra::config::Profile;
 
@@ -931,6 +962,25 @@ mod tests {
     #[test]
     fn dev_monolith_applies_demo_data() {
         assert!(should_apply_mock(&Config::default(), Mount::Both));
+    }
+
+    /// 克隆 `AppState` 只加一次引用计数(每层中间件都会克隆它);改一份克隆的字段不影响别的克隆。
+    #[tokio::test]
+    async fn clones_share_the_components_until_one_is_changed() {
+        let state = match AppState::try_new(&Config::default(), Mount::Both).await {
+            Ok(assembled) => assembled.state,
+            Err(error) => panic!("零配置应能启动: {error:#}"),
+        };
+        assert_eq!(mem::size_of::<AppState>(), mem::size_of::<usize>());
+        let mut customized = state.clone();
+        assert!(ptr::eq(&*state, &*customized), "同一份内容");
+        customized.cookie_secure = !state.cookie_secure;
+        assert_ne!(state.cookie_secure, customized.cookie_secure);
+        assert!(!ptr::eq(&*state, &*customized));
+        assert!(
+            Arc::ptr_eq(&state.policy, &customized.policy),
+            "没改的字段仍是同一个实例"
+        );
     }
 
     /// 零配置(内存模式)照常启动,三个 system 池都是 None。

@@ -17,6 +17,6 @@ pub mod runtime;
 pub mod seed;
 pub mod supervisor;
 
-pub use app_state::{AppAuthService, AppContentService, AppState, AssembledApp};
+pub use app_state::{AppAuthService, AppComponents, AppContentService, AppState, AssembledApp};
 pub use router::{Mount, build_router};
 pub use runtime::run;

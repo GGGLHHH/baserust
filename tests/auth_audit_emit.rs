@@ -26,7 +26,7 @@ use axum::response::Response;
 use tower::ServiceExt; // oneshot
 
 use baserust::app::adapters::{InProcessProfileDirectory, RemoteAccountPlatformRoles};
-use baserust::app::{AppState, Mount, build_router};
+use baserust::app::{AppComponents, AppState, Mount, build_router};
 use baserust::features::auth::{AppTokenSigner, AppTokenVerifier};
 use baserust::features::phone_login::{CodeVerification, DevSmsSender, PhoneCodeService};
 use baserust::features::profile::{InMemoryProfileRepo, ProfileService, StaticAvatarProbe};
@@ -126,7 +126,7 @@ async fn tenancy_app(config: Config) -> Harness {
         ("ops".to_owned(), vec![Permission::UsersAdmin]),
     ]);
     let bus: Arc<dyn EventBus> = Arc::new(MemoryEventBus::new());
-    let state = AppState {
+    let state = AppState::new(AppComponents {
         widgets: WidgetService::new(
             Arc::new(InMemoryWidgetRepo::new()),
             Arc::new(StaticUserDirectory::new()),
@@ -166,7 +166,7 @@ async fn tenancy_app(config: Config) -> Harness {
         app_system_pool: None,
         content_system_pool: None,
         search_system_pool: None,
-    };
+    });
     let app = build_router(state, &config, Mount::Both);
     Harness {
         app,

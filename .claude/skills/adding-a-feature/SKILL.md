@@ -38,7 +38,7 @@ tests/http_<name>.rs   black-box HTTP acceptance (real port + reqwest; header `/
 ## Wiring (4 edits — all required, easy to half-finish)
 
 1. `crates/core/src/features/mod.rs` **and** `src/features/mod.rs` — `pub mod <name>;` (core + adapters)
-2. `src/app/app_state.rs` — add `pub <name>s: <Name>Service` field; wire it in `AppState::try_new`
+2. `src/app/app_state.rs` — add `pub <name>s: <Name>Service` field to `AppComponents` (`AppState` is a shared handle to it: handlers still read `state.<name>s`); wire it in `AppState::try_new`
 3. `src/app/router.rs` — mount the routes (see gotcha #1)
 4. `src/infra/openapi.rs` — add `(name = "<name>s", ...)` to `tags(...)`
 
@@ -47,7 +47,7 @@ tests/http_<name>.rs   black-box HTTP acceptance (real port + reqwest; header `/
 | Gotcha | Do this |
 |---|---|
 | **Two `.nest(...)` on the same prefix panics** (axum rejects duplicate prefix) | merge your router into its **group** router in `router.rs` (`public`/`frontend`/`admin` — see "Route path" below for which); each group is still nested exactly once |
-| **Adding an AppState field breaks every test** | `AppState` is built by-struct in each `tests/*_api.rs` `test_app()`; add the new field there too, or the whole crate fails to compile |
+| **Adding an `AppComponents` field breaks every test** | `AppState::new(AppComponents { … })` is built by-struct in each `tests/*_api.rs` `test_app()`; add the new field there too, or the whole crate fails to compile |
 | **`just migrate-add` makes a timestamp prefix** | Hand-write `000N_create_<name>s.{up,down}.sql` to keep the sequential `000N` convention |
 | **`set_updated_at_utc()` is shared** | It's created by `0001`. New migration only `create trigger ... execute function set_updated_at_utc();`. down: drop the trigger, **never** drop the function |
 | **`COLUMNS` order / no `deleted_at`** | Column order must match the `<Name>Row` FromRow field order (in `adapters/pg_<name>_repo.rs`); `COLUMNS` excludes `deleted_at` (DTO never exposes it) |

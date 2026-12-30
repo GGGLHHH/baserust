@@ -21,7 +21,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use tower::ServiceExt; // oneshot
 
-use baserust::app::{AppState, Mount, build_router};
+use baserust::app::{AppComponents, AppState, Mount, build_router};
 use baserust::features::auth::{AppTokenSigner, AppTokenVerifier};
 use baserust::features::phone_login::{CodeVerification, DevSmsSender, PhoneCodeService};
 use baserust::features::widget::{InMemoryWidgetRepo, StaticUserDirectory, WidgetService};
@@ -32,7 +32,7 @@ use idm::{FakeHasher, InMemoryRoleRepo, InMemorySessionRepo, InMemoryUserRepo};
 /// 内存 app + **限流开启**,配额由参数给(`per_second` = 每秒补的令牌数,`burst` = 桶容量)。
 fn rate_limited_app(per_second: u32, burst: u32) -> Router {
     let bus: Arc<dyn EventBus> = Arc::new(MemoryEventBus::new());
-    let state = AppState {
+    let state = AppState::new(AppComponents {
         widgets: WidgetService::new(
             Arc::new(InMemoryWidgetRepo::new()),
             Arc::new(StaticUserDirectory::new()),
@@ -103,7 +103,7 @@ fn rate_limited_app(per_second: u32, burst: u32) -> Router {
         app_system_pool: None,
         content_system_pool: None,
         search_system_pool: None,
-    };
+    });
     let config = Config {
         rate_limit_enabled: true,
         rate_limit_per_second: per_second,
@@ -201,7 +201,7 @@ async fn zero_quota_does_not_panic_at_build() {
 async fn rate_limit_off_by_default_lets_all_through() {
     // Config::default() → rate_limit_enabled=false → 不挂限流,连发不 429。
     let bus: Arc<dyn EventBus> = Arc::new(MemoryEventBus::new());
-    let state = AppState {
+    let state = AppState::new(AppComponents {
         widgets: WidgetService::new(
             Arc::new(InMemoryWidgetRepo::new()),
             Arc::new(StaticUserDirectory::new()),
@@ -272,7 +272,7 @@ async fn rate_limit_off_by_default_lets_all_through() {
         app_system_pool: None,
         content_system_pool: None,
         search_system_pool: None,
-    };
+    });
     let app = build_router(state, &Config::default(), Mount::Both);
     for _ in 0..10 {
         let response = app

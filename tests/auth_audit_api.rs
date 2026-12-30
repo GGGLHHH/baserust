@@ -26,7 +26,7 @@ use tower::ServiceExt; // oneshot
 use uuid::Uuid;
 
 use baserust::app::adapters::{InProcessProfileDirectory, RemoteAccountPlatformRoles};
-use baserust::app::{AppState, build_router};
+use baserust::app::{AppComponents, AppState, build_router};
 use baserust::features::auth::{AppTokenSigner, AppTokenVerifier};
 use baserust::features::auth_audit::{
     AuthAuditService, AuthEventRepo, InMemoryAuthEventRepo, NewAuthEvent,
@@ -108,7 +108,7 @@ async fn test_app() -> TestApp {
         .unwrap();
 
     let bus: Arc<dyn EventBus> = Arc::new(MemoryEventBus::new());
-    let state = AppState {
+    let state = AppState::new(AppComponents {
         widgets: WidgetService::new(
             Arc::new(InMemoryWidgetRepo::new()),
             Arc::new(StaticUserDirectory::new()),
@@ -151,7 +151,7 @@ async fn test_app() -> TestApp {
         app_system_pool: None,
         content_system_pool: None,
         search_system_pool: None,
-    };
+    });
     let app = build_router(state, &Config::default(), Mount::Both);
 
     let superadmin = signer
@@ -504,7 +504,7 @@ async fn no_auth_events_backend_is_404_not_panic() {
     );
     let policy = Policy::new([("superadmin".to_owned(), Permission::ALL.to_vec())]);
     let bus: Arc<dyn EventBus> = Arc::new(MemoryEventBus::new());
-    let state = AppState {
+    let state = AppState::new(AppComponents {
         widgets: WidgetService::new(
             Arc::new(InMemoryWidgetRepo::new()),
             Arc::new(StaticUserDirectory::new()),
@@ -544,7 +544,7 @@ async fn no_auth_events_backend_is_404_not_panic() {
         app_system_pool: None,
         content_system_pool: None,
         search_system_pool: None,
-    };
+    });
     let app = build_router(state, &Config::default(), Mount::Both);
     let superadmin = signer
         .mint_scoped(

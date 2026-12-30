@@ -111,7 +111,7 @@ src/features/<name>/
   adapters/pg_<name>_repo.rs              仓储实现 Pg<Name>Repo(PG 行结构只在这)
 ```
 
-然后 **4 处装配**:`features/mod.rs`(`pub mod`)、`app/app_state.rs`(AppState 加字段 + 装配)、`app/router.rs`(路由 merge 进 `/api/v1`)、`infra/openapi.rs`(tags)。基础设施(分页 / 审计 / 软删除 / 错误契约 / 提取器)全部复用,只写业务特有部分。
+然后 **4 处装配**:`features/mod.rs`(`pub mod`)、`app/app_state.rs`(`AppComponents` 加字段 + 装配)、`app/router.rs`(路由 merge 进 `/api/v1`)、`infra/openapi.rs`(tags)。基础设施(分页 / 审计 / 软删除 / 错误契约 / 提取器)全部复用,只写业务特有部分。
 
 ## 架构
 
