@@ -31,6 +31,9 @@ use uuid::Uuid;
 const ROWS: i64 = 20_000;
 /// 一页。
 const PAGE: u64 = 20;
+/// 搜索时读的行:抽样 1000 行 + 候选行一遍 + 取整行的一页。搜「123」命中 111 行(超过一页,总数不能从「没取满」推出来),二字组圈出的
+/// 候选比命中的略宽,约 150~190 行;候选读两遍(列表一遍、总数再一遍)就到 1300 以上。
+const SEARCH_BUDGET: i64 = 1_250;
 
 /// 临时库里建一个 schema、跑它的迁移,返回以 owner 身份、search_path 落在这个 schema 的池。
 async fn migrated(database: &PgPool, schema: &str, migrations: &Migrator) -> PgPool {
@@ -233,7 +236,7 @@ async fn account_and_member_lists_read_one_page(database: PgPool) {
     }
 
     // 少见的词:抽样看 1000 行,然后只取命中的(命中行一次找全,不再为总数找第二遍)。
-    for term in ["user12345", "三123"] {
+    for term in ["user12345", "user123", "三123"] {
         let filter = IndexQuery {
             query: Some(term.to_owned()),
             ..hidden.clone()
@@ -244,7 +247,7 @@ async fn account_and_member_lists_read_one_page(database: PgPool) {
                 .unwrap()
         })
         .await;
-        assert!(reads.heap <= 1_000 + 250, "搜账号 {term}:{reads:?}");
+        assert!(reads.heap <= SEARCH_BUDGET, "搜账号 {term}:{reads:?}");
         let reads = reads_of(&owner, &reader, "admin_user_index", async {
             repo.query(
                 tenant,
@@ -340,15 +343,17 @@ async fn login_log_reads_one_page_and_stats_read_rollups(database: PgPool) {
         assert!(reads.heap <= 300, "登录日志 {label}:{reads:?}");
     }
 
-    let rare = AuthEventQuery {
-        query: Some("user12345".to_owned()),
-        ..filter()
-    };
-    let reads = reads_of(&owner, &reader, "auth_event", async {
-        repo.list(&rare, page(1)).await.unwrap()
-    })
-    .await;
-    assert!(reads.heap <= 1_000 + 250, "搜登录日志:{reads:?}");
+    for term in ["user12345", "user123"] {
+        let rare = AuthEventQuery {
+            query: Some(term.to_owned()),
+            ..filter()
+        };
+        let reads = reads_of(&owner, &reader, "auth_event", async {
+            repo.list(&rare, page(1)).await.unwrap()
+        })
+        .await;
+        assert!(reads.heap <= SEARCH_BUDGET, "搜登录日志 {term}:{reads:?}");
+    }
 
     // 整天对齐的范围:原始行只读隐藏账号的(统计减它、环比再减一次)。
     let range = TimeRange {
@@ -427,15 +432,17 @@ async fn monitoring_reads_rollups(database: PgPool) {
         .await;
         assert!(reads.heap <= 100, "日志 {label}:{reads:?}");
     }
-    let rare = LogQuery {
-        query: Some("body12345".to_owned()),
-        ..query(1)
-    };
-    let reads = reads_of(&owner, &reader, "log_record", async {
-        store.logs(&rare).await.unwrap()
-    })
-    .await;
-    assert!(reads.heap <= 1_000 + 250, "搜日志:{reads:?}");
+    for term in ["body12345", "body123"] {
+        let rare = LogQuery {
+            query: Some(term.to_owned()),
+            ..query(1)
+        };
+        let reads = reads_of(&owner, &reader, "log_record", async {
+            store.logs(&rare).await.unwrap()
+        })
+        .await;
+        assert!(reads.heap <= SEARCH_BUDGET, "搜日志 {term}:{reads:?}");
+    }
 
     let range = TimeRange {
         from: log_start() + Duration::hours(5),

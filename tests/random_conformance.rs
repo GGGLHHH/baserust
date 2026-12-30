@@ -264,7 +264,7 @@ fn random_index_query(random: &mut Random, directory: &Directory) -> IndexQuery 
     filter
 }
 
-/// 用 cursor 从头翻到尾,拼出完整的 id 序列。
+/// 用 cursor 从头翻到尾:每一页的 id。页的边界也要一样 —— 最后一页恰好取满时不能多给一个空页。
 async fn walk_members(
     repo: &dyn SearchIndexRepo,
     tenant: TenantId,
@@ -272,8 +272,8 @@ async fn walk_members(
     sort: IndexSort,
     order: SortOrder,
     limit: u64,
-) -> Vec<Uuid> {
-    let mut ids = Vec::new();
+) -> Vec<Vec<Uuid>> {
+    let mut pages = Vec::new();
     let mut after = None;
     loop {
         let page = PageParams::Cursor { after, limit };
@@ -281,10 +281,10 @@ async fn walk_members(
             .query(tenant, filter, sort, order, &page)
             .await
             .unwrap();
-        ids.extend(result.rows.iter().map(|row| row.user_id));
+        pages.push(result.rows.iter().map(|row| row.user_id).collect());
         match result.next_after {
             Some(anchor) => after = Some(anchor),
-            None => return ids,
+            None => return pages,
         }
     }
 }
@@ -295,8 +295,8 @@ async fn walk_accounts(
     sort: IndexSort,
     order: SortOrder,
     limit: u64,
-) -> Vec<Uuid> {
-    let mut ids = Vec::new();
+) -> Vec<Vec<Uuid>> {
+    let mut pages = Vec::new();
     let mut after = None;
     loop {
         let page = PageParams::Cursor { after, limit };
@@ -304,10 +304,10 @@ async fn walk_accounts(
             .query_accounts(filter, sort, order, &page)
             .await
             .unwrap();
-        ids.extend(result.rows.iter().map(|row| row.user_id));
+        pages.push(result.rows.iter().map(|row| row.user_id).collect());
         match result.next_after {
             Some(anchor) => after = Some(anchor),
-            None => return ids,
+            None => return pages,
         }
     }
 }
@@ -624,15 +624,15 @@ async fn compare_login_logs(
         assert_eq!(actual.page_info, expected.page_info, "{context}");
 
         let limit = 1 + random.below(30) as u64;
-        let mut walked = [Vec::new(), Vec::new()];
-        for (repo, ids) in [reader, memory].into_iter().zip(&mut walked) {
+        let mut walked: [Vec<Vec<Uuid>>; 2] = [Vec::new(), Vec::new()];
+        for (repo, pages) in [reader, memory].into_iter().zip(&mut walked) {
             let mut after = None;
             loop {
                 let page = repo
                     .list(&filter, PageParams::Cursor { after, limit })
                     .await
                     .unwrap();
-                ids.extend(page.items.iter().map(|event| event.id));
+                pages.push(page.items.iter().map(|event| event.id).collect());
                 match page.page_info {
                     PageInfo::Cursor {
                         next_after: Some(anchor),
