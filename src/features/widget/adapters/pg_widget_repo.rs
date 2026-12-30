@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 use crate::features::widget::model::{Widget, WidgetSortField};
 use crate::features::widget::ports::WidgetRepo;
-use crate::infra::offset_window::{OffsetWindow, ScanFrom, total_from_page};
+use crate::infra::offset_window::{DEEP_OFFSET, OffsetWindow, ScanFrom, total_from_page};
 use crate::infra::pg::{self, ReadTransaction};
 use crate::kernel::app_error::AppError;
 use crate::kernel::pagination::{CursorAnchor, OffsetPosition, Page, PageParams};
@@ -127,10 +127,6 @@ fn strictly_after(expression: Expr, order: SortOrder, value: Expr) -> Expr {
         SortOrder::Desc => expression.lt(value),
     }
 }
-
-/// 翻到多深算深:要跳过这么多行时,先在索引里翻到位置再取整行、先问总数看从哪头扫近,才划算(见
-/// [`PgWidgetRepo::list_offset`] / [`PgWidgetRepo::fetch_window`])。更浅的页一条语句就取完,绕一下反而慢。
-const DEEP_OFFSET: u64 = 1_000;
 
 /// offset 分页的请求(`PageParams::Offset` 的字段)。
 struct OffsetRequest {
