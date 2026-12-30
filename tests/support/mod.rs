@@ -117,6 +117,26 @@ impl IdmSchema {
     }
 }
 
+/// 临时库里建一个 schema、跑它的迁移,返回以 owner 身份、search_path 落在这个 schema 的池。
+pub async fn migrated_schema(database: &PgPool, schema: &str, migrations: &Migrator) -> PgPool {
+    database
+        .execute(AssertSqlSafe(format!("create schema {schema}")))
+        .await
+        .unwrap();
+    let options = database
+        .connect_options()
+        .as_ref()
+        .clone()
+        .options([("search_path", schema)]);
+    let owner = PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(options)
+        .await
+        .unwrap();
+    migrations.run(&owner).await.unwrap();
+    owner
+}
+
 /// 收集统计、标好「整页可见」(只在索引里走的前提)。别的测试同时在建库、自动 vacuum 也在跑时,一遍不一定标得全,标全为止。
 pub async fn vacuum(owner: &PgPool, table: &str) {
     for _ in 0..50 {

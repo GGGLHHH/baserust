@@ -15,8 +15,8 @@
 use async_trait::async_trait;
 use sea_query::extension::postgres::PgBinOper;
 use sea_query::{
-    ArrayType, Cond, DynIden, Expr, ExprTrait, Func, Iden, IntoIden, NullOrdering, Order,
-    PostgresQueryBuilder, Query, SelectStatement, Value,
+    ArrayType, CommonTableExpression, Cond, DynIden, Expr, ExprTrait, Func, Iden, IntoIden,
+    NullOrdering, Order, PostgresQueryBuilder, Query, SelectStatement, Value,
 };
 use sqlx::postgres::PgRow;
 use sqlx::{AssertSqlSafe, Connection, FromRow, PgConnection, PgPool, Postgres, Row, Transaction};
@@ -182,7 +182,7 @@ enum AccountIndex {
     Table,
 }
 
-/// 里层只取主键的那一页(见 [`ListQuery::fetch_window`]),外层拿它连回原表取整行。
+/// 只取了主键的那一页(见 [`ListQuery::fetch_window`])。
 #[derive(Iden)]
 enum PageKeys {
     Table,
@@ -650,8 +650,10 @@ struct ListQuery<'a> {
 }
 
 impl ListQuery<'_> {
-    /// offset 翻页取一页。里层只在索引里走、取这一页的主键(跳过的行不回表),外层再按主键取整行;外层重排一遍,
-    /// 因为连接不保证保留里层的顺序(只有一页,不费事)。
+    /// offset 翻页取一页:先只在索引里走,取这一页的主键(跳过的行不回表);再按主键取整行、重排一遍(只有一页,不费事)。
+    ///
+    /// 取整行写成 `= any(array(…))`、只带主键的条件,不用 join 或 `in (…)`:刚导入的组织还不在统计信息里,规划器以为它只有
+    /// 一行,那两种写法会为每个主键把整个组织扫一遍。
     async fn fetch_window<R>(
         &self,
         connection: &mut PgConnection,
@@ -678,25 +680,27 @@ impl ListQuery<'_> {
         keys.limit(window.take).offset(window.skip);
 
         let mut page = Query::select();
-        for column in self.columns {
-            page.column((self.target.table_iden(), *column));
+        page.with_cte(
+            CommonTableExpression::new()
+                .query(keys)
+                .table_name(PageKeys::Table)
+                .materialized(true)
+                .to_owned(),
+        )
+        .columns(self.columns.iter().copied())
+        .from(self.target.table_iden())
+        .and_where(Expr::cust(
+            "user_id = any(array(select user_id from page_keys))",
+        ));
+        if let Target::Members(tenant) = self.target {
+            page.and_where(Expr::col(AdminUserIndex::TenantId).eq(tenant.as_uuid()));
         }
         if self.gathering == PageGathering::AllMatches {
-            page.column((PageKeys::Table, PageKeys::Matched));
+            page.expr_as(
+                Expr::cust("(select matched from page_keys limit 1)"),
+                PageKeys::Matched,
+            );
         }
-        page.from_subquery(keys, PageKeys::Table);
-        let on_user = Expr::col((self.target.table_iden(), AdminUserIndex::UserId))
-            .equals((PageKeys::Table, AdminUserIndex::UserId));
-        match self.target {
-            Target::Accounts => page.inner_join(AccountIndex::Table, on_user),
-            Target::Members(tenant) => page.inner_join(
-                AdminUserIndex::Table,
-                on_user.and(
-                    Expr::col((AdminUserIndex::Table, AdminUserIndex::TenantId))
-                        .eq(tenant.as_uuid()),
-                ),
-            ),
-        };
         apply_order(&mut page, self.target, self.sort, self.order, window.from);
         let (sql, values) = page.build_sqlx(PostgresQueryBuilder);
         let rows = sqlx::query_with(AssertSqlSafe(sql), values)

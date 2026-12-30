@@ -22,8 +22,6 @@ use baserust::kernel::pagination::PageParams;
 use baserust::kernel::sort_order::SortOrder;
 use baserust::kernel::tenant_id::TenantId;
 use baserust::kernel::time_range::TimeRange;
-use sqlx::migrate::Migrator;
-use sqlx::postgres::PgPoolOptions;
 use sqlx::{AssertSqlSafe, Executor, PgPool};
 use std::env;
 use time::{Duration, OffsetDateTime};
@@ -39,30 +37,10 @@ const PAGE: u64 = 20;
 /// (超过一页,总数不能从「没取满」推出来),二字组圈出的候选比命中的略宽,约 150~190 行。
 const SEARCH_BUDGET: i64 = 1_800;
 
-/// 临时库里建一个 schema、跑它的迁移,返回以 owner 身份、search_path 落在这个 schema 的池。
-async fn migrated(database: &PgPool, schema: &str, migrations: &Migrator) -> PgPool {
-    database
-        .execute(AssertSqlSafe(format!("create schema {schema}")))
-        .await
-        .unwrap();
-    let options = database
-        .connect_options()
-        .as_ref()
-        .clone()
-        .options([("search_path", schema)]);
-    let owner = PgPoolOptions::new()
-        .max_connections(2)
-        .connect_with(options)
-        .await
-        .unwrap();
-    migrations.run(&owner).await.unwrap();
-    owner
-}
-
 /// 被测的仓储用的池:连接参数和生产一样([`pool_tuning`]),但只有一条连接,读行数才能在它上面催着落账。`role` 给了就换成
 /// 那个账号(只读授权)。
 async fn single_connection(owner: &PgPool, schema: Schema, role: Option<&str>) -> PgPool {
-    // 两个 schema 在临时库里就叫这两个名字([`migrated`])。
+    // 两个 schema 在临时库里就叫这两个名字([`support::migrated_schema`])。
     let name = if schema == Schema::Search {
         "search"
     } else {
@@ -151,7 +129,8 @@ const LAST_PAGE: u64 = ROWS as u64 / PAGE;
 
 #[sqlx::test(migrations = false)]
 async fn account_and_member_lists_read_one_page(database: PgPool) {
-    let owner = migrated(&database, "search", &sqlx::migrate!("migrations/search")).await;
+    let owner =
+        support::migrated_schema(&database, "search", &sqlx::migrate!("migrations/search")).await;
     let tenant = TenantId::try_new(Uuid::now_v7()).expect("v7 非 nil");
     let small_tenant = TenantId::try_new(Uuid::now_v7()).expect("v7 非 nil");
     owner
@@ -328,9 +307,74 @@ fn log_start() -> OffsetDateTime {
     OffsetDateTime::from_unix_timestamp(1_767_225_600).expect("有效时间戳")
 }
 
+/// 刚导入的组织还不在统计信息里,规划器以为它只有一行。翻它的成员列表照样只读一页:取主键的子查询不能反复跑,也不能为每个主键
+/// 把整个组织扫一遍。
+#[sqlx::test(migrations = false)]
+async fn a_freshly_imported_tenant_reads_one_page(database: PgPool) {
+    const IMPORTED: i64 = 5_000;
+    let owner =
+        support::migrated_schema(&database, "search", &sqlx::migrate!("migrations/search")).await;
+    // 组织不多时个个都在统计信息的常见值里,没见过的组织就估成一行。
+    owner
+        .execute(
+            "alter table admin_user_index set (autovacuum_enabled = false);
+             insert into admin_user_index (tenant_id, user_id, username, display_name, created_at, added_at, roles, status)
+             select md5(tenant::text)::uuid, gen_random_uuid(), 'user' || number, '张三' || number,
+                    now() - number * interval '1 min', now() - number * interval '1 min', '{user}', 'active'
+             from generate_series(1, 20) tenant, generate_series(1, 500) number",
+        )
+        .await
+        .unwrap();
+    support::vacuum(&owner, "admin_user_index").await;
+    let imported = TenantId::try_new(Uuid::now_v7()).expect("v7 非 nil");
+    sqlx::query(
+        "insert into admin_user_index (tenant_id, user_id, username, display_name, created_at, added_at, roles, status)
+         select $1, gen_random_uuid(), 'user' || number, '李四' || number,
+                now() - number * interval '1 min', now() - number * interval '1 min', '{user}', 'active'
+         from generate_series(1, $2::bigint) number",
+    )
+    .bind(imported.as_uuid())
+    .bind(IMPORTED)
+    .execute(&owner)
+    .await
+    .unwrap();
+    let role = env::var("SEARCH_DB_USER").unwrap_or_else(|_| "search".to_owned());
+    let reader = single_connection(&owner, Schema::Search, Some(&role)).await;
+    let repo = PgSearchIndexRepo::new(reader.clone());
+    let everyone = IndexQuery::default();
+    let searched = IndexQuery {
+        query: Some("user12".to_owned()),
+        ..IndexQuery::default()
+    };
+
+    // 刚写进去的行还没标成「整页可见」,在索引里跳过它们也要看一眼表。
+    let middle = IMPORTED as u64 / PAGE / 2;
+    for (label, filter, number, budget) in [
+        ("第一页", &everyone, 1, 100),
+        ("正中间", &everyone, middle, IMPORTED / 2 + 100),
+        ("搜索", &searched, 1, IMPORTED + 100),
+    ] {
+        for order in [SortOrder::Desc, SortOrder::Asc] {
+            let reads = reads_of(&owner, &reader, "admin_user_index", async || {
+                repo.query(imported, filter, IndexSort::AddedAt, order, &page(number))
+                    .await
+                    .unwrap()
+            })
+            .await;
+            assert!(
+                reads.heap <= budget && reads.index <= budget,
+                "刚导入的组织 {label} {order:?}(预算 {budget}):{reads:?}"
+            );
+        }
+    }
+    reader.close().await;
+    owner.close().await;
+}
+
 #[sqlx::test(migrations = false)]
 async fn login_log_reads_one_page_and_stats_read_rollups(database: PgPool) {
-    let owner = migrated(&database, "search", &sqlx::migrate!("migrations/search")).await;
+    let owner =
+        support::migrated_schema(&database, "search", &sqlx::migrate!("migrations/search")).await;
     let hidden_user = Uuid::now_v7();
     sqlx::query(AssertSqlSafe(format!(
         "insert into auth_event (id, event_type, occurred_at, channel, auth_method, outcome, failure_reason, user_id, actor,
@@ -438,7 +482,7 @@ async fn login_log_reads_one_page_and_stats_read_rollups(database: PgPool) {
 
 #[sqlx::test(migrations = false)]
 async fn monitoring_reads_rollups(database: PgPool) {
-    let owner = migrated(&database, "ops", &sqlx::migrate!("migrations/ops")).await;
+    let owner = support::migrated_schema(&database, "ops", &sqlx::migrate!("migrations/ops")).await;
     sqlx::query(AssertSqlSafe(format!(
         "insert into log_record (ts, instance, service, severity, target, body, attributes)
          select $1 + number * interval '1 minute', 'app', 'app', case when number % 10 = 0 then 'ERROR' else 'WARN' end,
