@@ -26,5 +26,6 @@ mod rls_audit;
 mod s3_object_store_smoke;
 mod search_repo_conformance;
 mod table_retention_pg;
+mod visible_row_counts_pg;
 mod widget_http_conformance;
 mod widget_repo_conformance;

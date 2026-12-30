@@ -38,6 +38,11 @@ impl Row {
         self.tenant_id == tenant && self.deleted_at.is_none()
     }
 
+    /// 本租户的存活行,`owner = Some(id)` 时还得是 TA 创建的(列表 / 计数的过滤口径)。
+    fn visible_to(&self, tenant: TenantId, owner: Option<&str>) -> bool {
+        self.alive_in(tenant) && owner.is_none_or(|owner| self.created_by.as_deref() == Some(owner))
+    }
+
     fn to_widget(&self) -> Widget {
         Widget {
             id: self.id,
@@ -92,9 +97,7 @@ impl WidgetRepo for InMemoryWidgetRepo {
         let mut alive: Vec<Row> = store
             .widgets
             .values()
-            .filter(|r| r.alive_in(tenant))
-            // ownership 过滤:owner=Some 只留自己创建的(created_by == owner);None 不过滤。
-            .filter(|r| owner.is_none_or(|o| r.created_by.as_deref() == Some(o)))
+            .filter(|r| r.visible_to(tenant, owner))
             .cloned()
             .collect();
 
@@ -196,6 +199,12 @@ impl WidgetRepo for InMemoryWidgetRepo {
                 Ok(Page::new_with_cursor(items, *limit, next_after))
             }
         }
+    }
+
+    async fn count(&self, tenant: TenantId, owner: Option<&str>) -> Result<u64, AppError> {
+        let store = self.store.lock().expect("锁未中毒");
+        let rows = store.widgets.values();
+        Ok(rows.filter(|r| r.visible_to(tenant, owner)).count() as u64)
     }
 
     async fn get(&self, tenant: TenantId, id: Uuid) -> Result<Widget, AppError> {

@@ -774,7 +774,7 @@ async fn walk_cursor(
     panic!("cursor 翻不到头:{sort_by:?} {order:?} limit={limit}");
 }
 
-/// 列表给出的总数。每页 1 条:只要有行,这一页就是满的,总数不可能从这一页推出来。
+/// 列表给出的总数。每页 1 条:只要有行,这一页就是满的,总数不可能从这一页推出来。`count` 要给出同一个数。
 async fn total_of(repo: &dyn WidgetRepo, tenant: TenantId, owner: Option<&str>) -> u64 {
     let page = repo
         .list(
@@ -790,12 +790,14 @@ async fn total_of(repo: &dyn WidgetRepo, tenant: TenantId, owner: Option<&str>) 
         )
         .await
         .unwrap();
-    match page.page_info {
-        PageInfo::Offset {
-            total: Some(total), ..
-        } => total,
-        other => panic!("要了总数却没有:{other:?}"),
-    }
+    let PageInfo::Offset {
+        total: Some(total), ..
+    } = page.page_info
+    else {
+        panic!("要了总数却没有:{:?}", page.page_info);
+    };
+    assert_eq!(repo.count(tenant, owner).await.unwrap(), total, "count");
+    total
 }
 
 /// **总数跟着每一次写走**:建、带标签建、删会动它;改名、撞名、整笔回滚、够不着的行、重复删都不动它。

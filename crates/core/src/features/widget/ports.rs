@@ -42,6 +42,9 @@ pub trait WidgetRepo: Send + Sync {
         sort_by: WidgetSortField,
         order: SortOrder,
     ) -> Result<Page<Widget>, AppError>;
+    /// 看得见几行:和 `list` 的 total 同一口径(本租户存活行;`owner = Some(id)` → 只数 TA 创建的)。
+    /// 数全租户的代价和行数无关(PG 读触发器维护的计数表),只数一个人的走索引、随 TA 的行数。
+    async fn count(&self, tenant: TenantId, owner: Option<&str>) -> Result<u64, AppError>;
     /// 按 id 取存活行;不存在/已软删 → NotFound。
     async fn get(&self, tenant: TenantId, id: Uuid) -> Result<Widget, AppError>;
     /// 创建;created_by/updated_by 都填 `by`,created_at/updated_at 由 DB default。

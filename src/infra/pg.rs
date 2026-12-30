@@ -1,4 +1,4 @@
-//! Postgres 适配器共用的小件:连接池的建法([`connect_pool`])、核心类型 → sea-query 的映射、租户事务。只给组合根
+//! Postgres 适配器共用的小件:连接池的建法([`connect_pool`])、核心类型 → sea-query 的映射、租户事务、看得见的行数。只给组合根
 //! 和各模块 `adapters/pg_<m>_repo.rs` 这类适配器用,核心(`kernel` / 各模块的 model/service/端口)不碰 sea-query / sqlx。
 
 use std::ops::{Deref, DerefMut};
@@ -218,6 +218,26 @@ pub async fn tenant_read_transaction(
 
 /// 只读、同一份快照([`tenant_read_transaction`] 的后两条),给不分租户的全局表用。
 pub const BEGIN_READ_SNAPSHOT: &str = "begin isolation level repeatable read read only";
+
+/// 本租户在 `table` 里看得见(没软删)的行数。读触发器维护的计数表(`migrations/app/0011`),和现数一遍的 `count(*)`
+/// 一样准,代价和行数无关。跑在调用方的租户事务上,`connection` 的 search_path 要是那张表所在的 schema。
+///
+/// 表要先在迁移里 `select track_visible_rows('<table>')`;没接入的表这里恒为 0。
+pub async fn visible_row_count(
+    connection: &mut PgConnection,
+    tenant: TenantId,
+    table: &str,
+) -> Result<u64, sqlx::Error> {
+    let count: i64 = sqlx::query_scalar(
+        "select coalesce(sum(row_count), 0)::bigint from visible_row_counts \
+          where tenant_id = $1 and table_name = $2",
+    )
+    .bind(tenant.as_uuid())
+    .bind(table)
+    .fetch_one(connection)
+    .await?;
+    Ok(count as u64)
+}
 
 #[cfg(test)]
 mod tests {

@@ -8,7 +8,9 @@
 //! `tenant_id = $1`(第一道,走 `(tenant_id, …)` 索引)。连的是运行时账号(非 owner、NOBYPASSRLS),漏写条件也串不了租户。
 
 use async_trait::async_trait;
-use sea_query::{Expr, ExprTrait, Func, Iden, Order, PostgresQueryBuilder, Query, SelectStatement};
+use sea_query::{
+    Condition, Expr, ExprTrait, Func, Iden, Order, PostgresQueryBuilder, Query, SelectStatement,
+};
 use sea_query_sqlx::SqlxBinder;
 use sqlx::{AssertSqlSafe, FromRow, PgConnection, PgPool, Postgres, Transaction};
 use time::OffsetDateTime;
@@ -99,6 +101,15 @@ fn sort_expr(sort: WidgetSortField) -> Expr {
     }
 }
 
+/// 「看得见的行」:本租户 + 没软删 + (`owner = Some(id)` 时)是 TA 创建的。列表、计数、取都从这里开始,口径才一致。
+/// `deleted_at IS NULL` 是字面量、不是绑定参数,规划器才认得出那些 `where deleted_at is null` 的部分索引能用。
+fn visible(tenant: TenantId, owner: Option<&str>) -> Condition {
+    Condition::all()
+        .add(Expr::col(Widgets::TenantId).eq(tenant.as_uuid()))
+        .add(Expr::col(Widgets::DeletedAt).is_null())
+        .add_option(owner.map(|created_by| Expr::col(Widgets::CreatedBy).eq(created_by)))
+}
+
 /// 方向敏感的 keyset 比较(`expression` 按 `order` 排在 `value` 之后):asc 取 `>`、desc 取 `<`。
 /// **严格**不等 —— 排除锚点行自身。两边也可以是等长的行值(`Expr::tuple`),按字典序比。
 fn strictly_after(expression: Expr, order: SortOrder, value: Expr) -> Expr {
@@ -169,15 +180,37 @@ impl PgWidgetRepo {
             .map_err(internal)
     }
 
-    /// 所有读的唯一起手式:固定 FROM + `tenant_id = $1` + `deleted_at IS NULL`(租户与软删除收口,
-    /// 防各方法漏写过滤)。返回 owned SelectStatement,调用方 `let mut query = Self::base_select(tenant); query.columns(...)...`。
-    fn base_select(tenant: TenantId) -> SelectStatement {
+    /// 所有读的唯一起手式:固定 FROM + [`visible`](租户、软删除、ownership 收口,防各方法漏写过滤)。
+    /// 返回 owned SelectStatement,调用方 `let mut query = Self::base_select(tenant, owner); query.columns(...)...`。
+    fn base_select(tenant: TenantId, owner: Option<&str>) -> SelectStatement {
         let mut query = Query::select();
         query
             .from(Widgets::Table)
-            .and_where(Expr::col(Widgets::TenantId).eq(tenant.as_uuid()))
-            .and_where(Expr::col(Widgets::DeletedAt).is_null());
+            .cond_where(visible(tenant, owner));
         query
+    }
+
+    /// 看得见几行(列表的 total 与 `count` 共用),跑在调用方的租户事务上。
+    async fn count_visible(
+        connection: &mut PgConnection,
+        tenant: TenantId,
+        owner: Option<&str>,
+    ) -> Result<u64, AppError> {
+        // 整个租户的:读触发器维护的计数表,和行数无关。
+        if owner.is_none() {
+            return pg::visible_row_count(connection, tenant, "widgets")
+                .await
+                .map_err(internal);
+        }
+        // 只数一个人的:COUNT(id) 只走 (tenant_id, created_by, …) 索引,随 TA 的行数(id 非空 PK,等价 COUNT(*))。
+        let mut query = Self::base_select(tenant, owner);
+        query.expr(Func::count(Expr::col(Widgets::Id)));
+        let (sql, values) = query.build_sqlx(PostgresQueryBuilder);
+        let count: i64 = sqlx::query_scalar_with(AssertSqlSafe(sql), values)
+            .fetch_one(connection)
+            .await
+            .map_err(internal)?;
+        Ok(count as u64)
     }
 
     /// 取 cursor 锚点行,只为读它的排序键值。**不走 `base_select`** —— 不过滤软删:
@@ -220,12 +253,9 @@ impl PgWidgetRepo {
             size,
             with_total,
         } = window;
-        let mut query = Self::base_select(tenant);
-        query.columns(COLUMNS);
-        if let Some(created_by) = owner {
-            query.and_where(Expr::col(Widgets::CreatedBy).eq(created_by)); // ownership 过滤
-        }
+        let mut query = Self::base_select(tenant, owner);
         query
+            .columns(COLUMNS)
             .order_by_expr(sort_expr(sort_by), pg::order(order))
             .order_by(Widgets::Id, pg::order(order))
             .limit(size)
@@ -238,18 +268,7 @@ impl PgWidgetRepo {
         let rows: Vec<Widget> = records.into_iter().map(Widget::from).collect();
 
         let total = if with_total {
-            // COUNT(id) 同 filter(含租户、owner)、去 limit/offset(id 非空 PK,等价 COUNT(*))
-            let mut count_query = Self::base_select(tenant);
-            count_query.expr(Func::count(Expr::col(Widgets::Id)));
-            if let Some(created_by) = owner {
-                count_query.and_where(Expr::col(Widgets::CreatedBy).eq(created_by));
-            }
-            let (count_sql, count_values) = count_query.build_sqlx(PostgresQueryBuilder);
-            let count: i64 = sqlx::query_scalar_with(AssertSqlSafe(count_sql), count_values)
-                .fetch_one(&mut *connection)
-                .await
-                .map_err(internal)?;
-            Some(count as u64)
+            Some(Self::count_visible(connection, tenant, owner).await?)
         } else {
             None
         };
@@ -275,11 +294,8 @@ impl PgWidgetRepo {
         // 键值从锚点行读 —— 所以 **cursor payload 仍只是 16 字节 id,换排序键不动它的格式**。
         // 取 limit+1 判 has_more。
         let CursorWindow { after, limit } = window;
-        let mut query = Self::base_select(tenant);
+        let mut query = Self::base_select(tenant, owner);
         query.columns(COLUMNS);
-        if let Some(created_by) = owner {
-            query.and_where(Expr::col(Widgets::CreatedBy).eq(created_by)); // ownership 过滤
-        }
         if let Some(after) = after {
             match sort_by {
                 // v7 id 单列严格全序:直接和 cursor 比,不必读锚点行。
@@ -361,10 +377,16 @@ impl WidgetRepo for PgWidgetRepo {
         }
     }
 
+    #[tracing::instrument(name = "pg.widgets.count", skip_all)]
+    async fn count(&self, tenant: TenantId, owner: Option<&str>) -> Result<u64, AppError> {
+        let mut transaction = self.begin_read(tenant).await?;
+        Self::count_visible(&mut transaction, tenant, owner).await
+    }
+
     #[tracing::instrument(name = "pg.widgets.get", skip_all)]
     async fn get(&self, tenant: TenantId, id: Uuid) -> Result<Widget, AppError> {
         let mut transaction = self.begin_read(tenant).await?;
-        let mut query = Self::base_select(tenant);
+        let mut query = Self::base_select(tenant, None);
         query
             .columns(COLUMNS)
             .and_where(Expr::col(Widgets::Id).eq(id));

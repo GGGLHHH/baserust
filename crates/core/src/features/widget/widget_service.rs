@@ -10,7 +10,7 @@ use super::ports::{EventBus, UserDirectory, WidgetRepo};
 use super::widget_event::WidgetEvent;
 use crate::kernel::app_error::AppError;
 use crate::kernel::audit::AuditContext;
-use crate::kernel::pagination::{Page, PageInfo, PageParams};
+use crate::kernel::pagination::{Page, PageParams};
 use crate::kernel::sort_order::SortOrder;
 use crate::kernel::tenant_id::TenantId;
 
@@ -51,7 +51,7 @@ impl WidgetService {
         owner: Option<Uuid>,
     ) -> Result<Page<Widget>, AppError> {
         let owner = owner.map(|id| id.to_string());
-        // 无排序诉求的内部路径(count/测试)→ 默认序(created_at desc)。
+        // 无排序诉求的内部路径(测试)→ 默认序(created_at desc)。
         self.repo
             .list(
                 tenant,
@@ -93,18 +93,10 @@ impl WidgetService {
         Ok(page.map_items(|w| WidgetView::new_with_directory(w, &directory)))
     }
 
-    /// 本租户计数。复用 `list` 的 offset+total(size=1 少拉行)。`owner=Some` 只数自己创建的。
-    // ponytail: demo 复用 list 取 total;真高频再加 `repo.count()`。
+    /// 本租户计数,和列表的 total 同一口径。`owner=Some` 只数自己创建的。
     pub async fn count(&self, tenant: TenantId, owner: Option<Uuid>) -> Result<u64, AppError> {
-        let params = PageParams::Offset {
-            page: 1,
-            size: 1,
-            with_total: true,
-        };
-        match self.list(tenant, params, owner).await?.page_info {
-            PageInfo::Offset { total, .. } => Ok(total.unwrap_or(0)),
-            PageInfo::Cursor { .. } => Ok(0), // 不会发生:上面固定 offset 模式
-        }
+        let owner = owner.map(|id| id.to_string());
+        self.repo.count(tenant, owner.as_deref()).await
     }
 
     /// 按 id 取本租户的存活行;不存在 / 已软删 / 别的租户的 → `NotFound`。
