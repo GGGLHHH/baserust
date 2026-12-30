@@ -17,8 +17,8 @@ use baserust::features::auth_audit::model::{
 };
 use baserust::features::auth_audit::{InMemoryAuthEventRepo, PgAuthEventRepo};
 use baserust::features::search::{
-    AccountIndexRow, AdminUserIndexRow, InMemorySearchIndexRepo, IndexQuery, IndexSort,
-    PgSearchIndexRepo, SearchIndexRepo,
+    AccountIndexRow, AdminUserIndexRow, InMemorySearchIndexRepo, IndexEvent, IndexQuery, IndexSort,
+    PgSearchIndexRepo, SearchIndexRepo, SequencedIndexEvent,
 };
 use baserust::infra::monitor::histogram::Histogram;
 use baserust::infra::monitor::pg_ops_store::PgOpsStore;
@@ -148,6 +148,21 @@ async fn search_pools() -> (PgPool, PgPool) {
 fn far_future(random: &mut Random) -> OffsetDateTime {
     OffsetDateTime::from_unix_timestamp(10_413_792_000).unwrap()
         + Duration::days(random.below(36_000) as i64)
+}
+
+/// 随机切成几批,每批 1 到 `longest` 个,先后不变。
+fn random_batches<'items, T>(
+    random: &mut Random,
+    mut items: &'items [T],
+    longest: usize,
+) -> Vec<&'items [T]> {
+    let mut batches = Vec::new();
+    while !items.is_empty() {
+        let (batch, rest) = items.split_at((1 + random.below(longest)).min(items.len()));
+        batches.push(batch);
+        items = rest;
+    }
+    batches
 }
 
 /// 页码:第一页、中间、最后一页附近、越界都要有。
@@ -467,6 +482,173 @@ async fn search_index_matches_memory() {
     tallies_match_the_tables(&system, "清空后").await;
 }
 
+/// 随机的一条事件,落在这批账号和它们的组织身上。
+fn random_index_event(random: &mut Random, directory: &Directory) -> IndexEvent {
+    let user_id = random.pick(&directory.accounts).user_id;
+    let tenant = directory.tenant;
+    let username = random.text(6);
+    let email = random
+        .chance(60)
+        .then(|| format!("{}@{}", random.text(4), random.below(9)));
+    let email_verified = random.chance(50);
+    let moment = directory.window.from + Duration::hours(random.below(40) as i64 * 5);
+    match random.below(20) {
+        0..=3 => IndexEvent::UserCreated {
+            user_id,
+            username,
+            email,
+            email_verified,
+            roles: random_roles(random, &PLATFORM_ROLES, 8),
+            created_at: moment,
+        },
+        4..=6 => IndexEvent::UserUpdated {
+            user_id,
+            username,
+            email,
+            email_verified,
+            updated_at: moment,
+        },
+        7 => IndexEvent::RolesSet {
+            user_id,
+            roles: random_roles(random, &PLATFORM_ROLES, 30),
+        },
+        8 => IndexEvent::UserDeleted { user_id },
+        9..=11 => IndexEvent::ProfileUpdated {
+            user_id,
+            display_name: random.chance(70).then(|| random.text(5)),
+        },
+        12..=14 => IndexEvent::MemberAdded {
+            tenant,
+            user_id,
+            status: "active".to_owned(),
+            roles: random_roles(random, &TENANT_ROLES, 60),
+            added_at: moment,
+        },
+        15 => IndexEvent::MemberUpdated {
+            tenant,
+            user_id,
+            status: "inactive".to_owned(),
+        },
+        16 | 17 => IndexEvent::MemberRolesSet {
+            tenant,
+            user_id,
+            roles: random_roles(random, &TENANT_ROLES, 60),
+        },
+        18 => IndexEvent::MemberRemoved { tenant, user_id },
+        // 整个组织删掉要少见:之后加回来的才又看得见
+        _ if random.chance(20) => IndexEvent::TenantDeleted { tenant },
+        _ => IndexEvent::MemberRemoved { tenant, user_id },
+    }
+}
+
+/// 投影器会收到的一串事件:编号多半递增,偶尔往回跳(乱序),偶尔把前面某一条原样再来一次(重投)。
+fn random_index_events(
+    random: &mut Random,
+    directory: &Directory,
+    count: usize,
+) -> Vec<SequencedIndexEvent> {
+    let mut events: Vec<SequencedIndexEvent> = Vec::with_capacity(count);
+    for nth in 0..count {
+        if nth > 0 && random.chance(15) {
+            events.push(random.pick(&events).clone());
+            continue;
+        }
+        // 从 10 起,往回跳也盖得过回填的行(水位都是 1)
+        let back = if random.chance(10) {
+            random.below(9)
+        } else {
+            0
+        };
+        events.push(SequencedIndexEvent {
+            sequence: (10 + nth - back) as i64,
+            event: random_index_event(random, directory),
+        });
+    }
+    events
+}
+
+/// 这批账号和成员的每一行都相同(包括列表里看不见的:半行、已删、已移出),水位也相同。
+async fn compare_index_rows(
+    reader: &dyn SearchIndexRepo,
+    memory: &dyn SearchIndexRepo,
+    directory: &Directory,
+    step: &str,
+) {
+    for user_id in directory.accounts.iter().map(|account| account.user_id) {
+        assert_eq!(
+            reader.get_account(user_id).await.unwrap(),
+            memory.get_account(user_id).await.unwrap(),
+            "{step}:账号"
+        );
+        assert_eq!(
+            reader.get_member(directory.tenant, user_id).await.unwrap(),
+            memory.get_member(directory.tenant, user_id).await.unwrap(),
+            "{step}:成员"
+        );
+    }
+}
+
+/// **成批写和逐条写结果一样**:回填的行、投影器的事件,PG 随机切成几批写,内存仓储一条一条写;每一行、列表、总数、触发器维护的
+/// 计数都要相同。
+#[tokio::test]
+async fn batched_index_writes_match_one_by_one() {
+    let mut random = Random::from_env("batched_index_writes_match_one_by_one");
+    let (system, runtime) = search_pools().await;
+    let writer = PgSearchIndexRepo::new(system.clone());
+    let reader = PgSearchIndexRepo::new(runtime);
+    let memory = InMemorySearchIndexRepo::new();
+    let mut directory = random_directory(&mut random, 90);
+
+    // 先回填前一半,另一半只由事件带进来;最后整个再回填一遍,盖掉事件写的。
+    let half = directory.accounts.len() / 2;
+    let events = random_index_events(&mut random, &directory, 600);
+    for event in &events {
+        if let IndexEvent::UserCreated { username, .. } | IndexEvent::UserUpdated { username, .. } =
+            &event.event
+        {
+            directory.texts.push(username.clone());
+        }
+    }
+    for (rows, step) in [(half, "回填一半"), (90, "整个回填")] {
+        for accounts in random_batches(&mut random, &directory.accounts[..rows], 40) {
+            writer.rebuild_accounts(accounts).await.unwrap();
+        }
+        for members in random_batches(&mut random, &directory.members[..rows], 40) {
+            writer.rebuild_members(members).await.unwrap();
+        }
+        for account in &directory.accounts[..rows] {
+            memory.rebuild_account(account.clone()).await.unwrap();
+        }
+        for member in &directory.members[..rows] {
+            memory.rebuild_member(member.clone()).await.unwrap();
+        }
+        compare_index_rows(&reader, &memory, &directory, step).await;
+        tallies_match_the_tables(&system, step).await;
+
+        // 整个回填之后水位退回 1,同一串事件又能从头应用一遍
+        for batch in random_batches(&mut random, &events, 128) {
+            writer.apply_batch(batch).await.unwrap();
+        }
+        for event in &events {
+            memory.apply(event).await.unwrap();
+        }
+        let step = format!("{step},再应用事件");
+        compare_index_rows(&reader, &memory, &directory, &step).await;
+        tallies_match_the_tables(&system, &step).await;
+        compare_member_queries(&mut random, &reader, &memory, &directory).await;
+        compare_account_queries(&mut random, &reader, &memory, &directory).await;
+    }
+
+    let all: Vec<Uuid> = directory.accounts.iter().map(|row| row.user_id).collect();
+    for sql in [
+        "delete from admin_user_index where user_id = any($1)",
+        "delete from account_index where user_id = any($1)",
+    ] {
+        sqlx::query(sql).bind(&all).execute(&system).await.unwrap();
+    }
+    tallies_match_the_tables(&system, "清空后").await;
+}
+
 /// 计数表 = 直接数。一条语句里比(同一个快照),别的测试同时在写也不影响。
 async fn tallies_match_the_tables(system: &PgPool, step: &str) {
     let (accounts, members): (bool, bool) = sqlx::query_as(
@@ -650,6 +832,74 @@ async fn compare_login_logs(
     }
 }
 
+async fn compare_login_stats(
+    random: &mut Random,
+    reader: &dyn AuthEventRepo,
+    memory: &dyn AuthEventRepo,
+    log: &EventLog,
+) {
+    for _ in 0..Random::rounds(60) {
+        let range = random_range(random, log.window);
+        let exclude = random_exclusion(random, log);
+        let actual = reader.stats(range, &exclude).await.unwrap();
+        let expected = memory.stats(range, &exclude).await.unwrap();
+        assert_eq!(actual, expected, "统计 {range:?} {exclude:?}");
+        // 时刻相等不代表写出来一样:响应里的每小时一格一律是 UTC。
+        for stats in [actual, expected] {
+            assert!(
+                stats
+                    .activity
+                    .iter()
+                    .all(|bucket| bucket.bucket_start.offset() == UtcOffset::UTC),
+                "统计的时间轴不是 UTC:{range:?}"
+            );
+        }
+    }
+}
+
+/// **成批插入和逐条插入结果一样**:PG 随机切成几批写,内存仓储一条一条写。重投的(编号已经有了,id 是投影器新造的)混在批里:
+/// 哪几条是新的、列表、统计、触发器维护的汇总都要相同。
+#[tokio::test]
+async fn batched_login_log_matches_one_by_one() {
+    let mut random = Random::from_env("batched_login_log_matches_one_by_one");
+    let (system, runtime) = search_pools().await;
+    let writer = PgAuthEventRepo::new(system.clone());
+    let reader = PgAuthEventRepo::new(runtime);
+    let memory = InMemoryAuthEventRepo::new();
+    let log = random_event_log(&mut random, 400);
+    let mut delivered: Vec<NewAuthEvent> = Vec::new();
+    for event in &log.events {
+        delivered.push(event.clone());
+        if random.chance(20) {
+            delivered.push(NewAuthEvent {
+                id: random.uuid(),
+                ..random.pick(&delivered).clone()
+            });
+        }
+    }
+
+    let mut inserted = Vec::new();
+    for batch in random_batches(&mut random, &delivered, 128) {
+        inserted.extend(writer.insert_batch(batch).await.unwrap());
+    }
+    let mut expected = Vec::new();
+    for event in &delivered {
+        expected.push(memory.insert(event).await.unwrap());
+    }
+    assert_eq!(inserted, expected, "哪几条是新的");
+    compare_login_logs(&mut random, &reader, &memory, &log).await;
+    compare_login_stats(&mut random, &reader, &memory, &log).await;
+    rollups_match_the_log(&system, "成批写入后").await;
+
+    let ids: Vec<Uuid> = log.events.iter().map(|event| event.id).collect();
+    sqlx::query("delete from auth_event where id = any($1)")
+        .bind(&ids)
+        .execute(&system)
+        .await
+        .unwrap();
+    rollups_match_the_log(&system, "清空后").await;
+}
+
 #[tokio::test]
 async fn login_log_matches_memory() {
     let mut random = Random::from_env("login_log_matches_memory");
@@ -682,24 +932,7 @@ async fn login_log_matches_memory() {
         .await
         .unwrap();
     compare_login_logs(&mut random, &reader, &memory, &log).await;
-
-    for _ in 0..Random::rounds(60) {
-        let range = random_range(&mut random, log.window);
-        let exclude = random_exclusion(&mut random, &log);
-        let actual = reader.stats(range, &exclude).await.unwrap();
-        let expected = memory.stats(range, &exclude).await.unwrap();
-        assert_eq!(actual, expected, "统计 {range:?} {exclude:?}");
-        // 时刻相等不代表写出来一样:响应里的每小时一格一律是 UTC。
-        for stats in [actual, expected] {
-            assert!(
-                stats
-                    .activity
-                    .iter()
-                    .all(|bucket| bucket.bucket_start.offset() == UtcOffset::UTC),
-                "统计的时间轴不是 UTC:{range:?}"
-            );
-        }
-    }
+    compare_login_stats(&mut random, &reader, &memory, &log).await;
 
     rollups_match_the_log(&system, "写入后").await;
     let ids: Vec<Uuid> = log.events.iter().map(|event| event.id).collect();
