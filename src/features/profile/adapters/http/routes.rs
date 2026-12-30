@@ -303,8 +303,8 @@ pub async fn get_user_profile(
     state
         .policy
         .require_scoped(&user.0, &scope.0, Permission::UsersAdmin)?;
-    // 隐藏账号(系统所有者)对后台不存在 → 404(它自己的资料走 /profiles/me)。资料同时去读(分进程时上面那步要问 idm),
-    // 但先看是不是隐藏账号:是、或者问不到,就按那边的结果回,读到的资料丢掉。
+    // 隐藏账号(系统所有者)对后台不存在 → 404(它自己的资料走 /profiles/me)。资料同时去读:查角色走 idm 的池(分进程时是问
+    // idm 进程),读资料走 app 的池,各占各的。但先看是不是隐藏账号:是、或者问不到,就按那边的结果回,读到的资料丢掉。
     let (visible, profile) = tokio::join!(state.reject_hidden_account(id), state.profiles.get(id));
     visible?;
     Ok(Json(profile?.into()))

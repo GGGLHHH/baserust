@@ -718,6 +718,84 @@ impl MemberPlatformRoles for BrokenPlatformRoles {
     }
 }
 
+/// idm 的角色仓储坏了。
+struct BrokenRoles;
+
+#[async_trait::async_trait]
+impl RoleRepo for BrokenRoles {
+    async fn upsert(&self, _: NewRole<'_>, _: Option<&str>) -> Result<Uuid, IdmError> {
+        unreachable!("取成员视图用不到")
+    }
+    async fn grant(&self, _: idm::RoleGrant, _: Option<&str>) -> Result<(), IdmError> {
+        unreachable!("取成员视图用不到")
+    }
+    async fn roles_for_user(&self, _: Uuid) -> Result<Vec<String>, IdmError> {
+        Err(IdmError::Conflict("roles".into()))
+    }
+    async fn roles_for_users(&self, _: &[Uuid]) -> Result<HashMap<Uuid, Vec<String>>, IdmError> {
+        unreachable!("取成员视图用不到")
+    }
+    async fn list(&self) -> Result<Vec<idm::Role>, IdmError> {
+        unreachable!("取成员视图用不到")
+    }
+    async fn set_roles(&self, _: Uuid, _: &[Uuid], _: Option<&str>) -> Result<(), IdmError> {
+        unreachable!("取成员视图用不到")
+    }
+}
+
+/// 单个成员的视图,几处同时出问题时报哪一个:不是成员 / 账号已删(404)→ 资料读不到 → 平台角色读不到。
+#[tokio::test]
+async fn single_member_errors_surface_in_a_fixed_order() {
+    let env = env_with(None).await;
+    let acme = tenant(&env, "acme").await;
+    let bob = account(&env, "bob").await;
+    let gone = account(&env, "gone").await;
+    for user in [bob, gone] {
+        env.members
+            .add(member_key(acme, user), &[], None)
+            .await
+            .unwrap();
+    }
+    env.users.soft_delete(gone, None).await.unwrap();
+    let outsider = account(&env, "outsider").await;
+    let outcome = async |profiles_ok: bool, roles_ok: bool, user: Uuid| {
+        let profiles: Arc<dyn MemberProfiles> = if profiles_ok {
+            Arc::new(StaticMemberProfiles::new())
+        } else {
+            Arc::new(BrokenProfiles)
+        };
+        let roles: Arc<dyn RoleRepo> = if roles_ok {
+            env.roles.clone()
+        } else {
+            Arc::new(BrokenRoles)
+        };
+        let service = TenantAdminService::new(
+            env.tenants.clone(),
+            env.members.clone(),
+            env.users.clone(),
+            roles,
+            env.sessions.clone(),
+            MemberEnrichment {
+                profiles,
+                ..MemberEnrichment::new_empty()
+            },
+            None,
+        );
+        match service.member_view(acme, user).await {
+            Ok(view) => view.username,
+            Err(AppError::NotFound) => "404".to_owned(),
+            Err(AppError::Conflict(source)) => source,
+            Err(other) => panic!("没料到的错误: {other:?}"),
+        }
+    };
+    assert_eq!(outcome(true, true, bob).await, "bob");
+    assert_eq!(outcome(true, false, bob).await, "roles");
+    assert_eq!(outcome(false, true, bob).await, "profiles");
+    assert_eq!(outcome(false, false, bob).await, "profiles");
+    assert_eq!(outcome(false, false, gone).await, "404");
+    assert_eq!(outcome(false, false, outsider).await, "404");
+}
+
 /// 成员列表的补充数据出错时报哪一个:资料在前、平台角色在后,两个都坏报资料的;本页没有人就不看平台角色(它坏了照样是空页)。
 /// 投影路和 idm 直查路一样。
 #[tokio::test]

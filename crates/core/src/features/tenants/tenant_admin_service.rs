@@ -247,14 +247,14 @@ impl TenantAdminService {
                         "sort_by / order require projection backend".into(),
                     ));
                 }
-                // 隐藏账号:idm 直查没有按平台角色排除的参数,另按角色名查出它们的 id(寥寥几个),本页滤掉;
-                // 和成员行一起查,都出错时报成员行的。total 减去其中是本租户成员的个数(本页里那一行少了,和下面「已删账号跳过」同样少一行)。
-                let idm_page = list_page(&page);
-                let (listing, hidden) = tokio::join!(
-                    self.members.list_by_tenant(tenant.as_uuid(), &idm_page),
-                    self.hidden_account_ids(),
-                );
-                let (listing, hidden) = (listing?, hidden?);
+                // 下面这些查询都走 idm 的池,一条接一条(为什么见 `enrich`)。
+                let listing = self
+                    .members
+                    .list_by_tenant(tenant.as_uuid(), &list_page(&page))
+                    .await?;
+                // 隐藏账号:idm 直查没有按平台角色排除的参数,先按角色名查出它们的 id(寥寥几个),本页滤掉;
+                // total 减去其中是本租户成员的个数(本页里那一行少了,和下面「已删账号跳过」同样少一行)。
+                let hidden = self.hidden_account_ids().await?;
                 let mut total = listing.total;
                 if total.is_some() {
                     let mut hidden_members = 0u64;
@@ -276,10 +276,14 @@ impl TenantAdminService {
                     .filter(|member| !hidden.contains(&member.user_id))
                     .collect();
                 let ids: Vec<Uuid> = rows.iter().map(|m| m.user_id).collect();
-                let (users, enriched) =
-                    tokio::join!(self.users.find_by_ids(&ids), self.enrich(&ids));
-                let users: HashMap<Uuid, User> = users?.into_iter().map(|u| (u.id, u)).collect();
-                let enriched = enriched?;
+                let users: HashMap<Uuid, User> = self
+                    .users
+                    .find_by_ids(&ids)
+                    .await?
+                    .into_iter()
+                    .map(|u| (u.id, u))
+                    .collect();
+                let enriched = self.enrich(&ids).await?;
                 let items = rows
                     .into_iter()
                     .filter_map(|member| {
@@ -477,16 +481,18 @@ impl TenantAdminService {
 
     /// 单个成员的视图(写操作的响应)。
     async fn member_view(&self, tenant: TenantId, user_id: Uuid) -> Result<MemberView, AppError> {
-        // 四样互不依赖,一起读;出错按这里写的先后报。
+        let membership = self
+            .members
+            .get(member_key(tenant, user_id))
+            .await?
+            .ok_or(AppError::NotFound)?;
+        let user = self.users.find_by_id(user_id).await?;
+        // 只有资料不走 idm 的池,能和一条 idm 查询同时发;其余一条接一条(为什么见 `enrich`)。都出错时报资料的。
         let ids = [user_id];
-        let (membership, user, profiles, platform_roles) = tokio::join!(
-            self.members.get(member_key(tenant, user_id)),
-            self.users.find_by_id(user_id),
+        let (profiles, platform_roles) = tokio::join!(
             self.enrichment.profiles.batch(&ids),
             self.roles.roles_for_user(user_id),
         );
-        let membership = membership?.ok_or(AppError::NotFound)?;
-        let user = user?;
         let profiles = profiles?;
         let profile = profiles.get(&user_id);
         let platform_roles = platform_roles?;
@@ -504,7 +510,10 @@ impl TenantAdminService {
         })
     }
 
-    /// 给一页成员补资料和平台角色,两样一起取。都出错时报资料的;一个人都没有的页不问平台角色。
+    /// 给一页成员补资料和平台角色。都出错时报资料的;一个人都没有的页不问平台角色。
+    ///
+    /// 资料在 app、平台角色在 idm,走两个连接池,所以同时取。**走同一个池的查询不要这样合起来**:一个请求同时向一个池要两条连接,
+    /// 池满时排队的就多一倍,原来排得到的请求也会等过 5 秒回 503,还连累用这个池的别的接口(`tests/http_pool_usage.rs` 守着 idm 的池)。
     async fn enrich(&self, ids: &[Uuid]) -> Result<EnrichedPage, AppError> {
         let platform_roles = async {
             if ids.is_empty() {
