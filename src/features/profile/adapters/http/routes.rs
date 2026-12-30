@@ -419,14 +419,13 @@ async fn upload_and_bind_avatar(
     // 失败(get/put 报错)则 best-effort 软删刚上传的 content(owner=目标用户、尚无引用),
     // 避免留下无法回收的孤儿行/对象字节。清理失败只 warn,不掩盖原始错误。
     let bind: Result<(Option<Uuid>, ProfileView), AppError> = async {
-        let (display_name, phone, previous) = match state.profiles.get(target).await {
-            Ok(existing) => (
+        let (display_name, phone, previous) = match state.profiles.stored(target).await? {
+            Some(existing) => (
                 existing.display_name,
                 existing.phone,
                 existing.avatar_content_id,
             ),
-            Err(AppError::NotFound) => (None, None, None),
-            Err(error) => return Err(error),
+            None => (None, None, None),
         };
         let PutProfileOutcome { profile: view, .. } = state
             .profiles

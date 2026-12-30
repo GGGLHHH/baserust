@@ -7,7 +7,7 @@ use uuid::Uuid;
 use super::model::{
     Profile, ProfileFields, ProfileView, PutProfile, PutProfileOutcome, is_allowed_avatar_mime,
 };
-use super::ports::{AvatarProbe, ProfileRepo};
+use super::ports::{AvatarInfo, AvatarProbe, ProfileRepo};
 use crate::kernel::app_error::AppError;
 use crate::kernel::audit::AuditContext;
 
@@ -43,13 +43,15 @@ impl ProfileService {
         }
     }
 
+    /// 资料行本身(不富化,所以不探测头像);未建 → `None`。只要现有字段、不出响应的用例用它。
+    pub async fn stored(&self, user_id: Uuid) -> Result<Option<Profile>, AppError> {
+        self.repo.get(user_id).await
+    }
+
     /// 该用户当前绑定的头像 content id(无资料 / 未绑定 → None)。头像展示端点用它定位要出的 content。
     pub async fn avatar_content_id(&self, user_id: Uuid) -> Result<Option<Uuid>, AppError> {
-        Ok(self
-            .repo
-            .get(user_id)
-            .await?
-            .and_then(|p| p.avatar_content_id))
+        let stored = self.stored(user_id).await?;
+        Ok(stored.and_then(|p| p.avatar_content_id))
     }
 
     /// 全量替换 upsert。`created` = 新建(路由 201/200)。
@@ -64,6 +66,7 @@ impl ProfileService {
         use garde::Validate;
 
         input.validate()?;
+        let mut avatar_url = None;
         if let Some(content_id) = input.avatar_content_id {
             let info = self
                 .avatars
@@ -91,6 +94,8 @@ impl ProfileService {
                     "avatar_content_id: 头像必须是栅格图(png/jpeg/gif/webp)".into(),
                 ));
             }
+            // 写后的富化就用这次探测的结果,不再探一遍(同一张图,刚校验过)。
+            avatar_url = avatar_url_of(user_id, &info);
         }
         let fields = ProfileFields {
             display_name: input.display_name,
@@ -100,29 +105,18 @@ impl ProfileService {
         let upserted = self.repo.upsert(user_id, fields, ctx.audit_id()).await?;
         Ok(PutProfileOutcome {
             created: upserted.created,
-            profile: self.enrich(upserted.profile).await,
+            profile: ProfileView::new_with_profile(upserted.profile, avatar_url),
         })
     }
 
-    /// 富化 avatar_url:就绪**且 image/\***→ 头像端点相对路径;悬空/未就绪/已非图片 → null;
+    /// 探测头像、富化 avatar_url(规则见 [`avatar_url_of`]);悬空 → null;
     /// **探测故障也 → null + warn**(读路径不因旁路故障炸——与写前校验的 500 刻意相反)。
-    /// URL 指 `profiles/{user_id}/avatar`(头像专用端点,只服务本人 avatar);content 本体经
-    /// `contents/{id}/preview` 严格按 owner 隔离,不再对他人放行任意 image(见 content::preview_content)。
     async fn enrich(&self, profile: Profile) -> ProfileView {
         let user_id = profile.user_id;
         let avatar_url = match profile.avatar_content_id {
             None => None,
             Some(content_id) => match self.avatars.probe(content_id).await {
-                Ok(Some(info))
-                    if info.ready
-                        && info
-                            .mime_type
-                            .as_deref()
-                            .is_some_and(|m| m.starts_with("image/")) =>
-                {
-                    Some(format!("/api/v1/frontend/profiles/{user_id}/avatar"))
-                }
-                Ok(_) => None,
+                Ok(info) => info.and_then(|info| avatar_url_of(user_id, &info)),
                 Err(error) => {
                     tracing::warn!(error = %error, content_id = %content_id, "avatar 富化探测失败,降级 null");
                     None
@@ -133,13 +127,24 @@ impl ProfileService {
     }
 }
 
+/// 头像的展示地址:就绪**且 image/\***→ 头像端点相对路径;未就绪 / 已非图片 → `None`。
+/// URL 指 `profiles/{user_id}/avatar`(头像专用端点,只服务本人 avatar);content 本体经
+/// `contents/{id}/preview` 严格按 owner 隔离,不再对他人放行任意 image(见 content::preview_content)。
+fn avatar_url_of(user_id: Uuid, info: &AvatarInfo) -> Option<String> {
+    let is_image = info
+        .mime_type
+        .as_deref()
+        .is_some_and(|mime| mime.starts_with("image/"));
+    (info.ready && is_image).then(|| format!("/api/v1/frontend/profiles/{user_id}/avatar"))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
     use crate::features::profile::in_memory_profile_repo::InMemoryProfileRepo;
-    use crate::features::profile::ports::AvatarInfo;
     use crate::features::profile::static_avatar_probe::StaticAvatarProbe;
     use crate::kernel::audit::AuditContext;
     use async_trait::async_trait;
@@ -287,6 +292,57 @@ mod tests {
             view.avatar_url.as_deref(),
             Some(format!("/api/v1/frontend/profiles/{user_id}/avatar").as_str())
         );
+    }
+
+    /// 写资料只探测头像一次(写前校验),响应里的 avatar_url 用那次的结果,和随后读到的一样;
+    /// 不带头像、只读资料行(`stored` / `avatar_content_id`)都不探测。
+    #[tokio::test]
+    async fn put_probes_avatar_once_and_reuses_the_result() {
+        struct CountingProbe {
+            owner_id: Uuid,
+            probes: AtomicUsize,
+        }
+        #[async_trait]
+        impl AvatarProbe for CountingProbe {
+            async fn probe(&self, _: Uuid) -> Result<Option<AvatarInfo>, AppError> {
+                self.probes.fetch_add(1, Ordering::SeqCst);
+                Ok(Some(AvatarInfo {
+                    mime_type: Some("image/webp".into()),
+                    ready: true,
+                    owner_id: self.owner_id,
+                }))
+            }
+        }
+        let user_id = Uuid::now_v7();
+        let probe = Arc::new(CountingProbe {
+            owner_id: user_id,
+            probes: AtomicUsize::new(0),
+        });
+        let probes = || probe.probes.swap(0, Ordering::SeqCst);
+        let avatars: Arc<dyn AvatarProbe> = Arc::<CountingProbe>::clone(&probe);
+        let service = ProfileService::new(Arc::new(InMemoryProfileRepo::new()), avatars);
+
+        let content_id = Uuid::now_v7();
+        let outcome = service
+            .put(user_id, put_request(Some(content_id)), &ctx())
+            .await
+            .unwrap();
+        assert_eq!(probes(), 1, "写前校验一次,写后不再探");
+        assert_eq!(service.get(user_id).await.unwrap(), outcome.profile);
+        assert_eq!(probes(), 1, "读资料探测一次");
+        assert!(outcome.profile.avatar_url.is_some());
+
+        let stored = service.stored(user_id).await.unwrap().expect("已建资料");
+        assert_eq!(stored.avatar_content_id, Some(content_id));
+        let bound = service.avatar_content_id(user_id).await.unwrap();
+        assert_eq!(bound, Some(content_id));
+        assert!(service.stored(Uuid::now_v7()).await.unwrap().is_none());
+        let outcome = service
+            .put(user_id, put_request(None), &ctx())
+            .await
+            .unwrap();
+        assert!(outcome.profile.avatar_url.is_none());
+        assert_eq!(probes(), 0, "不带头像、只读资料行都不探测");
     }
 
     /// 读侧降级:悬空(probe None)→ avatar_url null 但响应不炸;探测故障同样 null。
