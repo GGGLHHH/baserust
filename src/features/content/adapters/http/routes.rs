@@ -14,7 +14,7 @@ use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use bytes::Bytes;
-use content::{Content, ContentError, ContentScope, CreateContentInput, UploadContentInput};
+use content::{Content, ContentScope, CreateContentInput, OpenedContent, UploadContentInput};
 use garde::Validate;
 use idm::AuthUser;
 use uuid::Uuid;
@@ -40,10 +40,25 @@ fn tenant_scope(tenant: TenantId) -> ContentScope {
 }
 
 /// 行级 ownership(镜像 widget 的 get 范式):owner 本人或持越权 perm(`contents:read:all` /
-/// `contents:write:all`,经 `data_access` 判 mode)→ 放行并返回该行;否则 **404**。
+/// `contents:write:all`,经 `data_access` 判 mode)→ 放行;否则 **404**。
 /// 读写同码 404:本模块读侧 owner-scoped(list 只回自己的),存在性敏感,403 会泄露"这 id 存在"。
-/// ponytail: 每个单条端点多一次 PK 查询(下游 ContentService 方法内部会再 get 同一行);
-/// content 库零 authz 是刻意分层,守卫只能落 app。真在意时把 Access 下推进库的 service 方法签名。
+/// content 库零 authz 是刻意分层,守卫只能落 app。
+fn require_owned(
+    state: &AppState,
+    user: &AuthUser,
+    scope: &[Permission],
+    all_permission: Permission,
+    content: &Content,
+) -> Result<(), AppError> {
+    let access = state.policy.data_access(user, scope, all_permission);
+    if access.allows(content.owner_id) {
+        Ok(())
+    } else {
+        Err(AppError::NotFound)
+    }
+}
+
+/// 取内容行并过 [`require_owned`]。只要这一行的端点用;还要对象的用 [`open_objects_owned`],还要元数据的用 [`open_content_owned`]。
 async fn fetch_content_owned(
     state: &AppState,
     tenant: TenantId,
@@ -53,15 +68,43 @@ async fn fetch_content_owned(
     id: Uuid,
 ) -> Result<Content, AppError> {
     let found = state.contents.get_content(tenant_scope(tenant), id).await?;
-    let owned = state
-        .policy
-        .data_access(user, scope, all_permission)
-        .allows(found.owner_id);
-    if owned {
-        Ok(found)
-    } else {
-        Err(AppError::NotFound)
-    }
+    require_owned(state, user, scope, all_permission, &found)?;
+    Ok(found)
+}
+
+/// 一次取齐内容行、元数据、对象(PG 上是一条 SQL)并过 [`require_owned`]。之后的判断、签地址、取字节都用手里这份,
+/// 不再查库;「未就绪」「没有对象」由库在用到对象时才报,所以 404(不是本人)仍排在 409 前面。
+async fn open_content_owned(
+    state: &AppState,
+    tenant: TenantId,
+    user: &AuthUser,
+    scope: &[Permission],
+    all_permission: Permission,
+    id: Uuid,
+) -> Result<OpenedContent, AppError> {
+    let opened = state
+        .contents
+        .open_content(tenant_scope(tenant), id)
+        .await?;
+    require_owned(state, user, scope, all_permission, &opened.content)?;
+    Ok(opened)
+}
+
+/// 同 [`open_content_owned`],但不读元数据(自由表单可以很大)。只要内容行和对象的端点用。
+async fn open_objects_owned(
+    state: &AppState,
+    tenant: TenantId,
+    user: &AuthUser,
+    scope: &[Permission],
+    all_permission: Permission,
+    id: Uuid,
+) -> Result<OpenedContent, AppError> {
+    let opened = state
+        .contents
+        .open_content_without_metadata(tenant_scope(tenant), id)
+        .await?;
+    require_owned(state, user, scope, all_permission, &opened.content)?;
+    Ok(opened)
 }
 
 /// 307 跳到短时效签名 URL,带 `Cache-Control: no-store`。
@@ -419,7 +462,7 @@ pub async fn download_content(
     state
         .policy
         .require_scoped(&user.0, &scope.0, Permission::ContentRead)?;
-    fetch_content_owned(
+    let opened = open_content_owned(
         &state,
         tenant,
         &user.0,
@@ -429,24 +472,12 @@ pub async fn download_content(
     )
     .await?;
     // presign 可用 → 307(字节直达存储);不可用 → 走下面的代理现状。
-    if let Some(url) = state
-        .contents
-        .download_url(tenant_scope(tenant), id)
-        .await?
-    {
+    if let Some(url) = state.contents.download_url_opened(&opened).await? {
         return Ok(no_store_redirect(&url));
     }
-    let bytes = state
-        .contents
-        .download_content(tenant_scope(tenant), id)
-        .await?;
+    let bytes = state.contents.download_opened(&opened).await?;
     // 元数据用于命名/类型;缺失(未同步)→ 通用兜底,不致命。
-    let metadata = state
-        .contents
-        .get_content_metadata(tenant_scope(tenant), id)
-        .await
-        .ok();
-    let (mime_type, file_name) = match metadata {
+    let (mime_type, file_name) = match opened.into_metadata()? {
         Some(metadata) => (metadata.mime_type, metadata.file_name),
         None => (None, None),
     };
@@ -491,7 +522,7 @@ pub async fn preview_content(
     // 严格 owner 隔离(同 get/download):非 owner 且无 contents:read:all → 404。
     // 头像跨用户展示不再从这里"放行任意 image"(那会让 owner 隔离被整体绕过)——
     // 改由 `profiles/{user_id}/avatar` 专用端点服务:只出被指定为头像、且属主本人的那一张图。
-    fetch_content_owned(
+    let opened = open_content_owned(
         &state,
         tenant,
         &user.0,
@@ -502,34 +533,27 @@ pub async fn preview_content(
     .await?;
     // inline 是否安全:活动内容(html/svg/xml…)绝不 inline。presign 分支 app 加不了 CSP,relative-presign
     // 拓扑下又与 app 同源 —— 不安全类型强制 attachment(浏览器下载不执行),安全类型才 inline 预览。
-    let safe_inline = state
-        .contents
-        .get_content_metadata(tenant_scope(tenant), id)
-        .await
+    // 元数据读不出来也算不安全。
+    let safe_inline = opened
+        .metadata()
         .ok()
-        .and_then(|m| m.mime_type)
-        .as_deref()
+        .flatten()
+        .and_then(|metadata| metadata.mime_type.as_deref())
         .is_some_and(is_safe_inline_mime);
 
     // presign 分支(prod 默认):安全 → inline 预览凭证;不安全 → attachment 下载凭证(不渲染活动内容)。
     let presigned = if safe_inline {
-        state.contents.preview_url(tenant_scope(tenant), id).await?
+        state.contents.preview_url_opened(&opened).await?
     } else {
-        state
-            .contents
-            .download_url(tenant_scope(tenant), id)
-            .await?
+        state.contents.download_url_opened(&opened).await?
     };
     if let Some(url) = presigned {
         return Ok(no_store_redirect(&url));
     }
-    // 代理回退(memory 后端):Preview 自带元数据说明书(不像 download 代理路径要二次查询)。
-    let preview = state
-        .contents
-        .preview_content(tenant_scope(tenant), id)
-        .await?;
-    let mime = preview
-        .metadata
+    // 代理回退(memory 后端)。
+    let bytes = state.contents.download_opened(&opened).await?;
+    let mime = opened
+        .into_metadata()?
         .and_then(|metadata| metadata.mime_type)
         .unwrap_or_else(|| "application/octet-stream".to_owned());
     // 安全类型 inline 渲染;活动类型已降级 attachment(不渲染即不执行)。CSP sandbox 再兜一层:
@@ -539,7 +563,7 @@ pub async fn preview_content(
         .header(CONTENT_TYPE, mime)
         .header(CONTENT_DISPOSITION, disposition)
         .header("content-security-policy", "sandbox")
-        .body(Body::from(preview.data))
+        .body(Body::from(bytes))
         .map_err(|e| AppError::Internal(e.into()).into())
 }
 
@@ -566,7 +590,7 @@ pub async fn list_content_objects(
     state
         .policy
         .require_scoped(&user.0, &scope.0, Permission::ContentRead)?;
-    fetch_content_owned(
+    let opened = open_objects_owned(
         &state,
         tenant,
         &user.0,
@@ -575,8 +599,8 @@ pub async fn list_content_objects(
         id,
     )
     .await?;
-    let objects = state.contents.get_objects(tenant_scope(tenant), id).await?;
-    let responses: Vec<ObjectResponse> = objects
+    let responses: Vec<ObjectResponse> = opened
+        .into_objects()?
         .into_iter()
         .map(ObjectResponse::try_from)
         .collect::<Result<_, AppError>>()?;
@@ -606,7 +630,7 @@ pub async fn get_content_metadata(
     state
         .policy
         .require_scoped(&user.0, &scope.0, Permission::ContentRead)?;
-    fetch_content_owned(
+    let opened = open_content_owned(
         &state,
         tenant,
         &user.0,
@@ -615,13 +639,8 @@ pub async fn get_content_metadata(
         id,
     )
     .await?;
-    Ok(Json(
-        state
-            .contents
-            .get_content_metadata(tenant_scope(tenant), id)
-            .await?
-            .into(),
-    ))
+    let metadata = opened.into_metadata()?.ok_or(AppError::NotFound)?;
+    Ok(Json(metadata.into()))
 }
 
 /// 全量替换内容元数据(PUT,upsert)。需 `contents:write`。内容不存在 → 404。
@@ -651,7 +670,7 @@ pub async fn set_content_metadata(
         .policy
         .require_scoped(&user.0, &scope.0, Permission::ContentWrite)?;
     input.validate()?;
-    fetch_content_owned(
+    let opened = open_content_owned(
         &state,
         tenant,
         &user.0,
@@ -663,20 +682,13 @@ pub async fn set_content_metadata(
     // mime 服务端所有:原样回填现有值(库端全量替换,不带 = 清空)。**不能让客户端改** ——
     // 改了就能与 S3 里那份 Content-Type 分叉,骗过 inline 闸门(见 SetContentMetadataRequest)。
     //
-    // **只有 NotFound 能降级成 None**(upsert 建首行,如 create_content 未上传字节 → 本就没 mime);
-    // 其余错误(连接抖动/池超时)必须上抛:`.ok()` 会把它们一起吞成 None,于是这次全量替换把好端端
-    // 的 mime 写成 NULL 还回 204 —— 而 mime 是服务端所有物,客户端再也没法把它写回来,只能重传整个
-    // content(preview 从此恒 attachment;若是头像,`get_user_avatar` 的栅格闸会让它永久 404)。
-    // 口径照抄库里同一调用的两处(content 库 `content_service.rs` 的 `preview_content` / `download_url`)。
-    let mime_type = match state
-        .contents
-        .get_content_metadata(tenant_scope(tenant), id)
-        .await
-    {
-        Ok(metadata) => metadata.mime_type,
-        Err(ContentError::NotFound) => None,
-        Err(error) => return Err(error.into()),
-    };
+    // **只有「没写过元数据」能当成 None**(upsert 建首行,如 create_content 未上传字节 → 本就没 mime)。
+    // 读库失败(连接抖动/池超时)、元数据那一行解不出来都要报错返回:要是也当成 None,这次全量替换会把好端端的 mime 写成 NULL
+    // 还回 204 —— 而 mime 是服务端所有物,客户端再也没法把它写回来,只能重传整个 content(preview 从此恒
+    // attachment;若是头像,`get_user_avatar` 的栅格闸会让它永久 404)。
+    let mime_type = opened
+        .into_metadata()?
+        .and_then(|metadata| metadata.mime_type);
     state
         .contents
         .set_content_metadata(tenant_scope(tenant), input.into_input(id, mime_type))
@@ -775,7 +787,7 @@ pub async fn confirm_upload(
     state
         .policy
         .require_scoped(&user.0, &scope.0, Permission::ContentWrite)?;
-    fetch_content_owned(
+    let opened = open_objects_owned(
         &state,
         tenant,
         &user.0,
@@ -786,7 +798,7 @@ pub async fn confirm_upload(
     .await?;
     let confirmed = state
         .contents
-        .confirm_upload(tenant_scope(tenant), id, ctx.audit_id().as_deref())
+        .confirm_opened(tenant_scope(tenant), opened, ctx.audit_id().as_deref())
         .await?;
     Ok(Json(confirmed.try_into()?))
 }

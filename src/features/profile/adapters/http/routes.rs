@@ -223,27 +223,39 @@ pub async fn get_user_avatar(
         .avatar_content_id(user_id)
         .await?
         .ok_or(AppError::NotFound)?;
-    // 头像一律是个人内容(只认 Personal;绑定时 AvatarProbe 也只认 Personal)。
-    let scope = ContentScope::Personal;
+    // 头像一律是个人内容(只认 Personal;绑定时 AvatarProbe 也只认 Personal)。内容行、元数据、对象一次取齐。
+    // 查不到(已删 / 不是个人内容)和读库失败都答 404:头像是旁路展示,「不可用」统一一种答法。
+    let opened = match state
+        .contents
+        .open_content(ContentScope::Personal, content_id)
+        .await
+    {
+        Ok(opened) => opened,
+        Err(ContentError::NotFound) => return Err(AppError::NotFound.into()),
+        Err(ContentError::Internal(error)) => {
+            tracing::warn!(%error, %content_id, "读头像内容失败,按不可用处理");
+            return Err(AppError::NotFound.into());
+        }
+        Err(error) => return Err(error.into()),
+    };
     // **出字节前再验栅格**(纵深,不只信绑定时那次):presign 分支 307 直连存储,浏览器拿到的
     // Content-Type 是对象上传时存进 S3 的那个、且 app 加不了 CSP —— 非栅格从这里出去 = 存储型 XSS,
     // 且本端点任何登录用户跨用户可达。mime 现已不可改(见 SetContentMetadataRequest),故它与 S3
     // 那份恒一致;这层兜住"绑定早于该约束的历史数据"。不可用 → 404(同本端点其余不可用分支)。
-    if !state
-        .contents
-        .get_content_metadata(scope, content_id)
-        .await
-        .ok()
-        .and_then(|metadata| metadata.mime_type)
-        .as_deref()
-        .is_some_and(is_allowed_avatar_mime)
-    {
+    let mime = match opened.metadata() {
+        Ok(metadata) => metadata.and_then(|metadata| metadata.mime_type.clone()),
+        Err(error) => {
+            tracing::warn!(%error, %content_id, "读头像元数据失败,按不可用处理");
+            None
+        }
+    };
+    let Some(mime) = mime.filter(|mime| is_allowed_avatar_mime(mime)) else {
         return Err(AppError::NotFound.into());
-    }
+    };
     // 出字节:presign 后端 → 307 到签名 URL;内存 backend → 代理 inline。刻意重复
     // content::preview_content 的服务段(去掉 owner 闸 —— 本端点契约就是"这个用户的公开头像"),
     // 而非跨 feature 复用其 handler(维持业务模块彼此零 import,胶水只在组合根)。
-    if let Some(url) = state.contents.preview_url(scope, content_id).await? {
+    if let Some(url) = state.contents.preview_url_opened(&opened).await? {
         // 307 默认不可缓存(RFC 9110);no-store 防错配 CDN/代理缓存 5min 签名 URL。
         let mut response = Redirect::temporary(&url).into_response();
         response
@@ -251,11 +263,7 @@ pub async fn get_user_avatar(
             .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
         return Ok(response);
     }
-    let preview = state.contents.preview_content(scope, content_id).await?;
-    let mime = preview
-        .metadata
-        .and_then(|metadata| metadata.mime_type)
-        .unwrap_or_else(|| "application/octet-stream".to_owned());
+    let bytes = state.contents.download_opened(&opened).await?;
     Response::builder()
         .header(CONTENT_TYPE, mime)
         .header(CONTENT_DISPOSITION, "inline")
@@ -263,7 +271,7 @@ pub async fn get_user_avatar(
         // (model::is_allowed_avatar_mime 排除 SVG),此 header 再兜一层(代理分支专有;presign
         // 分支直连存储、加不了 CSP —— 故防线必须在上传白名单,不能靠出字节时补)。
         .header("content-security-policy", "sandbox")
-        .body(Body::from(preview.data))
+        .body(Body::from(bytes))
         .map_err(|e| AppError::Internal(e.into()).into())
 }
 
