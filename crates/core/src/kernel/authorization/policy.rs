@@ -112,6 +112,21 @@ impl Policy {
         })
     }
 
+    /// 角色给没给这一个权限(未 ∩ scope)。和 `permissions_of(user).contains(&permission)` 是同一个结论,只是不把角色的
+    /// 权限展开成集合:每个请求都要判两三次,后台组闸一次可能判十个。
+    fn grants(&self, user: &AuthUser, permission: Permission) -> bool {
+        let roles = match permission.scope() {
+            PermissionScope::Platform => &user.roles,
+            PermissionScope::Tenant if user.tenant_id.is_none() => return false,
+            PermissionScope::Tenant => &user.tenant_roles,
+        };
+        roles.iter().any(|role| {
+            self.by_role
+                .get(role)
+                .is_some_and(|permissions| permissions.contains(&permission))
+        })
+    }
+
     /// **RBAC gate**:用户的 role 给了该权限 → Ok,否则 → 403。token 里的 roles 内存展开,不查库。
     pub fn require(&self, user: &AuthUser, permission: Permission) -> Result<(), AppError> {
         self.require_scoped(user, &[], permission)
@@ -131,8 +146,8 @@ impl Policy {
         if permission.scope() == PermissionScope::Tenant && user.tenant_id.is_none() {
             return Err(AppError::TenantRequired);
         }
-        // role 侧已在 from_roles 展开 implies。
-        let role_grants = self.permissions_of(user).contains(&permission);
+        // role 侧已在 `new` 展开 implies。
+        let role_grants = self.grants(user, permission);
         // scope 侧同样吃 implies:scope 含 `read:all` 即视为含 `read`,与 role 侧一致,降权令牌不踩漏底权坑。
         let in_scope = scope.is_empty()
             || scope.contains(&permission)
@@ -192,10 +207,7 @@ impl Policy {
         user: &AuthUser,
         scope: &[Permission],
     ) -> Result<(), AppError> {
-        if admin_entry_permissions()
-            .into_iter()
-            .any(|p| self.require_scoped(user, scope, p).is_ok())
-        {
+        if admin_entry().any(|p| self.require_scoped(user, scope, p).is_ok()) {
             return Ok(());
         }
         if user.tenant_id.is_none() && !self.has_platform_permission(&user.roles) {
@@ -287,11 +299,13 @@ impl Policy {
 /// [`Policy::require_admin_entry`] 与 OpenAPI 的 admin 组注入共用这一份(文档与执行同源)。
 #[must_use]
 pub fn admin_entry_permissions() -> Vec<Permission> {
-    iter::once(Permission::AdminLogin)
-        .chain(
-            Permission::ALL
-                .into_iter()
-                .filter(|p| p.scope() == PermissionScope::Platform),
-        )
-        .collect()
+    admin_entry().collect()
+}
+
+fn admin_entry() -> impl Iterator<Item = Permission> {
+    iter::once(Permission::AdminLogin).chain(
+        Permission::ALL
+            .into_iter()
+            .filter(|p| p.scope() == PermissionScope::Platform),
+    )
 }
