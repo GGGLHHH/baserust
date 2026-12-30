@@ -1605,6 +1605,92 @@ async fn accounts_sort_by_updated_at(repo: &dyn SearchIndexRepo, reader: &dyn Se
     ));
 }
 
+/// 要找的人排在列表很后面(前面有一千多个不相干的),后面还跟着没有更新时间的:翻页要先给有时间的。PG 不带总数时先只看最前面
+/// 一千行,那里凑不满一页,不等于有时间的已经取完了。
+async fn matches_far_down_the_list_come_before_nulls(
+    repo: &dyn SearchIndexRepo,
+    reader: &dyn SearchIndexRepo,
+) {
+    const IN_FRONT: i64 = 1_100;
+    let tag = Uuid::now_v7().simple().to_string();
+    let base = OffsetDateTime::from_unix_timestamp(1_767_225_600).expect("有效时间戳");
+    let account = |username: String, updated_at: Option<OffsetDateTime>| AccountIndexRow {
+        user_id: Uuid::now_v7(),
+        username: Some(username),
+        email: None,
+        email_verified: false,
+        display_name: None,
+        roles: Vec::new(),
+        created_at: Some(base),
+        account_updated_at: updated_at,
+        deleted: false,
+        idm_sequence: Some(1),
+        profile_sequence: None,
+    };
+    let wanted: Vec<AccountIndexRow> = (0..25)
+        .map(|number| {
+            let updated_at = (number < 5).then(|| base + Duration::hours(number));
+            account(format!("far-{number}-{tag}"), updated_at)
+        })
+        .collect();
+    repo.rebuild_accounts(&wanted).await.unwrap();
+    // 升序、降序各有一批挡在前面。
+    for from in [base - Duration::days(20_000), base + Duration::days(20_000)] {
+        let in_front: Vec<AccountIndexRow> = (0..IN_FRONT)
+            .map(|number| {
+                account(
+                    format!("in-front-{number}-{}", Uuid::now_v7().simple()),
+                    Some(from + Duration::seconds(number)),
+                )
+            })
+            .collect();
+        repo.rebuild_accounts(&in_front).await.unwrap();
+    }
+    let filter = IndexQuery {
+        query: Some(tag),
+        ..Default::default()
+    };
+    for order in [SortOrder::Asc, SortOrder::Desc] {
+        let expected = expected_order(
+            wanted
+                .iter()
+                .map(|row| (row.account_updated_at, row.user_id))
+                .collect(),
+            order,
+        );
+        let first_page = PageParams::Offset {
+            page: 1,
+            size: 10,
+            with_total: false,
+        };
+        let result = reader
+            .query_accounts(&filter, IndexSort::UpdatedAt, order, &first_page)
+            .await
+            .unwrap();
+        assert_eq!(result.total, None, "没要总数就不给");
+        assert_eq!(
+            page_ids(&result.rows, |row| row.user_id),
+            expected[..10],
+            "offset 第一页({order:?})"
+        );
+        let mut walked = Vec::new();
+        let mut after = None;
+        loop {
+            let cursor = PageParams::Cursor { after, limit: 10 };
+            let result = reader
+                .query_accounts(&filter, IndexSort::UpdatedAt, order, &cursor)
+                .await
+                .unwrap();
+            walked.extend(page_ids(&result.rows, |row| row.user_id));
+            after = result.next_after;
+            if after.is_none() {
+                break;
+            }
+        }
+        assert_eq!(walked, expected, "cursor 逐页走完({order:?})");
+    }
+}
+
 /// 成员列表按加入时间(`IndexSort::AddedAt`):口径同 [`accounts_sort_by_updated_at`];没来过 `member_added` 的行
 /// (只来过别的成员事件)加入时间为空,排最后。重新加入(移出后再加回)刷新加入时间。
 async fn members_sort_by_added_at(repo: &dyn SearchIndexRepo, reader: &dyn SearchIndexRepo) {
@@ -1926,6 +2012,13 @@ async fn memory_accounts_sort_by_updated_at() {
 }
 
 #[tokio::test]
+async fn memory_matches_far_down_the_list_come_before_nulls() {
+    use baserust::features::search::InMemorySearchIndexRepo;
+    let repo = InMemorySearchIndexRepo::new();
+    matches_far_down_the_list_come_before_nulls(&repo, &repo).await;
+}
+
+#[tokio::test]
 async fn memory_members_sort_by_added_at() {
     use baserust::features::search::InMemorySearchIndexRepo;
     let repo = InMemorySearchIndexRepo::new();
@@ -1975,9 +2068,9 @@ async fn memory_profile_update_refreshes_all_tenant_rows() {
 mod pg {
     use super::{
         accounts_list_is_global, accounts_sort_by_updated_at, exclude_platform_roles_hides_holders,
-        member_index_scoped_by_tenant, members_sort_by_added_at,
-        profile_update_refreshes_all_tenant_rows, random_events_converge, search_index_contract,
-        search_index_query_contract,
+        matches_far_down_the_list_come_before_nulls, member_index_scoped_by_tenant,
+        members_sort_by_added_at, profile_update_refreshes_all_tenant_rows, random_events_converge,
+        search_index_contract, search_index_query_contract,
     };
     use crate::index_events::World;
     use baserust::features::search::{
@@ -2095,6 +2188,16 @@ mod pg {
     async fn pg_accounts_sort_by_updated_at() {
         let (system, runtime) = connect().await;
         accounts_sort_by_updated_at(
+            &PgSearchIndexRepo::new(system),
+            &PgSearchIndexRepo::new(runtime),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn pg_matches_far_down_the_list_come_before_nulls() {
+        let (system, runtime) = connect().await;
+        matches_far_down_the_list_come_before_nulls(
             &PgSearchIndexRepo::new(system),
             &PgSearchIndexRepo::new(runtime),
         )

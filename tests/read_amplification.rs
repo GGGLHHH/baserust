@@ -33,9 +33,11 @@ const ROWS: i64 = 20_000;
 const SMALL_TENANT: i64 = 300;
 /// 一页。
 const PAGE: u64 = 20;
-/// 走二字组索引的搜索读多少行:抽样 1000 行左右(账号目录按页随机抽,多几百行)+ 候选行一遍 + 取整行的一页。搜「123」命中 111 行
-/// (超过一页,总数不能从「没取满」推出来),二字组圈出的候选比命中的略宽,约 150~190 行。
-const SEARCH_BUDGET: i64 = 1_800;
+/// 走二字组索引的搜索,抽样之外读多少行:候选行一遍 + 取整行的一页。搜「123」命中 111 行(超过一页,总数不能从「没取满」推出来),
+/// 二字组圈出的候选比命中的略宽,约 150~190 行。
+const SEARCH_BUDGET: i64 = 300;
+/// 按列表顺序试着取第一页最多看多少行(`infra::page_gathering`)。
+const LOOK_BUDGET: i64 = 1_000;
 
 /// 被测的仓储用的池:连接参数和生产一样([`pool_tuning`]),但只有一条连接,读行数才能在它上面催着落账。`role` 给了就换成
 /// 那个账号(只读授权)。
@@ -115,6 +117,18 @@ async fn reads_of<T>(
         heap: after.heap - before.heap,
         index: after.index - before.index,
     }
+}
+
+/// 搜索前随机抽样读的行数,最多这么多:平均抽 20 个数据页,碰上 45 页以上的机会不到百万分之一。
+async fn sample_budget(owner: &PgPool, table: &str) -> i64 {
+    let rows_per_page: i64 = sqlx::query_scalar(
+        "select ceil(reltuples / greatest(relpages, 1))::bigint from pg_class where oid = $1::regclass",
+    )
+    .bind(table)
+    .fetch_one(owner)
+    .await
+    .unwrap();
+    45 * rows_per_page
 }
 
 fn page(number: u64) -> PageParams {
@@ -210,6 +224,7 @@ async fn account_and_member_lists_read_one_page(database: PgPool) {
         }
     }
 
+    let sampled = sample_budget(&owner, "account_index").await;
     // 过滤条件很稀疏、又不按它的列排序:先找全再排,不能顺着排序索引一行行回表去碰。
     let recent = IndexQuery {
         created_from: Some(OffsetDateTime::now_utc() - Duration::hours(1)),
@@ -221,7 +236,10 @@ async fn account_and_member_lists_read_one_page(database: PgPool) {
             .unwrap()
     })
     .await;
-    assert!(reads.heap <= 2_500, "最近一小时、按更新时间升序:{reads:?}");
+    assert!(
+        reads.heap <= sampled + 200,
+        "最近一小时、按更新时间升序(抽样最多 {sampled}):{reads:?}"
+    );
     let nowhere = IndexQuery {
         query: Some("_".to_owned()),
         ..hidden.clone()
@@ -232,10 +250,10 @@ async fn account_and_member_lists_read_one_page(database: PgPool) {
             .unwrap()
     })
     .await;
-    // 没有索引可用的词只能把表扫一遍 —— 但只扫一遍,而且不经过排序索引。
+    // 没有索引可用的词只能把表扫一遍 —— 但只扫一遍,而且除了先看一眼列表最前面,不经过排序索引。
     assert!(
-        reads.heap <= ROWS + 2_500 && reads.index <= 200,
-        "搜一个哪都没有的符号:{reads:?}"
+        reads.heap <= ROWS + sampled + LOOK_BUDGET + 100 && reads.index <= LOOK_BUDGET + 200,
+        "搜一个哪都没有的符号(抽样最多 {sampled}):{reads:?}"
     );
 
     // 时间 cursor 翻到后面也直接定位。
@@ -262,7 +280,7 @@ async fn account_and_member_lists_read_one_page(database: PgPool) {
         assert!(after.is_some());
     }
 
-    // 少见的词:抽样看 1000 行,然后只取命中的(命中行一次找全,不再为总数找第二遍)。
+    // 少见的词:抽样之外只取命中的(命中行一次找全,不再为总数找第二遍)。
     for term in ["user12345", "user123", "三123"] {
         let filter = IndexQuery {
             query: Some(term.to_owned()),
@@ -274,7 +292,10 @@ async fn account_and_member_lists_read_one_page(database: PgPool) {
                 .unwrap()
         })
         .await;
-        assert!(reads.heap <= SEARCH_BUDGET, "搜账号 {term}:{reads:?}");
+        assert!(
+            reads.heap <= sampled + SEARCH_BUDGET,
+            "搜账号 {term}(抽样最多 {sampled}):{reads:?}"
+        );
         // 成员表开了 RLS,用不了二字组索引,只能把本组织走一遍:组织多大读多少,和全站有多少人无关;而且只走一遍。
         for (searched, budget) in [
             (tenant, ROWS + SMALL_TENANT + 100),
@@ -298,6 +319,124 @@ async fn account_and_member_lists_read_one_page(database: PgPool) {
             );
         }
     }
+    reader.close().await;
+    owner.close().await;
+}
+
+/// 搜常见的词,符合条件的行全挤在列表的另一头(搜「zhang」又按用户名升序排),散在每个数据页上。不能因为词常见就顺着列表一路找过去;
+/// 也不能因为表里大半是删掉的账号,抽样就把整张表读一遍。
+#[sqlx::test(migrations = false)]
+async fn matches_at_the_far_end_of_the_list_are_not_walked_to(database: PgPool) {
+    const MATCHES: i64 = ROWS / 10;
+    let owner =
+        support::migrated_schema(&database, "search", &sqlx::migrate!("migrations/search")).await;
+    owner
+        .execute(AssertSqlSafe(format!(
+            "insert into account_index (user_id, username, email, created_at, account_updated_at)
+             select gen_random_uuid(), name || number, name || number || '@x', now() - number * interval '1 min',
+                    now() - number * interval '1 min'
+             from (select number, case when number % 10 = 0 then 'zhang' else 'li' end as name
+                   from generate_series(1, {ROWS}) number) accounts"
+        )))
+        .await
+        .unwrap();
+    support::vacuum(&owner, "account_index").await;
+    let role = env::var("SEARCH_DB_USER").unwrap_or_else(|_| "search".to_owned());
+    let reader = single_connection(&owner, Schema::Search, Some(&role)).await;
+    let repo = PgSearchIndexRepo::new(reader.clone());
+    let zhang = IndexQuery {
+        query: Some("zhang".to_owned()),
+        ..IndexQuery::default()
+    };
+    let without_total = PageParams::Offset {
+        page: 1,
+        size: PAGE,
+        with_total: false,
+    };
+    let sampled = sample_budget(&owner, "account_index").await;
+    let gathered = sampled + LOOK_BUDGET + MATCHES + 100;
+
+    for (label, sort, order, wanted, budget) in [
+        (
+            "挤在最后",
+            IndexSort::Username,
+            SortOrder::Asc,
+            page(1),
+            gathered,
+        ),
+        (
+            "挤在最后",
+            IndexSort::Email,
+            SortOrder::Asc,
+            page(1),
+            gathered,
+        ),
+        (
+            "挤在最前",
+            IndexSort::Username,
+            SortOrder::Desc,
+            page(1),
+            gathered,
+        ),
+        // 不要总数:先看最前面 1000 行。
+        (
+            "不要总数、挤在最后",
+            IndexSort::Username,
+            SortOrder::Asc,
+            without_total.clone(),
+            1_000 + gathered,
+        ),
+        (
+            "不要总数、挤在最前",
+            IndexSort::Username,
+            SortOrder::Desc,
+            without_total.clone(),
+            100,
+        ),
+        (
+            "不要总数、散在各处",
+            IndexSort::CreatedAt,
+            SortOrder::Desc,
+            without_total.clone(),
+            400,
+        ),
+    ] {
+        let reads = reads_of(&owner, &reader, "account_index", async || {
+            repo.query_accounts(&zhang, sort, order, &wanted)
+                .await
+                .unwrap()
+        })
+        .await;
+        assert!(
+            reads.heap <= budget,
+            "{label},按 {sort:?} {order:?}(预算 {budget}):{reads:?}"
+        );
+    }
+
+    owner
+        .execute("update account_index set deleted = true where username not like 'zhang%0'")
+        .await
+        .unwrap();
+    support::vacuum(&owner, "account_index").await;
+    let reads = reads_of(&owner, &reader, "account_index", async || {
+        repo.query_accounts(
+            &IndexQuery {
+                query: Some("zhang1230".to_owned()),
+                ..IndexQuery::default()
+            },
+            IndexSort::Username,
+            SortOrder::Asc,
+            &page(1),
+        )
+        .await
+        .unwrap()
+    })
+    .await;
+    let budget = 2 * sampled + SEARCH_BUDGET;
+    assert!(
+        reads.heap <= budget,
+        "九成账号已删(预算 {budget}):{reads:?}"
+    );
     reader.close().await;
     owner.close().await;
 }
@@ -385,7 +524,8 @@ async fn login_log_reads_one_page_and_stats_read_rollups(database: PgPool) {
                 $1 + number * interval '1 minute', 'public', 'password',
                 case when number % 7 = 0 and number % 5000 <> 0 then 'failure' else 'success' end,
                 case when number % 7 = 0 and number % 5000 <> 0 then 'bad_password' end,
-                case when number % 1000 = 1 then $2 else gen_random_uuid() end, 'user' || number, 'user' || number,
+                case when number % 1000 = 1 then $2 else gen_random_uuid() end,
+                case when number > {ROWS} - 90 then 'mallory' else 'user' || number end, 'user' || number,
                 ('10.0.' || number % 200 || '.1')::inet, number
          from generate_series(1, {ROWS}) number"
     )))
@@ -444,19 +584,30 @@ async fn login_log_reads_one_page_and_stats_read_rollups(database: PgPool) {
         assert!(reads.heap <= 300, "登录日志 {label}:{reads:?}");
     }
 
-    for term in ["user12345", "user123"] {
+    let sampled = sample_budget(&owner, "auth_event").await;
+    // mallory 只在最新的 90 条里(刚被撞库):最前面全是他,再往后一条都没有。翻到最后一页也不能为凑满它走完整张表。
+    for (term, number) in [
+        ("user12345", 1),
+        ("user123", 1),
+        ("mallory", 1),
+        ("mallory", 5),
+    ] {
         let rare = AuthEventQuery {
             query: Some(term.to_owned()),
             ..filter()
         };
         let reads = reads_of(&owner, &reader, "auth_event", async || {
-            repo.list(&rare, page(1)).await.unwrap()
+            repo.list(&rare, page(number)).await.unwrap()
         })
         .await;
-        assert!(reads.heap <= SEARCH_BUDGET, "搜登录日志 {term}:{reads:?}");
+        assert!(
+            reads.heap <= sampled + LOOK_BUDGET + SEARCH_BUDGET,
+            "搜登录日志 {term} 第 {number} 页(抽样最多 {sampled}):{reads:?}"
+        );
     }
     // 单个字母没有索引可查,数一遍省不掉;除此之外,常见的只多读一页,一条都没有的不再找第二遍。
-    for letter in ["u", "z"] {
+    // "y" 只在 mallory 里,全挤在最新的 90 条:看一眼最前面就凑满一页,也只数一遍。
+    for letter in ["u", "z", "y"] {
         let one_letter = AuthEventQuery {
             query: Some(letter.to_owned()),
             ..filter()
@@ -466,9 +617,8 @@ async fn login_log_reads_one_page_and_stats_read_rollups(database: PgPool) {
         })
         .await;
         assert!(
-            reads.heap <= ROWS + 100,
-            "搜登录日志 {letter}(预算 {}):{reads:?}",
-            ROWS + 100
+            reads.heap <= ROWS + sampled + LOOK_BUDGET + 100,
+            "搜登录日志 {letter}(抽样最多 {sampled}):{reads:?}"
         );
     }
 
@@ -546,7 +696,10 @@ async fn monitoring_reads_rollups(database: PgPool) {
         .await;
         assert!(reads.heap <= 100, "日志 {label}:{reads:?}");
     }
-    for term in ["body12345", "body123"] {
+    let sampled = sample_budget(&owner, "log_record").await;
+    // 日志没建二字组索引(见迁移 ops/0014):扫一遍,只留最新的几行。没取满一页,总数推得出来;取满了再数一遍 —— 两遍都是几个进程
+    // 一起扫,比让一个进程边找边数快。
+    for (term, scans) in [("body12345", 1), ("body123", 2)] {
         let rare = LogQuery {
             query: Some(term.to_owned()),
             ..query(1)
@@ -555,8 +708,10 @@ async fn monitoring_reads_rollups(database: PgPool) {
             store.logs(&rare).await.unwrap()
         })
         .await;
-        // 日志没建二字组索引(见迁移 ops/0014):顺着扫一遍,列表和总数一起出来,不扫第二遍。
-        assert!(reads.heap <= 1_000 + ROWS + 100, "搜日志 {term}:{reads:?}");
+        assert!(
+            reads.heap <= scans * ROWS + sampled + LOOK_BUDGET + 100,
+            "搜日志 {term}(抽样最多 {sampled}):{reads:?}"
+        );
     }
 
     let range = TimeRange {

@@ -18,7 +18,7 @@ use sea_query::{
     NullOrdering, Order, PostgresQueryBuilder, Query, SelectStatement, Value,
 };
 use sqlx::postgres::PgRow;
-use sqlx::{AssertSqlSafe, Connection, FromRow, PgConnection, PgPool, Row};
+use sqlx::{AssertSqlSafe, Connection, FromRow, PgConnection, PgPool, Postgres, QueryBuilder, Row};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -33,7 +33,8 @@ use crate::features::search::model::{
 use crate::features::search::search_index_repo::SearchIndexRepo;
 use crate::infra::offset_window::{DEEP_OFFSET, OffsetWindow, ScanFrom, total_from_page};
 use crate::infra::page_gathering::{
-    BEGIN_GATHERING, PageGathering, SAMPLE_ROWS, Sample, contains_pattern, has_grams,
+    BEGIN_GATHERING, FilteredList, Gathered, PageGathering, Sample, Wanted, contains_pattern,
+    gather, has_grams, look_first, sample_query,
 };
 use crate::infra::pg;
 use crate::kernel::app_error::AppError;
@@ -192,12 +193,6 @@ enum PageKeys {
     Matched,
 }
 
-/// 一页行,和顺手带回来的总数。
-struct WindowRows<R> {
-    rows: Vec<R>,
-    total: Option<u64>,
-}
-
 /// 动态查询查哪张表:某租户的成员索引,或全局账号目录。
 #[derive(Clone, Copy)]
 enum Target {
@@ -318,20 +313,9 @@ fn contains_term(columns: SearchedColumns, term: &str) -> Cond {
     }
 }
 
-/// 把子串搜索套到 select 上。结果只由 ILIKE 决定;账号目录上「先找全再取」时,前面加一道二字组索引(迁移 0006)圈出候选行。
-///
-/// 成员索引开了 RLS,`@>` 不是 leakproof,规划器不会拿它当索引条件;它的默认排序索引带着用户名和显示名(迁移 0008),
-/// 在索引里走一遍本组织就判完了。别借账号目录圈候选:两张表各有各的水位,投影乱序重投时同一个人的名字可能暂时对不上,会漏人。
-fn apply_term(
-    query: &mut SelectStatement,
-    target: Target,
-    columns: SearchedColumns,
-    term: &str,
-    gathering: PageGathering,
-) {
-    if let (Target::Accounts, PageGathering::AllMatches) = (target, gathering)
-        && has_grams(term)
-    {
+/// 把子串搜索套到 select 上。结果只由 ILIKE 决定;`by_grams` = 前面加一道二字组索引(迁移 0006)圈出候选行,只有账号目录有。
+fn apply_term(query: &mut SelectStatement, columns: SearchedColumns, term: &str, by_grams: bool) {
+    if by_grams && has_grams(term) {
         query.and_where(Expr::cust_with_values(
             r#"search_grams("username", "display_name") @> search_grams($1)"#,
             [term],
@@ -352,25 +336,34 @@ fn platform_role_holders(roles: &[String]) -> SelectStatement {
         .take()
 }
 
+/// 建号时间的范围。
+fn apply_creation_time(query: &mut SelectStatement, filter: &IndexQuery) {
+    if let Some(from) = filter.created_from {
+        query.and_where(Expr::col(AdminUserIndex::CreatedAt).gte(from));
+    }
+    if let Some(to) = filter.created_to {
+        query.and_where(Expr::col(AdminUserIndex::CreatedAt).lte(to));
+    }
+}
+
 /// 动态 filter 套到 select 上。主查询与 `COUNT` 查询共用,保证 total 与 rows 同一过滤口径。
 fn apply_query_filters(
     query: &mut SelectStatement,
     target: Target,
     filter: &IndexQuery,
-    gathering: PageGathering,
+    by_grams: bool,
 ) {
     if let Some(term) = search_term(filter.query.as_deref()) {
         apply_term(
             query,
-            target,
             SearchedColumns::UsernameOrDisplayName,
             term,
-            gathering,
+            by_grams,
         );
     }
     // username:仅 username 的子串,与上面的 q(username OR display_name)是独立分支,AND 组合。
     if let Some(term) = search_term(filter.username.as_deref()) {
-        apply_term(query, target, SearchedColumns::Username, term, gathering);
+        apply_term(query, SearchedColumns::Username, term, by_grams);
     }
     if !filter.roles_any.is_empty() {
         query.and_where(Expr::col(AdminUserIndex::Roles).binary(
@@ -378,12 +371,7 @@ fn apply_query_filters(
             Expr::val(roles_array(&filter.roles_any)),
         ));
     }
-    if let Some(from) = filter.created_from {
-        query.and_where(Expr::col(AdminUserIndex::CreatedAt).gte(from));
-    }
-    if let Some(to) = filter.created_to {
-        query.and_where(Expr::col(AdminUserIndex::CreatedAt).lte(to));
-    }
+    apply_creation_time(query, filter);
     // 要排除的角色只有少数人持有:先(走 GIN)查出是哪些账号,再按 id 剔除。逐行比 roles 得为跳过的每一行回表。
     match target {
         // 账号目录:roles 就是平台角色,两个条件并成一个集合。
@@ -484,64 +472,113 @@ async fn tallied_total(
     Ok(u64::try_from(total).unwrap_or_default())
 }
 
-/// 随机抽的几十个数据页:多少行符合条件、散在多少页上。
-#[derive(FromRow)]
-struct AccountSample {
-    matched_rows: i64,
-    sampled_rows: i64,
-    matched_pages: i64,
-    sampled_pages: i64,
-}
-
-/// 账号列表的一页怎么取(见 `infra::page_gathering`)。没有过滤条件、或者只限建号时间又按它排序的按顺序走(排序索引里挨着的
-/// 都是要的行);别的先抽样:按页随机抽([`SAMPLE_ROWS`] 行左右,
-/// 比例由计数表算出来),不能只看最新的一批 —— 按建号时间过滤、或刚批量导入过账号时,最新的那些不代表整张表。
-async fn account_gathering(
-    connection: &mut PgConnection,
-    filter: &IndexQuery,
-    sort: IndexSort,
-) -> Result<PageGathering, AppError> {
+/// 账号列表要不要挑取法(见 `infra::page_gathering`)。没有过滤条件、或者只限建号时间又按它排序的,排序索引里挨着的都是要的行,
+/// 顺着取就行。
+fn needs_gathering(filter: &IndexQuery, sort: IndexSort) -> bool {
     let limits_only_the_sort_key =
         any_creation_time(filter) || matches!(sort, IndexSort::CreatedAt);
-    if any_name_or_role(filter) && limits_only_the_sort_key {
-        return Ok(PageGathering::InOrder);
+    !(any_name_or_role(filter) && limits_only_the_sort_key)
+}
+
+/// 搜索词的条件,抽样用(口径同 [`apply_term`])。`only_grams` = 只要有二字组索引可用的那几个。
+fn push_terms(query: &mut QueryBuilder<Postgres>, filter: &IndexQuery, only_grams: bool) {
+    let wanted = |term: &&str| !only_grams || has_grams(term);
+    if let Some(term) = search_term(filter.query.as_deref()).filter(wanted) {
+        let pattern = contains_pattern(term);
+        query
+            .push(" and (username ilike ")
+            .push_bind(pattern.clone())
+            .push(" or display_name ilike ")
+            .push_bind(pattern)
+            .push(")");
     }
-    let sample: AccountSample = sqlx::query_as(
-        "select count(*) filter (where matches) as matched_rows, count(*) as sampled_rows, \
-                count(distinct page) filter (where matches) as matched_pages, count(distinct page) as sampled_pages \
-         from (select (ctid::text::point)[0] as page, \
-                      username is not null and not deleted \
-                      and ($1::text is null or username ilike $1 or display_name ilike $1) is true \
-                      and ($2::text is null or username ilike $2) \
-                      and ($3::text[] is null or roles && $3) \
-                      and ($4::timestamptz is null or created_at >= $4) is true \
-                      and ($5::timestamptz is null or created_at <= $5) is true as matches \
-               from account_index tablesample system \
-                    (least(100, 100 * $6::float8 / greatest((select visible from account_index_tally), 1)))) sample",
-    )
-    .bind(search_term(filter.query.as_deref()).map(contains_pattern))
-    .bind(search_term(filter.username.as_deref()).map(contains_pattern))
-    .bind((!filter.roles_any.is_empty()).then_some(&filter.roles_any))
-    .bind(filter.created_from)
-    .bind(filter.created_to)
-    .bind(SAMPLE_ROWS as f64)
-    .fetch_one(connection)
-    .await
-    .map_err(internal)?;
-    Ok(PageGathering::from_random_pages(
-        Sample {
-            matched: sample.matched_rows,
-            sampled: sample.sampled_rows,
-        },
-        Sample {
-            matched: sample.matched_pages,
-            sampled: sample.sampled_pages,
-        },
-    ))
+    if let Some(term) = search_term(filter.username.as_deref()).filter(wanted) {
+        query
+            .push(" and username ilike ")
+            .push_bind(contains_pattern(term));
+    }
+}
+
+/// 搜索词以外的条件,抽样用。没管「排除某些平台角色」:持有的只有少数人,不影响估计。
+fn push_role_and_creation_time(query: &mut QueryBuilder<Postgres>, filter: &IndexQuery) {
+    if !filter.roles_any.is_empty() {
+        query
+            .push(" and roles && ")
+            .push_bind(filter.roles_any.clone());
+    }
+    if let Some(from) = filter.created_from {
+        query.push(" and created_at >= ").push_bind(from);
+    }
+    if let Some(to) = filter.created_to {
+        query.push(" and created_at <= ").push_bind(to);
+    }
+}
+
+/// 带过滤条件的账号列表,取法由 [`gather`] 挑。
+struct FilteredAccounts<'a> {
+    connection: &'a mut PgConnection,
+    list: ListQuery<'a>,
+    page: &'a PageParams,
+}
+
+impl FilteredList for FilteredAccounts<'_> {
+    type Row = AccountRecord;
+    type Error = AppError;
+
+    async fn sample(&mut self) -> Result<Sample, AppError> {
+        let filter = self.list.filter;
+        let has_term = search_term(filter.query.as_deref())
+            .or(search_term(filter.username.as_deref()))
+            .is_some();
+        sample_query(
+            "account_index",
+            "account_index",
+            |query| {
+                if has_term {
+                    push_terms(query, filter, true);
+                } else {
+                    // 角色、建号时间各有自己的索引。
+                    push_role_and_creation_time(query, filter);
+                }
+            },
+            |query| {
+                query.push(" and username is not null and not deleted");
+                push_terms(query, filter, false);
+                push_role_and_creation_time(query, filter);
+            },
+        )
+        .build_query_as()
+        .fetch_one(&mut *self.connection)
+        .await
+        .map_err(internal)
+    }
+
+    async fn fetch(
+        &mut self,
+        gathering: PageGathering,
+    ) -> Result<Gathered<AccountRecord>, AppError> {
+        self.list
+            .fetch_page(self.connection, self.page, gathering)
+            .await
+    }
+
+    async fn count(&mut self, by_grams: bool) -> Result<u64, AppError> {
+        counted_total(
+            self.connection,
+            self.list.target,
+            self.list.filter,
+            by_grams,
+        )
+        .await
+    }
 }
 
 /// 成员列表的一页怎么取。带总数又有过滤条件时反正要把本组织过一遍才数得出来,就一遍做完;不带总数、或者 cursor 翻页时
 /// 按顺序走、取够就停。
+///
+/// 用不上二字组索引:成员索引开了 RLS,`@>` 不是 leakproof,规划器不会拿它当索引条件;它的默认排序索引带着用户名和显示名
+/// (迁移 0008),在索引里走一遍本组织就判完了。别借账号目录圈候选:两张表各有各的水位,投影乱序重投时同一个人的名字可能暂时
+/// 对不上,会漏人。
 fn member_gathering(target: Target, filter: &IndexQuery, page: &PageParams) -> PageGathering {
     match page {
         PageParams::Offset {
@@ -556,12 +593,12 @@ async fn counted_total(
     connection: &mut PgConnection,
     target: Target,
     filter: &IndexQuery,
-    gathering: PageGathering,
+    by_grams: bool,
 ) -> Result<u64, AppError> {
     use sea_query_sqlx::SqlxBinder;
 
     let mut count_query = base_select(target);
-    apply_query_filters(&mut count_query, target, filter, gathering);
+    apply_query_filters(&mut count_query, target, filter, by_grams);
     count_query.expr(Func::count(Expr::col(AdminUserIndex::UserId)));
     let (count_sql, count_values) = count_query.build_sqlx(PostgresQueryBuilder);
     let count: i64 = sqlx::query_scalar_with(AssertSqlSafe(count_sql), count_values)
@@ -622,13 +659,41 @@ fn apply_order(
     order: SortOrder,
     from: ScanFrom,
 ) {
+    order_by_key(query, target, sort_key(target, sort), order, from);
+}
+
+/// 同 [`apply_order`],但让规划器认不出排序索引(见 [`PageGathering::FullScan`])。
+fn apply_order_without_index(
+    query: &mut SelectStatement,
+    target: Target,
+    sort: IndexSort,
+    order: SortOrder,
+) {
+    let SortKey {
+        expression,
+        nullable,
+    } = sort_key(target, sort);
+    let expression = Func::coalesce([expression.clone(), expression]).into();
+    let key = SortKey {
+        expression,
+        nullable,
+    };
+    order_by_key(query, target, key, order, ScanFrom::Start);
+}
+
+fn order_by_key(
+    query: &mut SelectStatement,
+    target: Target,
+    key: SortKey,
+    order: SortOrder,
+    from: ScanFrom,
+) {
     let (order, nulls) = match (from, order) {
         (ScanFrom::Start, order) => (order, NullOrdering::Last),
         (ScanFrom::End, SortOrder::Asc) => (SortOrder::Desc, NullOrdering::First),
         (ScanFrom::End, SortOrder::Desc) => (SortOrder::Asc, NullOrdering::First),
     };
     let direction: Order = pg::order(order);
-    let key = sort_key(target, sort);
     if key.nullable {
         query.order_by_expr_with_nulls(key.expression, direction.clone(), nulls);
     } else {
@@ -653,42 +718,87 @@ fn timestamp_column(sort: IndexSort) -> Option<AdminUserIndex> {
 }
 
 /// 动态列表的公共部分:查哪张表、取哪些列、过滤、排序。
+#[derive(Clone, Copy)]
 struct ListQuery<'a> {
     target: Target,
     columns: &'a [AdminUserIndex],
     filter: &'a IndexQuery,
     sort: IndexSort,
     order: SortOrder,
-    /// 一页怎么取([`account_gathering`] / [`member_gathering`])。
-    gathering: PageGathering,
 }
 
 impl ListQuery<'_> {
+    /// 从列表的 `from` 那头起,最前面的 `rows` 行([`PageGathering::InOrderWithin`])。名字还叫原表,外层的条件和排序照常写。
+    /// `narrow` 接上能让排序索引直接定位的条件(不能是逐行判的:那样数到 `rows` 行之前可能已经走完整张表)。
+    fn head(
+        &self,
+        rows: u64,
+        narrow: impl FnOnce(&mut SelectStatement),
+        order: impl FnOnce(&mut SelectStatement),
+    ) -> SelectStatement {
+        let mut head = base_select(self.target);
+        head.columns(self.columns.iter().copied());
+        narrow(&mut head);
+        order(&mut head);
+        head.limit(rows);
+        Query::select()
+            .from_subquery(head, self.target.table_iden())
+            .take()
+    }
+
+    /// 要不要加二字组条件:只有账号目录有这个索引(成员索引为什么没有,见 [`member_gathering`])。
+    fn uses_grams(&self, gathering: PageGathering) -> bool {
+        matches!(self.target, Target::Accounts) && gathering == PageGathering::AllMatches
+    }
+
     /// offset 翻页取一页。跳过的行不多时一条语句直接取;翻得深、或者要先找全再排的,分两步([`Self::rows_by_key`])。
     async fn fetch_window<R>(
         &self,
         connection: &mut PgConnection,
         window: OffsetWindow,
-    ) -> Result<WindowRows<R>, AppError>
+        gathering: PageGathering,
+    ) -> Result<Gathered<R>, AppError>
     where
         R: for<'r> FromRow<'r, PgRow> + Send + Unpin,
     {
         use sea_query_sqlx::SqlxBinder;
 
         if window.take == 0 {
-            return Ok(WindowRows {
+            return Ok(Gathered {
                 rows: Vec::new(),
                 total: None,
             });
         }
-        let mut page = base_select(self.target);
-        apply_query_filters(&mut page, self.target, self.filter, self.gathering);
-        apply_order(&mut page, self.target, self.sort, self.order, window.from);
-        page.limit(window.take).offset(window.skip);
-        if self.gathering == PageGathering::InOrder && window.skip < DEEP_OFFSET {
-            page.columns(self.columns.iter().copied());
+        let in_list_order = |query: &mut SelectStatement| {
+            apply_order(query, self.target, self.sort, self.order, window.from);
+        };
+        let mut page = match gathering {
+            PageGathering::InOrderWithin(rows) => self.head(
+                rows,
+                |head| {
+                    if matches!(self.sort, IndexSort::CreatedAt) {
+                        apply_creation_time(head, self.filter);
+                    }
+                },
+                in_list_order,
+            ),
+            PageGathering::InOrder | PageGathering::AllMatches | PageGathering::FullScan => {
+                base_select(self.target)
+            }
+        };
+        let by_grams = self.uses_grams(gathering);
+        apply_query_filters(&mut page, self.target, self.filter, by_grams);
+        if gathering == PageGathering::FullScan {
+            apply_order_without_index(&mut page, self.target, self.sort, self.order);
         } else {
-            page = self.rows_by_key(page, window.from);
+            in_list_order(&mut page);
+        }
+        page.limit(window.take).offset(window.skip);
+        let is_deep = gathering == PageGathering::InOrder && window.skip >= DEEP_OFFSET;
+        if gathering.counts() || is_deep {
+            page = self.rows_by_key(page, window.from, gathering.counts());
+        } else {
+            page.columns(self.columns.iter().copied());
         }
         let (sql, values) = page.build_sqlx(PostgresQueryBuilder);
         let rows = sqlx::query_with(AssertSqlSafe(sql), values)
@@ -696,25 +806,29 @@ impl ListQuery<'_> {
             .await
             .map_err(internal)?;
         let total: Option<i64> = match rows.first() {
-            Some(row) if self.gathering == PageGathering::AllMatches => {
-                Some(row.try_get("matched").map_err(internal)?)
-            }
+            Some(row) if gathering.counts() => Some(row.try_get("matched").map_err(internal)?),
             Some(_) | None => None,
         };
         let rows: sqlx::Result<Vec<R>> = rows.iter().map(R::from_row).collect();
-        Ok(WindowRows {
+        Ok(Gathered {
             rows: window.restore(rows.map_err(internal)?),
             total: total.map(i64::unsigned_abs),
         })
     }
 
     /// 先只在索引里走,取这一页的主键(跳过的行不回表);再按主键取整行、重排一遍(只有一页,不费事)。
+    /// `with_matched` = 主键那一层带上 `count(*) over ()`(见 [`PageGathering::AllMatches`])。
     ///
     /// 取整行写成 `= any(array(…))`、只带主键的条件,不用 join 或 `in (…)`:刚导入的组织还不在统计信息里,规划器以为它只有
     /// 一行,那两种写法会为每个主键把整个组织扫一遍。
-    fn rows_by_key(&self, mut keys: SelectStatement, from: ScanFrom) -> SelectStatement {
+    fn rows_by_key(
+        &self,
+        mut keys: SelectStatement,
+        from: ScanFrom,
+        with_matched: bool,
+    ) -> SelectStatement {
         keys.column(AdminUserIndex::UserId);
-        if self.gathering == PageGathering::AllMatches {
+        if with_matched {
             keys.expr_as(Expr::cust("count(*) over ()"), PageKeys::Matched);
         }
         let mut page = Query::select();
@@ -733,7 +847,7 @@ impl ListQuery<'_> {
         if let Target::Members(tenant) = self.target {
             page.and_where(Expr::col(AdminUserIndex::TenantId).eq(tenant.as_uuid()));
         }
-        if self.gathering == PageGathering::AllMatches {
+        if with_matched {
             page.expr_as(
                 Expr::cust("(select matched from page_keys limit 1)"),
                 PageKeys::Matched,
@@ -743,36 +857,60 @@ impl ListQuery<'_> {
         page
     }
 
-    /// cursor 翻页取一段:`bound` 是「越过锚点」的条件,最多取 `limit` 行。
+    /// cursor 翻页取一段:`bound` 是「越过锚点」的条件,最多取 `limit` 行。`sort` 为空 = 按 user_id 排。
     async fn fetch_after<R>(
         &self,
         connection: &mut PgConnection,
         sort: Option<IndexSort>,
         bound: Option<Expr>,
         limit: u64,
+        gathering: PageGathering,
     ) -> Result<Vec<R>, AppError>
     where
         R: for<'r> FromRow<'r, PgRow> + Send + Unpin,
     {
         use sea_query_sqlx::SqlxBinder;
 
-        let mut query = base_select(self.target);
-        query.columns(self.columns.iter().copied());
-        if self.gathering == PageGathering::AllMatches {
-            // 这里用不到总数;带上它是为了先找全(见 `PageGathering::AllMatches`)。
-            query.expr_as(Expr::cust("count(*) over ()"), PageKeys::Matched);
-        }
-        apply_query_filters(&mut query, self.target, self.filter, self.gathering);
-        if let Some(bound) = bound {
-            query.and_where(bound);
-        }
-        match sort {
-            Some(sort) => {
-                apply_order(&mut query, self.target, sort, self.order, ScanFrom::Start);
+        let past_the_anchor = |query: &mut SelectStatement| {
+            if let Some(bound) = bound {
+                query.and_where(bound);
             }
+        };
+        let in_list_order = |query: &mut SelectStatement| match sort {
+            Some(sort) => apply_order(query, self.target, sort, self.order, ScanFrom::Start),
             None => {
                 query.order_by(AdminUserIndex::UserId, pg::order(self.order));
             }
+        };
+        let without_index = |query: &mut SelectStatement| match sort {
+            Some(sort) => apply_order_without_index(query, self.target, sort, self.order),
+            None => {
+                let id = Expr::col(AdminUserIndex::UserId);
+                query.order_by_expr(
+                    Func::coalesce([id.clone(), id]).into(),
+                    pg::order(self.order),
+                );
+            }
+        };
+        let mut query = match gathering {
+            PageGathering::InOrderWithin(rows) => self.head(rows, past_the_anchor, in_list_order),
+            PageGathering::InOrder | PageGathering::AllMatches | PageGathering::FullScan => {
+                let mut query = base_select(self.target);
+                past_the_anchor(&mut query);
+                query
+            }
+        };
+        query.columns(self.columns.iter().copied());
+        if gathering.counts() {
+            // 这里用不到总数;带上它是为了先找全(见 `PageGathering::AllMatches`)。
+            query.expr_as(Expr::cust("count(*) over ()"), PageKeys::Matched);
+        }
+        let by_grams = self.uses_grams(gathering);
+        apply_query_filters(&mut query, self.target, self.filter, by_grams);
+        if gathering == PageGathering::FullScan {
+            without_index(&mut query);
+        } else {
+            in_list_order(&mut query);
         }
         query.limit(limit);
         let (sql, values) = query.build_sqlx(PostgresQueryBuilder);
@@ -791,6 +929,7 @@ impl ListQuery<'_> {
         column: AdminUserIndex,
         after: Option<TimestampAnchor>,
         limit: u64,
+        gathering: PageGathering,
     ) -> Result<Vec<R>, AppError>
     where
         R: for<'r> FromRow<'r, PgRow> + Send + Unpin,
@@ -814,22 +953,80 @@ impl ListQuery<'_> {
                 Some(TimestampAnchor { value: None, .. }) | None => Expr::col(column).is_not_null(),
             };
             rows = self
-                .fetch_after(connection, Some(self.sort), Some(bound), limit)
+                .fetch_after(connection, Some(self.sort), Some(bound), limit, gathering)
                 .await?;
         }
+        // 只看了前面若干行就没凑满时,非空的不一定取完了:不能接着取空值的,那会跳过后面的行。
+        let non_nulls_ended =
+            anchor_in_nulls || !matches!(gathering, PageGathering::InOrderWithin(_));
         let missing = limit.saturating_sub(rows.len() as u64);
-        if missing > 0 {
+        if missing > 0 && non_nulls_ended {
             let nulls = Expr::col(column).is_null();
             let bound = match after {
                 Some(TimestampAnchor { value: None, id }) => nulls.and(id_after(self.order, id)),
                 Some(TimestampAnchor { value: Some(_), .. }) | None => nulls,
             };
             let tail: Vec<R> = self
-                .fetch_after(connection, Some(self.sort), Some(bound), missing)
+                .fetch_after(connection, Some(self.sort), Some(bound), missing, gathering)
                 .await?;
             rows.extend(tail);
         }
         Ok(rows)
+    }
+
+    /// 取一页。cursor 翻页多取一行,用来判断后面还有没有([`into_page`])。
+    async fn fetch_page<R>(
+        &self,
+        connection: &mut PgConnection,
+        page: &PageParams,
+        gathering: PageGathering,
+    ) -> Result<Gathered<R>, AppError>
+    where
+        R: for<'r> FromRow<'r, PgRow> + Send + Unpin,
+    {
+        let wanted = wanted_rows(page);
+        let PageParams::Cursor { after, .. } = page else {
+            let window = OffsetWindow::new(wanted.skip, wanted.take);
+            return self.fetch_window(connection, window, gathering).await;
+        };
+        let rows = if let Some(column) = timestamp_column(self.sort) {
+            let anchor = after
+                .as_ref()
+                .map(|anchor| {
+                    Ok::<_, AppError>(TimestampAnchor {
+                        value: anchor.timestamp()?,
+                        id: anchor.id,
+                    })
+                })
+                .transpose()?;
+            self.fetch_after_timestamp(connection, column, anchor, wanted.take, gathering)
+                .await?
+        } else {
+            let bound = after.as_ref().map(|anchor| id_after(self.order, anchor.id));
+            self.fetch_after(connection, None, bound, wanted.take, gathering)
+                .await?
+        };
+        Ok(Gathered { rows, total: None })
+    }
+}
+
+/// 这一页要跳过几行、取几行(cursor 翻页多取一行)。
+fn wanted_rows(page: &PageParams) -> Wanted {
+    match page {
+        PageParams::Offset {
+            page,
+            size,
+            with_total,
+        } => Wanted {
+            skip: page.saturating_sub(1).saturating_mul(*size),
+            take: *size,
+            with_total: *with_total,
+        },
+        PageParams::Cursor { limit, .. } => Wanted {
+            skip: 0,
+            take: *limit + 1,
+            with_total: false,
+        },
     }
 }
 
@@ -857,105 +1054,75 @@ async fn run_query<R>(
     connection: &mut PgConnection,
     list: ListQuery<'_>,
     page: &PageParams,
+    gathering: PageGathering,
     key: fn(&R) -> (Uuid, Option<OffsetDateTime>),
 ) -> Result<IndexQueryResult<R>, AppError>
 where
     R: for<'r> FromRow<'r, PgRow> + Send + Unpin,
 {
-    let ListQuery {
-        target,
-        filter,
-        sort,
-        order,
-        ..
-    } = list;
-    match page {
-        PageParams::Offset {
-            page,
-            size,
-            with_total,
-        } => {
-            let offset = page.saturating_sub(1).saturating_mul(*size);
-            if *with_total && counted_by_tally(target, filter) {
-                let total = tallied_total(connection, target, filter).await?;
-                let window = OffsetWindow::new_with_total(offset, *size, total);
-                // 从末尾数的位置取决于总数:两条语句之间有人写入就会错位,必须看同一份快照。成员列表整个在快照事务里;
-                // 账号目录平时不开事务(第一页不多花一次往返),要从末尾扫时才开一个,在里面重读总数。
-                let (page, total): (WindowRows<R>, u64) = match (window.from, target) {
-                    (ScanFrom::End, Target::Accounts) => {
-                        let mut snapshot = connection
-                            .begin_with(pg::BEGIN_READ_SNAPSHOT)
-                            .await
-                            .map_err(internal)?;
-                        let total = tallied_total(&mut snapshot, target, filter).await?;
-                        let window = OffsetWindow::new_with_total(offset, *size, total);
-                        let page = list.fetch_window(&mut snapshot, window).await?;
-                        (page, total)
-                    }
-                    (ScanFrom::End, Target::Members(_)) | (ScanFrom::Start, _) => {
-                        let page = list.fetch_window(connection, window).await?;
-                        (page, total)
-                    }
-                };
-                return Ok(IndexQueryResult {
-                    rows: page.rows,
-                    total: Some(total),
-                    next_after: None,
-                });
+    let ListQuery { target, filter, .. } = list;
+    let wanted = wanted_rows(page);
+    if wanted.with_total && counted_by_tally(target, filter) {
+        let total = tallied_total(connection, target, filter).await?;
+        let window = OffsetWindow::new_with_total(wanted.skip, wanted.take, total);
+        // 从末尾数的位置取决于总数:两条语句之间有人写入就会错位,必须看同一份快照。成员列表整个在快照事务里;
+        // 账号目录平时不开事务(第一页不多花一次往返),要从末尾扫时才开一个,在里面重读总数。
+        let (gathered, total): (Gathered<R>, u64) = match (window.from, target) {
+            (ScanFrom::End, Target::Accounts) => {
+                let mut snapshot = connection
+                    .begin_with(pg::BEGIN_READ_SNAPSHOT)
+                    .await
+                    .map_err(internal)?;
+                let total = tallied_total(&mut snapshot, target, filter).await?;
+                let window = OffsetWindow::new_with_total(wanted.skip, wanted.take, total);
+                let gathered = list.fetch_window(&mut snapshot, window, gathering).await?;
+                (gathered, total)
             }
-            let WindowRows { rows, total } = list
-                .fetch_window(connection, OffsetWindow::new(offset, *size))
-                .await?;
-            let total = if *with_total {
-                Some(
-                    match total.or_else(|| total_from_page(offset, *size, rows.len())) {
-                        Some(total) => total,
-                        None => counted_total(connection, target, filter, list.gathering).await?,
-                    },
-                )
-            } else {
-                None
-            };
-            Ok(IndexQueryResult {
-                rows,
-                total,
-                next_after: None,
+            (ScanFrom::End, Target::Members(_)) | (ScanFrom::Start, _) => {
+                let gathered = list.fetch_window(connection, window, gathering).await?;
+                (gathered, total)
+            }
+        };
+        return Ok(IndexQueryResult {
+            rows: gathered.rows,
+            total: Some(total),
+            next_after: None,
+        });
+    }
+    let mut gathered = list.fetch_page(connection, page, gathering).await?;
+    if wanted.with_total && gathered.total.is_none() {
+        gathered.total = Some(
+            match total_from_page(wanted.skip, wanted.take, gathered.rows.len()) {
+                Some(total) => total,
+                None => counted_total(connection, target, filter, false).await?,
+            },
+        );
+    }
+    Ok(into_page(list.sort, page, gathered, key))
+}
+
+/// 取回来的行组成一页。cursor 翻页多取的那一行去掉,它只说明后面还有。
+fn into_page<R>(
+    sort: IndexSort,
+    page: &PageParams,
+    gathered: Gathered<R>,
+    key: fn(&R) -> (Uuid, Option<OffsetDateTime>),
+) -> IndexQueryResult<R> {
+    let Gathered { mut rows, total } = gathered;
+    let next_after = match page {
+        PageParams::Cursor { limit, .. } if rows.len() as u64 > *limit => {
+            rows.truncate(*limit as usize);
+            rows.last().map(|row| {
+                let (user_id, timestamp) = key(row);
+                sort.next_anchor(user_id, timestamp)
             })
         }
-        PageParams::Cursor { after, limit } => {
-            let wanted = *limit + 1;
-            let mut rows: Vec<R> = if let Some(column) = timestamp_column(sort) {
-                let anchor = after
-                    .as_ref()
-                    .map(|anchor| {
-                        Ok::<_, AppError>(TimestampAnchor {
-                            value: anchor.timestamp()?,
-                            id: anchor.id,
-                        })
-                    })
-                    .transpose()?;
-                list.fetch_after_timestamp(connection, column, anchor, wanted)
-                    .await?
-            } else {
-                let bound = after.as_ref().map(|anchor| id_after(order, anchor.id));
-                list.fetch_after(connection, None, bound, wanted).await?
-            };
-            let has_more = rows.len() as u64 > *limit;
-            let next_after = if has_more {
-                rows.truncate(*limit as usize);
-                rows.last().map(|row| {
-                    let (user_id, timestamp) = key(row);
-                    sort.next_anchor(user_id, timestamp)
-                })
-            } else {
-                None
-            };
-            Ok(IndexQueryResult {
-                rows,
-                total: None,
-                next_after,
-            })
-        }
+        PageParams::Cursor { .. } | PageParams::Offset { .. } => None,
+    };
+    IndexQueryResult {
+        rows,
+        total,
+        next_after,
     }
 }
 
@@ -1176,9 +1343,9 @@ impl SearchIndexRepo for PgSearchIndexRepo {
                 filter,
                 sort,
                 order,
-                gathering: member_gathering(target, filter, page),
             },
             page,
+            member_gathering(target, filter, page),
             |record: &MemberRecord| (record.user_id, record.added_at),
         )
         .await?;
@@ -1200,25 +1367,38 @@ impl SearchIndexRepo for PgSearchIndexRepo {
         sort.ensure_account_sort()?;
         // 账号目录是全局表(不开 RLS),运行时池直接读。
         let mut connection = self.pool.acquire().await.map_err(internal)?;
-        let gathering = account_gathering(&mut connection, filter, sort).await?;
         let list = ListQuery {
             target: Target::Accounts,
             columns: &ACCOUNT_QUERY_COLUMNS,
             filter,
             sort,
             order,
-            gathering,
         };
         let key = |record: &AccountRecord| (record.user_id, record.account_updated_at);
-        let raw: IndexQueryResult<AccountRecord> = match gathering {
-            PageGathering::AllMatches => {
+        let raw: IndexQueryResult<AccountRecord> = if needs_gathering(filter, sort) {
+            let wanted = wanted_rows(page);
+            let mut accounts = FilteredAccounts {
+                connection: &mut connection,
+                list,
+                page,
+            };
+            let gathered = if let Some(first_page) = look_first(&mut accounts, wanted).await? {
+                first_page
+            } else {
                 let mut transaction = connection
                     .begin_with(BEGIN_GATHERING)
                     .await
                     .map_err(internal)?;
-                run_query(&mut transaction, list, page, key).await?
-            }
-            PageGathering::InOrder => run_query(&mut connection, list, page, key).await?,
+                let mut accounts = FilteredAccounts {
+                    connection: &mut transaction,
+                    list,
+                    page,
+                };
+                gather(&mut accounts, wanted).await?
+            };
+            into_page(sort, page, gathered, key)
+        } else {
+            run_query(&mut connection, list, page, PageGathering::InOrder, key).await?
         };
         Ok(IndexQueryResult {
             rows: raw.rows.into_iter().map(AccountIndexRow::from).collect(),

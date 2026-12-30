@@ -25,7 +25,8 @@ use crate::features::auth_audit::model::{
 };
 use crate::infra::offset_window::{OffsetWindow, ScanFrom, total_from_page};
 use crate::infra::page_gathering::{
-    BEGIN_GATHERING, PageGathering, SAMPLE_ROWS, Sample, contains_pattern, has_grams,
+    BEGIN_GATHERING, FilteredList, Gathered, PageGathering, Sample, Wanted, contains_pattern,
+    gather, has_grams, look_first, sample_query,
 };
 use crate::infra::pg::{BEGIN_READ_SNAPSHOT, saturating_i64};
 use crate::infra::rollup_range::{RollupRange, TimeBounds, cell_start};
@@ -159,9 +160,14 @@ fn push_visible(
     }
 }
 
-/// 接在 `where true` 后面的过滤条件(表别名 `event`)。列表和 count 共用,保证同口径。
-fn push_filters(query: &mut QueryBuilder<Postgres>, search: EventSearch<'_>, exclusion: Exclusion) {
-    let EventSearch { filter, gathering } = search;
+/// 接在 `where true` 后面的过滤条件(表别名 `event`)。列表和 count 共用,保证同口径。`by_grams` = 搜索词先用二字组索引
+/// (迁移 0006)圈出候选行,结果仍由 ILIKE 决定。
+fn push_filters(
+    query: &mut QueryBuilder<Postgres>,
+    filter: &AuthEventQuery,
+    exclusion: Exclusion,
+    by_grams: bool,
+) {
     push_visible(query, &filter.exclude, exclusion);
     if let Some(user_id) = filter.user_id {
         query.push(" and event.user_id = ").push_bind(user_id);
@@ -169,8 +175,7 @@ fn push_filters(query: &mut QueryBuilder<Postgres>, search: EventSearch<'_>, exc
     push_kind(query, filter);
     // 联合模糊搜:actor + identifier_attempted + ip(文本),大小写不敏感子串。ip 是 inet,cast 成 text 再 ILIKE。
     if let Some(term) = search_term(filter) {
-        // 「先找全再取」时用二字组索引(迁移 0006)圈候选行,结果仍由下面的 ILIKE 决定。
-        if gathering == PageGathering::AllMatches && has_grams(term) {
+        if by_grams && has_grams(term) {
             query
                 .push(" and search_grams(event.actor, event.identifier_attempted, event.ip::text) @> search_grams(")
                 .push_bind(term.to_owned())
@@ -353,17 +358,87 @@ fn delta(current: i64, previous: i64) -> f64 {
     }
 }
 
-/// 列表的过滤条件,和一页怎么取(`infra::page_gathering`)。
+/// 列表要的那一段:cursor 翻页从锚点之后起(多取一行,用来判断后面还有没有),offset 翻页跳过前面的。
 #[derive(Clone, Copy)]
-struct EventSearch<'query> {
-    filter: &'query AuthEventQuery,
-    gathering: PageGathering,
+struct EventRange {
+    after: Option<Uuid>,
+    window: OffsetWindow,
 }
 
-/// 一页事件,和顺手带回来的总数。
-struct EventWindow {
-    rows: Vec<AuthEventRow>,
-    total: Option<u64>,
+impl EventRange {
+    fn new(page: &PageParams) -> Self {
+        match page {
+            PageParams::Offset { page, size, .. } => Self {
+                after: None,
+                window: OffsetWindow::new(page.saturating_sub(1).saturating_mul(*size), *size),
+            },
+            PageParams::Cursor { after, limit } => Self {
+                after: after.as_ref().map(|anchor| anchor.id),
+                window: OffsetWindow::new(0, limit + 1),
+            },
+        }
+    }
+}
+
+/// 取回来的行组成一页。cursor 翻页多取的那一行去掉,它只说明后面还有。
+fn into_page(page: &PageParams, gathered: Gathered<AuthEventRow>) -> Page<AuthEventRow> {
+    let Gathered { mut rows, total } = gathered;
+    match *page {
+        PageParams::Offset { page, size, .. } => {
+            Page::new_with_offset(rows, OffsetPosition { page, size }, total)
+        }
+        PageParams::Cursor { limit, .. } => {
+            let has_more = rows.len() as u64 > limit;
+            let next = if has_more {
+                rows.truncate(limit as usize);
+                rows.last().map(|row| CursorAnchor::new(row.id))
+            } else {
+                None
+            };
+            Page::new_with_cursor(rows, limit, next)
+        }
+    }
+}
+
+/// 带搜索词的列表,取法由 [`gather`] 挑。
+struct FilteredEvents<'a> {
+    connection: &'a mut PgConnection,
+    filter: &'a AuthEventQuery,
+    range: EventRange,
+}
+
+impl FilteredList for FilteredEvents<'_> {
+    type Row = AuthEventRow;
+    type Error = AppError;
+
+    async fn sample(&mut self) -> Result<Sample, AppError> {
+        let filter = self.filter;
+        sample_query(
+            "auth_event",
+            "event",
+            |query| {
+                if let Some(term) = search_term(filter).filter(|term| has_grams(term)) {
+                    push_contains(query, term);
+                }
+            },
+            |query| push_filters(query, filter, Exclusion::ByColumns, false),
+        )
+        .build_query_as()
+        .fetch_one(&mut *self.connection)
+        .await
+        .map_err(internal)
+    }
+
+    async fn fetch(
+        &mut self,
+        gathering: PageGathering,
+    ) -> Result<Gathered<AuthEventRow>, AppError> {
+        PgAuthEventRepo::fetch_window(self.connection, self.filter, self.range, gathering).await
+    }
+
+    async fn count(&mut self, by_grams: bool) -> Result<u64, AppError> {
+        PgAuthEventRepo::counted_total(self.connection, self.filter, by_grams).await
+    }
 }
 
 impl PgAuthEventRepo {
@@ -373,12 +448,13 @@ impl PgAuthEventRepo {
     /// 取一页:里层只取 id,外层按主键取整行(深翻页时跳过的行不回表)。
     async fn fetch_window(
         connection: &mut PgConnection,
-        search: EventSearch<'_>,
-        after: Option<Uuid>,
-        window: OffsetWindow,
-    ) -> Result<EventWindow, AppError> {
+        filter: &AuthEventQuery,
+        range: EventRange,
+        gathering: PageGathering,
+    ) -> Result<Gathered<AuthEventRow>, AppError> {
+        let EventRange { after, window } = range;
         if window.take == 0 {
-            return Ok(EventWindow {
+            return Ok(Gathered {
                 rows: Vec::new(),
                 total: None,
             });
@@ -392,20 +468,46 @@ impl PgAuthEventRepo {
         } else {
             Exclusion::ByColumns
         };
-        let mut query: QueryBuilder<Postgres> = QueryBuilder::new("select ");
-        query.push(COLUMNS).push(match search.gathering {
-            PageGathering::AllMatches => {
-                ", page.matched from (select event.id, count(*) over () as matched from auth_event event where true"
+        // 主键索引能直接定位的:时间范围推出的 id 范围、翻页的锚点。
+        let push_id_range = |query: &mut QueryBuilder<Postgres>| {
+            push_id_bounds(query, filter);
+            if let Some(anchor) = after {
+                query.push(" and event.id < ").push_bind(anchor); // id v7 DESC keyset
             }
-            PageGathering::InOrder => " from (select event.id from auth_event event where true",
-        });
-        push_filters(&mut query, search, exclusion);
-        push_id_bounds(&mut query, search.filter);
-        if let Some(anchor) = after {
-            query.push(" and event.id < ").push_bind(anchor); // id v7 DESC keyset
+        };
+        let order = match gathering {
+            // 让规划器认不出主键索引(见 `PageGathering::FullScan`)。
+            PageGathering::FullScan => " order by coalesce(event.id, event.id) ",
+            _ => " order by event.id ",
+        };
+        let mut query: QueryBuilder<Postgres> = QueryBuilder::new("select ");
+        query.push(COLUMNS);
+        match gathering {
+            PageGathering::InOrder | PageGathering::AllMatches | PageGathering::FullScan => {
+                query.push(if gathering.counts() {
+                    ", page.matched from (select event.id, count(*) over () as matched from auth_event event where true"
+                } else {
+                    " from (select event.id from auth_event event where true"
+                });
+                let by_grams = gathering == PageGathering::AllMatches;
+                push_filters(&mut query, filter, exclusion, by_grams);
+                push_id_range(&mut query);
+            }
+            PageGathering::InOrderWithin(rows) => {
+                query
+                    .push(" from (select event.id from (select * from auth_event event where true");
+                push_id_range(&mut query);
+                query
+                    .push(" order by event.id ")
+                    .push(direction)
+                    .push(" limit ")
+                    .push_bind(saturating_i64(rows))
+                    .push(") event where true");
+                push_filters(&mut query, filter, exclusion, false);
+            }
         }
         query
-            .push(" order by event.id ")
+            .push(order)
             .push(direction)
             .push(" limit ")
             .push_bind(saturating_i64(window.take))
@@ -419,14 +521,12 @@ impl PgAuthEventRepo {
             .await
             .map_err(internal)?;
         let total: Option<i64> = match rows.first() {
-            Some(row) if search.gathering == PageGathering::AllMatches => {
-                Some(row.try_get("matched").map_err(internal)?)
-            }
+            Some(row) if gathering.counts() => Some(row.try_get("matched").map_err(internal)?),
             Some(_) | None => None,
         };
         let records: sqlx::Result<Vec<AuthEventRecord>> =
             rows.iter().map(AuthEventRecord::from_row).collect();
-        Ok(EventWindow {
+        Ok(Gathered {
             rows: window.restore(decode_rows(records.map_err(internal)?)?),
             total: total.map(i64::unsigned_abs),
         })
@@ -462,11 +562,12 @@ impl PgAuthEventRepo {
 
     async fn counted_total(
         connection: &mut PgConnection,
-        search: EventSearch<'_>,
+        filter: &AuthEventQuery,
+        by_grams: bool,
     ) -> Result<u64, AppError> {
         let mut query: QueryBuilder<Postgres> =
             QueryBuilder::new("select count(*) from auth_event event where true");
-        push_filters(&mut query, search, Exclusion::ByColumns);
+        push_filters(&mut query, filter, Exclusion::ByColumns, by_grams);
         let total: i64 = query
             .build_query_scalar()
             .fetch_one(connection)
@@ -475,112 +576,60 @@ impl PgAuthEventRepo {
         Ok(total.unsigned_abs())
     }
 
-    /// 一页怎么取。没有搜索词时按 id 顺序走(别的条件各有索引,或者由汇总表框住了 id 范围);有搜索词先看最新的一批事件里多不多
-    /// (列表本来就从最新的开始,这一批都在缓存里)。单个字母没有索引可查,先找全就是把整张表过一遍,按顺序走最坏也不过如此。
-    async fn gathering(
+    /// 没有搜索词的列表:按 id 顺序取就行(别的条件各有索引,或者由汇总表框住了 id 范围)。
+    async fn list_in_order(
         connection: &mut PgConnection,
         filter: &AuthEventQuery,
-    ) -> Result<PageGathering, AppError> {
-        let Some(term) = search_term(filter).filter(|term| has_grams(term)) else {
-            return Ok(PageGathering::InOrder);
-        };
-        let mut query: QueryBuilder<Postgres> =
-            QueryBuilder::new("select count(*) filter (where true");
-        push_contains(&mut query, term);
-        query
-            .push(
-                ") as matched, count(*) as sampled \
-                 from (select actor, identifier_attempted, ip from auth_event order by id desc limit ",
-            )
-            .push_bind(SAMPLE_ROWS)
-            .push(") event");
-        let (matched, sampled): (i64, i64) = query
-            .build_query_as()
-            .fetch_one(connection)
-            .await
-            .map_err(internal)?;
-        Ok(PageGathering::from_first_rows(Sample { matched, sampled }))
-    }
-
-    async fn list_page(
-        connection: &mut PgConnection,
-        search: EventSearch<'_>,
-        page: PageParams,
-    ) -> Result<Page<AuthEventRow>, AppError> {
-        let filter = search.filter;
-        match page {
+        page: &PageParams,
+    ) -> Result<Gathered<AuthEventRow>, AppError> {
+        const IN_ORDER: PageGathering = PageGathering::InOrder;
+        let range = EventRange::new(page);
+        let OffsetWindow { skip, take, .. } = range.window;
+        let with_total = matches!(
+            page,
             PageParams::Offset {
-                page,
-                size,
-                with_total,
-            } => {
-                let offset = page.saturating_sub(1).saturating_mul(size);
-                let position = OffsetPosition { page, size };
-                if with_total && Self::counted_by_rollup(filter) {
-                    let total = Self::rolled_up_total(connection, filter).await?;
-                    let window = OffsetWindow::new_with_total(offset, size, total);
-                    let (page, total) = match window.from {
-                        ScanFrom::Start => {
-                            let page = Self::fetch_window(connection, search, None, window).await?;
-                            (page, total)
-                        }
-                        // 从末尾数的位置取决于总数:两条语句之间有新事件落库或清理就会错位,所以在同一份快照里
-                        // 重读总数再取。第一页走上面那支,不多花往返。
-                        ScanFrom::End => {
-                            let mut snapshot = connection
-                                .begin_with(BEGIN_READ_SNAPSHOT)
-                                .await
-                                .map_err(internal)?;
-                            let total = Self::rolled_up_total(&mut snapshot, filter).await?;
-                            let window = OffsetWindow::new_with_total(offset, size, total);
-                            let page =
-                                Self::fetch_window(&mut snapshot, search, None, window).await?;
-                            (page, total)
-                        }
-                    };
-                    return Ok(Page::new_with_offset(page.rows, position, Some(total)));
-                }
-                // 没有索引可查的词(单个字母)先数:数能几个进程一起数,顺着列表找不行。一条都没有(或者这一页在末尾之后)就不找了。
-                let counted =
-                    if with_total && search_term(filter).is_some_and(|term| !has_grams(term)) {
-                        Some(Self::counted_total(connection, search).await?)
-                    } else {
-                        None
-                    };
-                if counted.is_some_and(|total| offset >= total) {
-                    return Ok(Page::new_with_offset(Vec::new(), position, counted));
-                }
-                let EventWindow { rows, total } =
-                    Self::fetch_window(connection, search, None, OffsetWindow::new(offset, size))
-                        .await?;
-                let total = counted.or(total);
-                let total = if with_total {
-                    Some(
-                        match total.or_else(|| total_from_page(offset, size, rows.len())) {
-                            Some(total) => total,
-                            None => Self::counted_total(connection, search).await?,
-                        },
-                    )
-                } else {
-                    None
-                };
-                Ok(Page::new_with_offset(rows, position, total))
+                with_total: true,
+                ..
             }
-            PageParams::Cursor { after, limit } => {
-                let after = after.map(|anchor| anchor.id);
-                let EventWindow { mut rows, .. } =
-                    Self::fetch_window(connection, search, after, OffsetWindow::new(0, limit + 1))
-                        .await?;
-                let has_more = rows.len() as u64 > limit;
-                let next = if has_more {
-                    rows.truncate(limit as usize);
-                    rows.last().map(|row| CursorAnchor::new(row.id))
-                } else {
-                    None
-                };
-                Ok(Page::new_with_cursor(rows, limit, next))
-            }
+        );
+        if with_total && Self::counted_by_rollup(filter) {
+            let total = Self::rolled_up_total(connection, filter).await?;
+            let window = OffsetWindow::new_with_total(skip, take, total);
+            let (rows, total) = match window.from {
+                ScanFrom::Start => {
+                    let range = EventRange { window, ..range };
+                    let page = Self::fetch_window(connection, filter, range, IN_ORDER).await?;
+                    (page.rows, total)
+                }
+                // 从末尾数的位置取决于总数:两条语句之间有新事件落库或清理就会错位,所以在同一份快照里
+                // 重读总数再取。第一页走上面那支,不多花往返。
+                ScanFrom::End => {
+                    let mut snapshot = connection
+                        .begin_with(BEGIN_READ_SNAPSHOT)
+                        .await
+                        .map_err(internal)?;
+                    let total = Self::rolled_up_total(&mut snapshot, filter).await?;
+                    let range = EventRange {
+                        window: OffsetWindow::new_with_total(skip, take, total),
+                        ..range
+                    };
+                    let page = Self::fetch_window(&mut snapshot, filter, range, IN_ORDER).await?;
+                    (page.rows, total)
+                }
+            };
+            return Ok(Gathered {
+                rows,
+                total: Some(total),
+            });
         }
+        let mut gathered = Self::fetch_window(connection, filter, range, IN_ORDER).await?;
+        if with_total {
+            gathered.total = Some(match total_from_page(skip, take, gathered.rows.len()) {
+                Some(total) => total,
+                None => Self::counted_total(connection, filter, false).await?,
+            });
+        }
+        Ok(gathered)
     }
 
     /// 一次取回三种分组:按 (小时, 结果)、按类型、按 (结果, 失败原因)。
@@ -704,18 +753,42 @@ impl AuthEventRepo for PgAuthEventRepo {
         page: PageParams,
     ) -> Result<Page<AuthEventRow>, AppError> {
         let mut connection = self.pool.acquire().await.map_err(internal)?;
-        let gathering = Self::gathering(&mut connection, filter).await?;
-        let search = EventSearch { filter, gathering };
-        match gathering {
-            PageGathering::AllMatches => {
+        let gathered = if search_term(filter).is_none() {
+            Self::list_in_order(&mut connection, filter, &page).await?
+        } else {
+            let range = EventRange::new(&page);
+            let wanted = Wanted {
+                skip: range.window.skip,
+                take: range.window.take,
+                with_total: matches!(
+                    page,
+                    PageParams::Offset {
+                        with_total: true,
+                        ..
+                    }
+                ),
+            };
+            let mut events = FilteredEvents {
+                connection: &mut connection,
+                filter,
+                range,
+            };
+            if let Some(first_page) = look_first(&mut events, wanted).await? {
+                first_page
+            } else {
                 let mut transaction = connection
                     .begin_with(BEGIN_GATHERING)
                     .await
                     .map_err(internal)?;
-                Self::list_page(&mut transaction, search, page).await
+                let mut events = FilteredEvents {
+                    connection: &mut transaction,
+                    filter,
+                    range,
+                };
+                gather(&mut events, wanted).await?
             }
-            PageGathering::InOrder => Self::list_page(&mut connection, search, page).await,
-        }
+        };
+        Ok(into_page(&page, gathered))
     }
 
     #[tracing::instrument(name = "pg.auth_events.delete_older_than", skip_all)]
