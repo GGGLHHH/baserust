@@ -1,12 +1,13 @@
 //! Postgres 适配器共用的小件:连接池的建法([`connect_pool`])、核心类型 → sea-query 的映射、租户事务。只给组合根
 //! 和各模块 `adapters/pg_<m>_repo.rs` 这类适配器用,核心(`kernel` / 各模块的 model/service/端口)不碰 sea-query / sqlx。
 
+use std::ops::{Deref, DerefMut};
 use std::str::FromStr;
 use std::time::Duration;
 
 use sea_query::Order;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use sqlx::{AssertSqlSafe, Connection, PgPool, Postgres, Transaction};
+use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool, Postgres, Transaction};
 
 use crate::kernel::sort_order::SortOrder;
 use crate::kernel::tenant_id::TenantId;
@@ -84,7 +85,9 @@ pub async fn connect_pool(
     max_connections: u32,
     tuning: PoolTuning,
 ) -> Result<PgPool, sqlx::Error> {
-    let mut options = PgConnectOptions::from_str(url)?;
+    // 关掉 JIT:它要先编译再执行,只有跑几秒以上的分析查询才划算。这里最重的是后台统计,几万行的聚合编译要花几百毫秒、
+    // 执行只要几毫秒(监控历史 7 天:384 ms → 8 ms)。
+    let mut options = PgConnectOptions::from_str(url)?.options([("jit", "off")]);
     if let Some(limit) = tuning.statement_timeout {
         options = options.options([("statement_timeout", format!("{}ms", limit.as_millis()))]);
     }
@@ -151,6 +154,12 @@ pub async fn tenant_transaction(
     pool.begin_with(AssertSqlSafe(begin)).await
 }
 
+/// 计数 / LIMIT / OFFSET → PG bigint(超出范围饱和到 `i64::MAX`)。
+#[must_use]
+pub fn saturating_i64(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
 /// 核心排序方向 → sea-query 排序方向。
 #[must_use]
 pub fn order(sort_order: SortOrder) -> Order {
@@ -159,6 +168,56 @@ pub fn order(sort_order: SortOrder) -> Order {
         SortOrder::Desc => Order::Desc,
     }
 }
+
+/// [`tenant_read_transaction`] 开的只读事务。`&mut *transaction` 就是连接;没有 commit,用完丢掉。
+#[derive(Debug)]
+pub struct ReadTransaction(Transaction<'static, Postgres>);
+
+impl Deref for ReadTransaction {
+    type Target = PgConnection;
+
+    fn deref(&self) -> &PgConnection {
+        &self.0
+    }
+}
+
+impl DerefMut for ReadTransaction {
+    fn deref_mut(&mut self) -> &mut PgConnection {
+        &mut self.0
+    }
+}
+
+/// 开一个**只读**的租户事务。租户上下文同 [`tenant_transaction`];查完让它离开作用域就行,不 commit(类型上就没有):
+///
+/// ```ignore
+/// let mut transaction = pg::tenant_read_transaction(&self.pool, tenant).await?;
+/// let row = query.fetch_optional(&mut *transaction).await?;
+/// // 到这里就完了
+/// ```
+///
+/// - **少等一次往返**。COMMIT 要等数据库回话,而只读事务没有东西要提交。丢掉时 sqlx 只把 `ROLLBACK` 放进发送缓冲;连接
+///   归还连接池时本来就要 ping 一次、等到应答才放回去,`ROLLBACK` 搭这一趟车。请求不等它,而连接被下一个人借走时,
+///   事务一定已经结束、`app.tenant_id` 已经清掉 —— 查到一半被取消的也一样(`tests/rls_audit.rs` 有测试)。
+/// - **同一份快照**(repeatable read)。事务里的几条语句看到的是同一时刻的数据:先读总数、再按总数从末尾倒着翻,中间别人
+///   写入也不会错位。只读的事务不会因为并发写而失败,序列化冲突只发生在写的时候。
+/// - **写不进去**(read only)。误写当场报错,而不是悄悄跟着回滚掉。
+///
+/// 看监控的人要知道:`pg_stat_database.xact_rollback` 会跟着读请求涨,它不再是出错的信号。
+pub async fn tenant_read_transaction(
+    pool: &PgPool,
+    tenant: TenantId,
+) -> Result<ReadTransaction, sqlx::Error> {
+    let begin = format!(
+        "begin isolation level repeatable read read only; \
+         select set_config('app.tenant_id', '{}', true)",
+        tenant.as_uuid()
+    );
+    let transaction = pool.begin_with(AssertSqlSafe(begin)).await?;
+    Ok(ReadTransaction(transaction))
+}
+
+/// 只读、同一份快照([`tenant_read_transaction`] 的后两条),给不分租户的全局表用。
+pub const BEGIN_READ_SNAPSHOT: &str = "begin isolation level repeatable read read only";
 
 #[cfg(test)]
 mod tests {
