@@ -14,6 +14,7 @@ use async_trait::async_trait;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use super::index_event::{IndexEvent, SequencedIndexEvent};
 use super::model::{
     AccountCreated, AccountIndexRow, AccountUpdated, AdminUserIndexRow, IndexQuery,
     IndexQueryResult, IndexSort,
@@ -104,6 +105,96 @@ pub trait SearchIndexRepo: Send + Sync {
 
     /// idm `tenant.deleted`:该租户全部成员行 `removed=true`(水位落后于 `sequence` 的行)。
     async fn apply_tenant_deleted(&self, tenant: TenantId, sequence: i64) -> Result<(), AppError>;
+
+    /// 应用一条事件:按种类转到对应的 `apply_*`。
+    async fn apply(&self, event: &SequencedIndexEvent) -> Result<(), AppError> {
+        let sequence = event.sequence;
+        match &event.event {
+            IndexEvent::UserCreated {
+                user_id,
+                username,
+                email,
+                email_verified,
+                roles,
+                created_at,
+            } => {
+                let account = AccountCreated {
+                    user_id: *user_id,
+                    username,
+                    email: email.as_deref(),
+                    email_verified: *email_verified,
+                    roles,
+                    created_at: *created_at,
+                };
+                self.apply_user_created(account, sequence).await
+            }
+            IndexEvent::UserUpdated {
+                user_id,
+                username,
+                email,
+                email_verified,
+                updated_at,
+            } => {
+                let account = AccountUpdated {
+                    user_id: *user_id,
+                    username,
+                    email: email.as_deref(),
+                    email_verified: *email_verified,
+                    updated_at: *updated_at,
+                };
+                self.apply_user_updated(account, sequence).await
+            }
+            IndexEvent::RolesSet { user_id, roles } => {
+                self.apply_roles_set(*user_id, roles, sequence).await
+            }
+            IndexEvent::UserDeleted { user_id } => {
+                self.apply_user_deleted(*user_id, sequence).await
+            }
+            IndexEvent::ProfileUpdated {
+                user_id,
+                display_name,
+            } => {
+                self.apply_profile_updated(*user_id, display_name.as_deref(), sequence)
+                    .await
+            }
+            IndexEvent::MemberAdded {
+                tenant,
+                user_id,
+                status,
+                roles,
+                added_at,
+            } => {
+                self.apply_member_added(*tenant, *user_id, status, roles, *added_at, sequence)
+                    .await
+            }
+            IndexEvent::MemberUpdated {
+                tenant,
+                user_id,
+                status,
+            } => {
+                self.apply_member_updated(*tenant, *user_id, status, sequence)
+                    .await
+            }
+            IndexEvent::MemberRolesSet {
+                tenant,
+                user_id,
+                roles,
+            } => {
+                self.apply_member_roles_set(*tenant, *user_id, roles, sequence)
+                    .await
+            }
+            IndexEvent::MemberRemoved { tenant, user_id } => {
+                self.apply_member_removed(*tenant, *user_id, sequence).await
+            }
+            IndexEvent::TenantDeleted { tenant } => {
+                self.apply_tenant_deleted(*tenant, sequence).await
+            }
+        }
+    }
+
+    /// 一批事件按给定的先后应用,结果和逐条 [`Self::apply`] 一样:守卫逐行判,同一账号的事件照原来的先后生效。
+    /// **要么全部生效、要么一条不生效**:出错后投影器退回逐条,由它决定哪一条重试、哪一条跳过。空批什么也不做。
+    async fn apply_batch(&self, events: &[SequencedIndexEvent]) -> Result<(), AppError>;
 
     /// 重建 bin 用:**无守卫**全量覆写账号目录的一批行(回填的一页),要么全写进去、要么一行不写。空批什么也不做。
     /// 同一个 user_id 在一批里只许出现一次。

@@ -1865,21 +1865,43 @@ async fn exclude_platform_roles_hides_holders(
 }
 
 // ── 入口 1:内存(零 DB,默认 cargo test 就编译+跑)──
-/// 随机事件序列(同一账号连着几条、重投、乱序、整个组织删除):应用完的两张表和标准答案(内存仓储逐条应用)逐行一致。
+/// 随机事件序列(同一账号连着几条、重投、乱序、整个组织删除):逐条应用、随机切成几批应用、全部放进一批应用,两张表都和标准答案
+/// (内存仓储逐条应用)逐行一致。
 async fn random_events_converge(repo: &dyn SearchIndexRepo, reader: &dyn SearchIndexRepo) {
+    repo.apply_batch(&[]).await.unwrap();
     for seed in 1..=6 {
-        let mut random = Random::new(seed);
-        let world = World::new(8, 3);
-        let steps = world.random_steps(&mut random, 250);
-        for step in &steps {
-            step.apply(repo).await.unwrap();
+        for split in [Split::OneByOne, Split::Random, Split::AllAtOnce] {
+            let mut random = Random::new(seed);
+            let world = World::new(8, 3);
+            let events = world.random_events(&mut random, 250);
+            let mut rest = events.as_slice();
+            while !rest.is_empty() {
+                let batch;
+                (batch, rest) = match split {
+                    Split::OneByOne => rest.split_at(1),
+                    Split::Random => rest.split_at((random.below(40) + 1).min(rest.len())),
+                    Split::AllAtOnce => rest.split_at(rest.len()),
+                };
+                match (split, batch) {
+                    (Split::OneByOne, [event]) => repo.apply(event).await.unwrap(),
+                    _ => repo.apply_batch(batch).await.unwrap(),
+                }
+            }
+            assert_eq!(
+                world.rows(reader).await,
+                world.expected(&events).await,
+                "seed={seed} {split:?}"
+            );
         }
-        assert_eq!(
-            world.rows(reader).await,
-            world.expected(&steps).await,
-            "seed={seed}"
-        );
     }
+}
+
+/// 一串事件怎么交给仓储。
+#[derive(Clone, Copy, Debug)]
+enum Split {
+    OneByOne,
+    Random,
+    AllAtOnce,
 }
 
 #[tokio::test]
@@ -1957,7 +1979,10 @@ mod pg {
         profile_update_refreshes_all_tenant_rows, random_events_converge, search_index_contract,
         search_index_query_contract,
     };
-    use baserust::features::search::PgSearchIndexRepo;
+    use crate::index_events::World;
+    use baserust::features::search::{
+        IndexEvent, PgSearchIndexRepo, SearchIndexRepo, SequencedIndexEvent,
+    };
     use sqlx::PgPool;
     use std::env;
     use uuid::Uuid;
@@ -2003,6 +2028,34 @@ mod pg {
             &PgSearchIndexRepo::new(runtime),
         )
         .await;
+    }
+
+    /// 一批里有一条写不进去(PG 的 text 不收 NUL)→ 报错,**整批一条都不生效**:投影器据此退回逐条。
+    #[tokio::test]
+    async fn pg_failed_batch_changes_nothing() {
+        let (system, _) = connect().await;
+        let repo = PgSearchIndexRepo::new(system);
+        let world = World::new(3, 1);
+        let display_name = |user_id: Uuid, display_name: &str| SequencedIndexEvent {
+            sequence: 1,
+            event: IndexEvent::ProfileUpdated {
+                user_id,
+                display_name: Some(display_name.to_owned()),
+            },
+        };
+        let events = [
+            display_name(world.users[0], "写得进去"),
+            // 同一账号的第二条在后一条语句里,失败时前一条语句已经执行过
+            display_name(world.users[1], "写得进去"),
+            display_name(world.users[1], "写不\0进去"),
+            display_name(world.users[2], "写得进去"),
+        ];
+        assert!(repo.apply_batch(&events).await.is_err());
+        assert_eq!(world.rows(&repo).await, world.expected(&[]).await);
+        // 去掉那一条就能写
+        let good = [events[0].clone(), events[1].clone(), events[3].clone()];
+        repo.apply_batch(&good).await.unwrap();
+        assert_eq!(world.rows(&repo).await, world.expected(&good).await);
     }
 
     #[tokio::test]
@@ -2098,7 +2151,6 @@ mod pg {
         let repo = PgSearchIndexRepo::new(system.clone());
         let tenant = super::fresh_tenant();
         let user_id = Uuid::now_v7();
-        use baserust::features::search::SearchIndexRepo;
         repo.apply_member_added(tenant, user_id, "active", &[], super::joined_at(), 1)
             .await
             .unwrap();

@@ -352,8 +352,11 @@ async fn memory_satisfies_rebuild_contract() {
 
 #[cfg(feature = "pg-conformance")]
 mod pg {
-    use super::{rebuild_contract, stale_account};
-    use baserust::features::search::{PgSearchIndexRepo, SearchIndexRepo};
+    use super::{rebuild_contract, stale_account, stale_member};
+    use crate::index_events::{Random, World};
+    use baserust::features::search::{
+        AccountIndexRow, AdminUserIndexRow, PgSearchIndexRepo, SearchIndexRepo,
+    };
     use sqlx::PgPool;
     use std::env;
     use std::time::Duration;
@@ -369,8 +372,42 @@ mod pg {
             .unwrap_or_else(|error| panic!("连 {user} 失败(先 `just db-ensure-roles`): {error}"))
     }
 
-    /// 投影器一个事务里锁很多行,可能和回填的一页互相等。PG 约 1 秒后挑一个报 40P01;被挑中的是回填时它自己重来,
-    /// 不能让整个回填失败(部署脚本在等它)。
+    /// 投影器的一批和回填的一页同时写同一批账号:轮流来,谁都不会因为互相等锁而被放弃。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_batches_and_rebuild_take_turns() {
+        const ROUNDS: i64 = 30;
+        let system = connect("SEARCH_SYSTEM_DATABASE_URL", "search_system").await;
+        let world = World::new(50, 2);
+        let accounts: Vec<AccountIndexRow> =
+            world.users.iter().copied().map(stale_account).collect();
+        let members: Vec<AdminUserIndexRow> = world
+            .tenants
+            .iter()
+            .flat_map(|tenant| world.users.iter().map(|user| stale_member(*tenant, *user)))
+            .collect();
+        let mut events = world.random_events(&mut Random::new(11), 128);
+        let projector = PgSearchIndexRepo::new(system.clone());
+        let project = async {
+            for _ in 0..ROUNDS {
+                // 编号一轮比一轮大,盖过回填写的水位:每一轮都真的要改这些行
+                for event in &mut events {
+                    event.sequence += 10_000_000;
+                }
+                projector.apply_batch(&events).await.expect("投影器的一批");
+            }
+        };
+        let repo = PgSearchIndexRepo::new(system.clone());
+        let rebuild = async {
+            for _ in 0..ROUNDS {
+                repo.rebuild_accounts(&accounts).await.expect("回填账号");
+                repo.rebuild_members(&members).await.expect("回填成员");
+            }
+        };
+        tokio::join!(project, rebuild);
+    }
+
+    /// 不排队的写入(没有积压时一条一条写的投影器、升级期间旧版本的投影器)可能和回填的一页互相等。PG 约 1 秒后挑一个报
+    /// 40P01;被挑中的是回填时它自己重来,不能让整个回填失败(部署脚本在等它)。
     #[tokio::test]
     async fn pg_rebuild_survives_a_deadlock() {
         let system = connect("SEARCH_SYSTEM_DATABASE_URL", "search_system").await;

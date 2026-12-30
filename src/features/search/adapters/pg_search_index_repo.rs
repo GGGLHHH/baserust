@@ -1,11 +1,10 @@
 //! search 仓储端口的 **Postgres 适配器**。两张表:账号目录 `account_index`(全局)、租户成员索引
 //! `admin_user_index`(主键 `(tenant_id, user_id)`,FORCE RLS)。
 //!
-//! - 每个 `apply_*` = 守卫 upsert(`ON CONFLICT ... WHERE`):冲突行只有落后于新 `seq` 才更新。账号事件在
-//!   **一个事务**里先写账号目录、再 `update` 该用户在所有租户里的成员行(各行各自的水位守卫);成员事件
-//!   `insert … select … from account_index`(新行的账号列从账号目录抄)。
-//! - **写侧必须用 search 的 system 池**(BYPASSRLS,投影器 / rebuild):账号事件要改所有租户的行,运行时账号
-//!   受 RLS 约束改不到别的租户。成员事件和读方法照样在租户事务里跑(`infra::pg::tenant_transaction`,SQL 也写
+//! - 每个 `apply_*` = 守卫 upsert(`ON CONFLICT ... WHERE`):冲突行只有落后于新 `seq` 才更新。一条和一批
+//!   (`apply_batch`)用同一套多行 SQL,连同回填的都在 `pg_search_index_batch`。
+//! - **写侧必须用 search 的 system 池**(BYPASSRLS,投影器 / rebuild):账号事件要改所有租户的行,一批事件也会跨租户,
+//!   运行时账号受 RLS 约束改不到别的租户。读方法在只读的租户事务里跑(`infra::pg::tenant_read_transaction`,SQL 也写
 //!   `tenant_id = $1`),RLS 是第二道防线。
 //! - `query`(某租户成员列表)/ `query_accounts`(平台账号列表,账号目录)动态 filter / 排序 / 分页走 sea-query,
 //!   两表共用一套构造(`run_query`);其余是固定 SQL。
@@ -19,11 +18,14 @@ use sea_query::{
     NullOrdering, Order, PostgresQueryBuilder, Query, SelectStatement, Value,
 };
 use sqlx::postgres::PgRow;
-use sqlx::{AssertSqlSafe, Connection, FromRow, PgConnection, PgPool, Postgres, Row, Transaction};
+use sqlx::{AssertSqlSafe, Connection, FromRow, PgConnection, PgPool, Row};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::pg_search_index_batch;
+use super::pg_search_index_batch::{
+    self as batch, MemberChange, MemberColumns, ProfileUpdated, RolesSet, Sequenced, Statement,
+};
+use crate::features::search::index_event::SequencedIndexEvent;
 use crate::features::search::model::{
     AccountCreated, AccountIndexRow, AccountUpdated, AdminUserIndexRow, IndexQuery,
     IndexQueryResult, IndexSort,
@@ -51,17 +53,16 @@ impl PgSearchIndexRepo {
         Self { pool }
     }
 
-    async fn begin_transaction(&self) -> Result<Transaction<'static, Postgres>, AppError> {
-        self.pool.begin().await.map_err(internal)
+    async fn execute(&self, statement: Statement) -> Result<(), AppError> {
+        batch::execute(&self.pool, statement).await
     }
 
-    async fn tenant_transaction(
+    async fn change_member(
         &self,
-        tenant: TenantId,
-    ) -> Result<Transaction<'static, Postgres>, AppError> {
-        pg::tenant_transaction(&self.pool, tenant)
-            .await
-            .map_err(internal)
+        change: MemberChange,
+        entry: Sequenced<MemberColumns<'_>>,
+    ) -> Result<(), AppError> {
+        self.execute(batch::member_changed(change, &[entry])).await
     }
 }
 
@@ -942,111 +943,6 @@ const ACCOUNT_COLUMNS: &str = "user_id, username, email, email_verified, display
 const MEMBER_COLUMNS: &str = "tenant_id, user_id, username, email, email_verified, display_name, \
      created_at, deleted, idm_seq, profile_seq, roles, status, added_at, removed, member_seq";
 
-/// 成员行时间戳(各 SQL 共用)。
-const NOW_UTC: &str = "(now() at time zone 'utc')";
-
-// ── 账号目录(account_index):守卫 upsert,同多租户之前的 admin_user_index ──
-
-/// `user.created`:idm 列一次填全(含 `deleted=false` 基线;账号更新时间 = 建号时刻)+ `idm_seq`。
-const ACCOUNT_USER_CREATED_SQL: &str = "insert into account_index \
-     (user_id, username, email, email_verified, roles, created_at, account_updated_at, deleted, idm_seq) \
-     values ($1, $2, $3, $4, $5, $6, $6, false, $7) \
-     on conflict (user_id) do update set \
-       username = excluded.username, \
-       email = excluded.email, \
-       email_verified = excluded.email_verified, \
-       roles = excluded.roles, \
-       created_at = excluded.created_at, \
-       account_updated_at = excluded.account_updated_at, \
-       deleted = false, \
-       idm_seq = excluded.idm_seq, \
-       updated_at = (now() at time zone 'utc') \
-     where account_index.idm_seq is null or account_index.idm_seq < excluded.idm_seq";
-
-/// `user.updated`:只动 username/email/email_verified/account_updated_at + `idm_seq`
-/// (**不碰** roles/created_at/deleted)。
-const ACCOUNT_USER_UPDATED_SQL: &str = "insert into account_index \
-     (user_id, username, email, email_verified, idm_seq, account_updated_at) \
-     values ($1, $2, $3, $4, $5, $6) \
-     on conflict (user_id) do update set \
-       username = excluded.username, email = excluded.email, \
-       email_verified = excluded.email_verified, idm_seq = excluded.idm_seq, \
-       account_updated_at = excluded.account_updated_at, \
-       updated_at = (now() at time zone 'utc') \
-     where account_index.idm_seq is null or account_index.idm_seq < excluded.idm_seq";
-
-/// `user.roles_set`(平台角色):只动 roles + `idm_seq`。
-const ACCOUNT_ROLES_SET_SQL: &str = "insert into account_index (user_id, roles, idm_seq) \
-     values ($1, $2, $3) \
-     on conflict (user_id) do update set \
-       roles = excluded.roles, idm_seq = excluded.idm_seq, \
-       updated_at = (now() at time zone 'utc') \
-     where account_index.idm_seq is null or account_index.idm_seq < excluded.idm_seq";
-
-/// `user.deleted`:只动 `deleted=true` + `idm_seq`。
-const ACCOUNT_USER_DELETED_SQL: &str = "insert into account_index (user_id, deleted, idm_seq) \
-     values ($1, true, $2) \
-     on conflict (user_id) do update set \
-       deleted = true, idm_seq = excluded.idm_seq, \
-       updated_at = (now() at time zone 'utc') \
-     where account_index.idm_seq is null or account_index.idm_seq < excluded.idm_seq";
-
-/// `profile.updated`:只动 display_name + `profile_seq`(独立水位,和 idm 列不相交)。
-const ACCOUNT_PROFILE_UPDATED_SQL: &str = "insert into account_index (user_id, display_name, profile_seq) \
-     values ($1, $2, $3) \
-     on conflict (user_id) do update set \
-       display_name = excluded.display_name, profile_seq = excluded.profile_seq, \
-       updated_at = (now() at time zone 'utc') \
-     where account_index.profile_seq is null or account_index.profile_seq < excluded.profile_seq";
-
-// ── 账号事件同步到该用户的**全部**成员行(每行各自的水位守卫;只有已存在的行,不建新行)──
-
-const MEMBERS_USER_CREATED_SQL: &str = "update admin_user_index set \
-       username = $2, email = $3, email_verified = $4, created_at = $5, deleted = false, \
-       idm_seq = $6, updated_at = (now() at time zone 'utc') \
-     where user_id = $1 and (idm_seq is null or idm_seq < $6)";
-
-const MEMBERS_USER_UPDATED_SQL: &str = "update admin_user_index set \
-       username = $2, email = $3, email_verified = $4, \
-       idm_seq = $5, updated_at = (now() at time zone 'utc') \
-     where user_id = $1 and (idm_seq is null or idm_seq < $5)";
-
-const MEMBERS_USER_DELETED_SQL: &str = "update admin_user_index set \
-       deleted = true, idm_seq = $2, updated_at = (now() at time zone 'utc') \
-     where user_id = $1 and (idm_seq is null or idm_seq < $2)";
-
-const MEMBERS_PROFILE_UPDATED_SQL: &str = "update admin_user_index set \
-       display_name = $2, profile_seq = $3, updated_at = (now() at time zone 'utc') \
-     where user_id = $1 and (profile_seq is null or profile_seq < $3)";
-
-// ── 成员事件:没有行就新建(账号列从账号目录抄),有行就按 member_seq 守卫只改本事件的列 ──
-// `from (select 1) one left join account_index`:账号目录还没有这个账号时也照样插一行(账号列留空)。
-
-/// 新成员行的账号列(从账号目录抄),拼在各成员 SQL 的 select 里。参数 $1 = tenant_id、$2 = user_id。
-const MEMBER_INSERT_HEAD: &str = "insert into admin_user_index \
-     (tenant_id, user_id, username, email, email_verified, display_name, created_at, deleted, \
-      idm_seq, profile_seq, status, roles, added_at, removed, member_seq) \
-     select $1, $2, a.username, a.email, coalesce(a.email_verified, false), a.display_name, \
-      a.created_at, coalesce(a.deleted, false), a.idm_seq, a.profile_seq, ";
-const MEMBER_INSERT_TAIL: &str = " from (select 1) one left join account_index a on a.user_id = $2 \
-     on conflict (tenant_id, user_id) do update set ";
-const MEMBER_GUARD: &str = " where admin_user_index.member_seq is null \
-     or admin_user_index.member_seq < excluded.member_seq";
-
-/// 拼一条成员事件 SQL:`values` = status, roles, added_at, removed, member_seq 五列的取值表达式;`set` = 冲突时
-/// 只改的那几列(本事件拥有的列)。
-fn member_sql(values: &str, set: &str) -> String {
-    format!(
-        "{MEMBER_INSERT_HEAD}{values}{MEMBER_INSERT_TAIL}{set}, \
-         member_seq = excluded.member_seq, updated_at = {NOW_UTC}{MEMBER_GUARD}"
-    )
-}
-
-/// `tenant.deleted`:该租户全部成员行标记移出(水位落后的行)。
-const TENANT_DELETED_SQL: &str = "update admin_user_index set \
-       removed = true, member_seq = $2, updated_at = (now() at time zone 'utc') \
-     where tenant_id = $1 and (member_seq is null or member_seq < $2)";
-
 #[async_trait]
 impl SearchIndexRepo for PgSearchIndexRepo {
     #[tracing::instrument(name = "pg.search_index.apply_user_created", skip_all)]
@@ -1055,37 +951,11 @@ impl SearchIndexRepo for PgSearchIndexRepo {
         account: AccountCreated<'_>,
         sequence: i64,
     ) -> Result<(), AppError> {
-        let AccountCreated {
-            user_id,
-            username,
-            email,
-            email_verified,
-            roles,
-            created_at,
-        } = account;
-        let mut transaction = self.begin_transaction().await?;
-        sqlx::query(ACCOUNT_USER_CREATED_SQL)
-            .bind(user_id)
-            .bind(username)
-            .bind(email)
-            .bind(email_verified)
-            .bind(roles)
-            .bind(created_at)
-            .bind(sequence)
-            .execute(&mut *transaction)
-            .await
-            .map_err(internal)?;
-        sqlx::query(MEMBERS_USER_CREATED_SQL)
-            .bind(user_id)
-            .bind(username)
-            .bind(email)
-            .bind(email_verified)
-            .bind(created_at)
-            .bind(sequence)
-            .execute(&mut *transaction)
-            .await
-            .map_err(internal)?;
-        transaction.commit().await.map_err(internal)
+        self.execute(batch::user_created(&[Sequenced {
+            sequence,
+            value: account,
+        }]))
+        .await
     }
 
     #[tracing::instrument(name = "pg.search_index.apply_user_updated", skip_all)]
@@ -1094,35 +964,11 @@ impl SearchIndexRepo for PgSearchIndexRepo {
         account: AccountUpdated<'_>,
         sequence: i64,
     ) -> Result<(), AppError> {
-        let AccountUpdated {
-            user_id,
-            username,
-            email,
-            email_verified,
-            updated_at,
-        } = account;
-        let mut transaction = self.begin_transaction().await?;
-        // 账号更新时间只在账号目录(成员行不存它),两条 SQL 的参数个数不同,分开绑。
-        sqlx::query(ACCOUNT_USER_UPDATED_SQL)
-            .bind(user_id)
-            .bind(username)
-            .bind(email)
-            .bind(email_verified)
-            .bind(sequence)
-            .bind(updated_at)
-            .execute(&mut *transaction)
-            .await
-            .map_err(internal)?;
-        sqlx::query(MEMBERS_USER_UPDATED_SQL)
-            .bind(user_id)
-            .bind(username)
-            .bind(email)
-            .bind(email_verified)
-            .bind(sequence)
-            .execute(&mut *transaction)
-            .await
-            .map_err(internal)?;
-        transaction.commit().await.map_err(internal)
+        self.execute(batch::user_updated(&[Sequenced {
+            sequence,
+            value: account,
+        }]))
+        .await
     }
 
     #[tracing::instrument(name = "pg.search_index.apply_roles_set", skip_all)]
@@ -1132,29 +978,18 @@ impl SearchIndexRepo for PgSearchIndexRepo {
         roles: &[String],
         sequence: i64,
     ) -> Result<(), AppError> {
-        // 平台角色只在账号目录;成员行的 roles 是租户角色,不动。
-        sqlx::query(ACCOUNT_ROLES_SET_SQL)
-            .bind(user_id)
-            .bind(roles)
-            .bind(sequence)
-            .execute(&self.pool)
+        let value = RolesSet { user_id, roles };
+        self.execute(batch::roles_set(&[Sequenced { sequence, value }]))
             .await
-            .map_err(internal)?;
-        Ok(())
     }
 
     #[tracing::instrument(name = "pg.search_index.apply_user_deleted", skip_all)]
     async fn apply_user_deleted(&self, user_id: Uuid, sequence: i64) -> Result<(), AppError> {
-        let mut transaction = self.begin_transaction().await?;
-        for sql in [ACCOUNT_USER_DELETED_SQL, MEMBERS_USER_DELETED_SQL] {
-            sqlx::query(sql)
-                .bind(user_id)
-                .bind(sequence)
-                .execute(&mut *transaction)
-                .await
-                .map_err(internal)?;
-        }
-        transaction.commit().await.map_err(internal)
+        self.execute(batch::user_deleted(&[Sequenced {
+            sequence,
+            value: user_id,
+        }]))
+        .await
     }
 
     #[tracing::instrument(name = "pg.search_index.apply_profile_updated", skip_all)]
@@ -1164,17 +999,12 @@ impl SearchIndexRepo for PgSearchIndexRepo {
         display_name: Option<&str>,
         sequence: i64,
     ) -> Result<(), AppError> {
-        let mut transaction = self.begin_transaction().await?;
-        for sql in [ACCOUNT_PROFILE_UPDATED_SQL, MEMBERS_PROFILE_UPDATED_SQL] {
-            sqlx::query(sql)
-                .bind(user_id)
-                .bind(display_name)
-                .bind(sequence)
-                .execute(&mut *transaction)
-                .await
-                .map_err(internal)?;
-        }
-        transaction.commit().await.map_err(internal)
+        let value = ProfileUpdated {
+            user_id,
+            display_name,
+        };
+        self.execute(batch::profile_updated(&[Sequenced { sequence, value }]))
+            .await
     }
 
     #[tracing::instrument(name = "pg.search_index.apply_member_added", skip_all)]
@@ -1187,23 +1017,14 @@ impl SearchIndexRepo for PgSearchIndexRepo {
         added_at: OffsetDateTime,
         sequence: i64,
     ) -> Result<(), AppError> {
-        let sql = member_sql(
-            "$3, $4, $5, false, $6",
-            "status = excluded.status, roles = excluded.roles, added_at = excluded.added_at, \
-             removed = false",
-        );
-        let mut transaction = self.tenant_transaction(tenant).await?;
-        sqlx::query(AssertSqlSafe(sql))
-            .bind(tenant.as_uuid())
-            .bind(user_id)
-            .bind(status)
-            .bind(roles)
-            .bind(added_at)
-            .bind(sequence)
-            .execute(&mut *transaction)
+        let value = MemberColumns {
+            status: Some(status),
+            roles,
+            added_at: Some(added_at),
+            ..MemberColumns::new(tenant, user_id)
+        };
+        self.change_member(MemberChange::Added, Sequenced { sequence, value })
             .await
-            .map_err(internal)?;
-        transaction.commit().await.map_err(internal)
     }
 
     #[tracing::instrument(name = "pg.search_index.apply_member_updated", skip_all)]
@@ -1214,17 +1035,12 @@ impl SearchIndexRepo for PgSearchIndexRepo {
         status: &str,
         sequence: i64,
     ) -> Result<(), AppError> {
-        let sql = member_sql("$3, '{}', null, false, $4", "status = excluded.status");
-        let mut transaction = self.tenant_transaction(tenant).await?;
-        sqlx::query(AssertSqlSafe(sql))
-            .bind(tenant.as_uuid())
-            .bind(user_id)
-            .bind(status)
-            .bind(sequence)
-            .execute(&mut *transaction)
+        let value = MemberColumns {
+            status: Some(status),
+            ..MemberColumns::new(tenant, user_id)
+        };
+        self.change_member(MemberChange::Updated, Sequenced { sequence, value })
             .await
-            .map_err(internal)?;
-        transaction.commit().await.map_err(internal)
     }
 
     #[tracing::instrument(name = "pg.search_index.apply_member_roles_set", skip_all)]
@@ -1235,17 +1051,12 @@ impl SearchIndexRepo for PgSearchIndexRepo {
         roles: &[String],
         sequence: i64,
     ) -> Result<(), AppError> {
-        let sql = member_sql("null, $3, null, false, $4", "roles = excluded.roles");
-        let mut transaction = self.tenant_transaction(tenant).await?;
-        sqlx::query(AssertSqlSafe(sql))
-            .bind(tenant.as_uuid())
-            .bind(user_id)
-            .bind(roles)
-            .bind(sequence)
-            .execute(&mut *transaction)
+        let value = MemberColumns {
+            roles,
+            ..MemberColumns::new(tenant, user_id)
+        };
+        self.change_member(MemberChange::RolesSet, Sequenced { sequence, value })
             .await
-            .map_err(internal)?;
-        transaction.commit().await.map_err(internal)
     }
 
     #[tracing::instrument(name = "pg.search_index.apply_member_removed", skip_all)]
@@ -1255,39 +1066,37 @@ impl SearchIndexRepo for PgSearchIndexRepo {
         user_id: Uuid,
         sequence: i64,
     ) -> Result<(), AppError> {
-        let sql = member_sql("null, '{}', null, true, $3", "removed = true");
-        let mut transaction = self.tenant_transaction(tenant).await?;
-        sqlx::query(AssertSqlSafe(sql))
-            .bind(tenant.as_uuid())
-            .bind(user_id)
-            .bind(sequence)
-            .execute(&mut *transaction)
+        let value = MemberColumns {
+            removed: true,
+            ..MemberColumns::new(tenant, user_id)
+        };
+        self.change_member(MemberChange::Removed, Sequenced { sequence, value })
             .await
-            .map_err(internal)?;
-        transaction.commit().await.map_err(internal)
     }
 
     #[tracing::instrument(name = "pg.search_index.apply_tenant_deleted", skip_all)]
     async fn apply_tenant_deleted(&self, tenant: TenantId, sequence: i64) -> Result<(), AppError> {
-        let mut transaction = self.tenant_transaction(tenant).await?;
-        sqlx::query(TENANT_DELETED_SQL)
-            .bind(tenant.as_uuid())
-            .bind(sequence)
-            .execute(&mut *transaction)
-            .await
-            .map_err(internal)?;
-        transaction.commit().await.map_err(internal)
+        self.execute(batch::tenant_deleted(&[Sequenced {
+            sequence,
+            value: tenant,
+        }]))
+        .await
+    }
+
+    #[tracing::instrument(name = "pg.search_index.apply_batch", skip_all)]
+    async fn apply_batch(&self, events: &[SequencedIndexEvent]) -> Result<(), AppError> {
+        batch::apply(&self.pool, events).await
     }
 
     // span 名沿用多租户之前的 `rebuild_upsert`(账号目录就是原表;历史按 span 名存,改名会断开)。
     #[tracing::instrument(name = "pg.search_index.rebuild_upsert", skip_all)]
     async fn rebuild_accounts(&self, rows: &[AccountIndexRow]) -> Result<(), AppError> {
-        pg_search_index_batch::rebuild_accounts(&self.pool, rows).await
+        batch::rebuild_accounts(&self.pool, rows).await
     }
 
     #[tracing::instrument(name = "pg.search_index.rebuild_member", skip_all)]
     async fn rebuild_members(&self, rows: &[AdminUserIndexRow]) -> Result<(), AppError> {
-        pg_search_index_batch::rebuild_members(&self.pool, rows).await
+        batch::rebuild_members(&self.pool, rows).await
     }
 
     // span 名沿用原来的 `get`(同上)。

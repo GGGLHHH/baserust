@@ -14,6 +14,7 @@ use async_trait::async_trait;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::features::search::index_event::SequencedIndexEvent;
 use crate::features::search::model::{
     AccountCreated, AccountIndexRow, AccountUpdated, AdminUserIndexRow, IndexQuery,
     IndexQueryResult, IndexSort,
@@ -346,6 +347,14 @@ impl SearchIndexRepo for InMemorySearchIndexRepo {
                 row.removed = true;
                 row.member_sequence = Some(sequence);
             }
+        }
+        Ok(())
+    }
+
+    /// 内存里的写不会失败,逐条应用就满足「要么全部生效、要么一条不生效」。
+    async fn apply_batch(&self, events: &[SequencedIndexEvent]) -> Result<(), AppError> {
+        for event in events {
+            self.apply(event).await?;
         }
         Ok(())
     }

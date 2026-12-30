@@ -24,7 +24,7 @@ use baserust::features::auth_audit::{
 use baserust::features::search::projector::Projector;
 use baserust::features::search::{
     AccountCreated, AccountIndexRow, AccountUpdated, AdminUserIndexRow, InMemorySearchIndexRepo,
-    IndexQuery, IndexQueryResult, IndexSort, SearchIndexRepo,
+    IndexEvent, IndexQuery, IndexQueryResult, IndexSort, SearchIndexRepo, SequencedIndexEvent,
 };
 use baserust::infra::jet_stream_publisher::{DurableConsumer, JetStreamPublisher};
 use baserust::infra::outbox::OutboundEvent;
@@ -41,7 +41,7 @@ use tokio::task::JoinHandle;
 use tokio::time as tokio_time;
 use uuid::Uuid;
 
-use crate::index_events::{Change, Random, Step, World};
+use crate::index_events::{Random, World, wire};
 
 const SEARCH_SUBJECTS: [&str; 3] = ["events.idm.user.>", "events.idm.tenant.>", "events.app.>"];
 const AUTH_SUBJECTS: [&str; 1] = ["events.idm.auth.>"];
@@ -113,9 +113,10 @@ impl Delivery {
         .await;
     }
 
-    async fn publish_step(&self, step: &Step) {
-        let (schema, event_type, data) = step.wire();
-        self.publish(schema, event_type, step.sequence, &data).await;
+    async fn publish_event(&self, event: &SequencedIndexEvent) {
+        let wire = wire(&event.event);
+        self.publish(wire.schema, wire.event_type, event.sequence, &wire.data)
+            .await;
     }
 
     fn consumer<'settings>(&'settings self, url: &'settings str) -> DurableConsumer<'settings> {
@@ -345,6 +346,21 @@ impl SearchIndexRepo for FlakyIndex {
         self.inner.apply_tenant_deleted(tenant, sequence).await
     }
 
+    /// 一批里有一条该失败 → 整批都不写(不扣次数,留给逐条重来时失败)。
+    async fn apply_batch(&self, events: &[SequencedIndexEvent]) -> Result<(), AppError> {
+        let failures = self.failures.lock().unwrap().clone();
+        if events
+            .iter()
+            .any(|event| failures.get(&event.sequence).is_some_and(|left| *left > 0))
+        {
+            return Err(AppError::Internal(anyhow::anyhow!("库暂时不可用")));
+        }
+        for event in events {
+            self.apply(event).await?;
+        }
+        Ok(())
+    }
+
     async fn rebuild_accounts(&self, rows: &[AccountIndexRow]) -> Result<(), AppError> {
         self.inner.rebuild_accounts(rows).await
     }
@@ -398,9 +414,9 @@ async fn a_backlog_ends_up_like_one_by_one() {
     for (seed, count) in [(11, 1), (12, 2), (13, 200), (14, 731)] {
         let delivery = Delivery::new("backlog", &SEARCH_SUBJECTS).await;
         let world = World::new(12, 3);
-        let steps = world.random_steps(&mut Random::new(seed), count);
-        for step in &steps {
-            delivery.publish_step(step).await;
+        let events = world.random_events(&mut Random::new(seed), count);
+        for event in &events {
+            delivery.publish_event(event).await;
         }
         let repo = Arc::new(InMemorySearchIndexRepo::new());
         let running = delivery.start_search(repo.clone()).await;
@@ -408,7 +424,7 @@ async fn a_backlog_ends_up_like_one_by_one() {
         delivery.finish(running).await;
         assert_eq!(
             world.rows(repo.as_ref()).await,
-            world.expected(&steps).await,
+            world.expected(&events).await,
             "seed={seed} count={count}"
         );
     }
@@ -422,15 +438,15 @@ async fn a_single_event_is_not_held_back() {
     let repo = Arc::new(InMemorySearchIndexRepo::new());
     let running = delivery.start_search(repo.clone()).await;
     for nth in 1..=3 {
-        let step = Step {
+        let event = SequencedIndexEvent {
             sequence: nth,
-            change: Change::ProfileUpdated {
+            event: IndexEvent::ProfileUpdated {
                 user_id: world.users[0],
                 display_name: Some(format!("第 {nth} 版")),
             },
         };
         let published = Instant::now();
-        delivery.publish_step(&step).await;
+        delivery.publish_event(&event).await;
         while repo
             .get_account(world.users[0])
             .await
@@ -455,7 +471,7 @@ async fn a_transient_failure_is_retried_in_place() {
     let world = World::new(2, 1);
     let [first_user, second_user] = [world.users[0], world.users[1]];
     let base = fresh_sequence();
-    let created = |user_id: Uuid, name: &str| Change::UserCreated {
+    let created = |user_id: Uuid, name: &str| IndexEvent::UserCreated {
         user_id,
         username: name.to_owned(),
         email: None,
@@ -467,28 +483,28 @@ async fn a_transient_failure_is_retried_in_place() {
         created(first_user, "first"),
         created(second_user, "second"),
         // 这一条先失败两次;它带来的邮箱只有它有,被越过就永远丢了。
-        Change::UserUpdated {
+        IndexEvent::UserUpdated {
             user_id: first_user,
             username: "first".to_owned(),
             email: Some("first@example.com".to_owned()),
             email_verified: true,
             updated_at: OffsetDateTime::UNIX_EPOCH,
         },
-        Change::RolesSet {
+        IndexEvent::RolesSet {
             user_id: first_user,
             roles: vec!["platform_admin".to_owned()],
         },
-        Change::ProfileUpdated {
+        IndexEvent::ProfileUpdated {
             user_id: second_user,
             display_name: Some("Second".to_owned()),
         },
     ];
-    let steps: Vec<Step> = (base..)
+    let events: Vec<SequencedIndexEvent> = (base..)
         .zip(changes)
-        .map(|(sequence, change)| Step { sequence, change })
+        .map(|(sequence, event)| SequencedIndexEvent { sequence, event })
         .collect();
-    for step in &steps {
-        delivery.publish_step(step).await;
+    for event in &events {
+        delivery.publish_event(event).await;
     }
     let repo = Arc::new(FlakyIndex::failing(base + 2, 2));
     let running = delivery.start_search(repo.clone()).await;
@@ -507,7 +523,7 @@ async fn a_transient_failure_is_retried_in_place() {
     );
     assert_eq!(
         world.rows(repo.as_ref()).await,
-        world.expected(&steps).await
+        world.expected(&events).await
     );
 }
 
@@ -516,8 +532,8 @@ async fn a_transient_failure_is_retried_in_place() {
 async fn poison_messages_are_skipped() {
     let delivery = Delivery::new("poison", &SEARCH_SUBJECTS).await;
     let world = World::new(6, 2);
-    let steps = world.random_steps(&mut Random::new(21), 60);
-    for (nth, step) in steps.iter().enumerate() {
+    let events = world.random_events(&mut Random::new(21), 60);
+    for (nth, event) in events.iter().enumerate() {
         match nth % 6 {
             1 => {
                 delivery
@@ -542,7 +558,7 @@ async fn poison_messages_are_skipped() {
                     .await;
             }
         }
-        delivery.publish_step(step).await;
+        delivery.publish_event(event).await;
     }
     let repo = Arc::new(InMemorySearchIndexRepo::new());
     let running = delivery.start_search(repo.clone()).await;
@@ -550,7 +566,7 @@ async fn poison_messages_are_skipped() {
     delivery.finish(running).await;
     assert_eq!(
         world.rows(repo.as_ref()).await,
-        world.expected(&steps).await
+        world.expected(&events).await
     );
 }
 
@@ -561,18 +577,18 @@ async fn unfinished_events_are_redelivered_after_a_restart() {
     // 一条事件一个账号:哪一条被错误地确认掉了,最后就缺哪个账号。
     let world = World::new(6, 1);
     let base = fresh_sequence();
-    let steps: Vec<Step> = (base..)
+    let events: Vec<SequencedIndexEvent> = (base..)
         .zip(&world.users)
-        .map(|(sequence, user_id)| Step {
+        .map(|(sequence, user_id)| SequencedIndexEvent {
             sequence,
-            change: Change::ProfileUpdated {
+            event: IndexEvent::ProfileUpdated {
                 user_id: *user_id,
                 display_name: Some(format!("账号 {sequence}")),
             },
         })
         .collect();
-    for step in &steps {
-        delivery.publish_step(step).await;
+    for event in &events {
+        delivery.publish_event(event).await;
     }
     let repo = Arc::new(FlakyIndex::failing(base + 2, u32::MAX));
     let running = delivery.start_search(repo.clone()).await;
@@ -596,7 +612,7 @@ async fn unfinished_events_are_redelivered_after_a_restart() {
     delivery.finish(running).await;
     assert_eq!(
         world.rows(repo.as_ref()).await,
-        world.expected(&steps).await
+        world.expected(&events).await
     );
 }
 

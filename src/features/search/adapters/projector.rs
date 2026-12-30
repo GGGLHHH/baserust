@@ -1,6 +1,7 @@
 //! projector(**驱动侧适配器**)—— JetStream durable pull consumer:解 P1 的 envelope(`infra::outbox::build_outbox_item`
 //! 造的 `{event_id,schema,type,aggregate_id,seq,data}`)→ 按 `type` 路由到 [`SearchIndexRepo`] 对应的
-//! 守卫 upsert → 成功才 ack(失败留给 JetStream 重投,幂等靠 repo 的 seq 水位吸收)。
+//! 守卫 upsert → 成功才 ack(失败留给 JetStream 重投,幂等靠 repo 的 seq 水位吸收)。有积压时一批事件一个事务,
+//! 整批失败退回逐条。
 //!
 //! [`Projector::apply_message`] 是纯路由逻辑,不碰 NATS —— 单测入口;`connect`/`run` 是唯一接 NATS 的地方。
 
@@ -11,14 +12,20 @@ use std::time::Duration;
 use async_nats::jetstream::consumer::{AckPolicy, Consumer, pull};
 use async_nats::jetstream::{self, AckKind, Message};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use time::OffsetDateTime;
 use tokio::sync::watch;
+// 别名:本文件还用着 `time` crate(`OffsetDateTime`)。
+use tokio::time as tokio_time;
+use tracing::Instrument;
 use uuid::Uuid;
 
-use crate::features::search::model::{AccountCreated, AccountUpdated};
+use crate::features::search::index_event::{IndexEvent, SequencedIndexEvent};
 use crate::features::search::search_index_repo::SearchIndexRepo;
 use crate::infra::jet_stream_publisher::{DurableConsumer, STREAM_NAME};
+use crate::infra::message_batches::MessageBatches;
 use crate::infra::monitor::ProjectorOutcome;
+use crate::infra::telemetry;
 use crate::kernel::app_error::AppError;
 use crate::kernel::tenant_id::TenantId;
 
@@ -98,6 +105,9 @@ struct TenantData {
 
 /// 成员事件里缺 status 时的默认(`member_added` 一定带;老格式兜底)。
 const DEFAULT_MEMBER_STATUS: &str = "active";
+
+/// 多久给手上的消息续一次 ack 期限。要比存量 durable 的 ack_wait(服务端默认 30s)短。
+const PROGRESS_INTERVAL: Duration = Duration::from_secs(15);
 
 /// JetStream durable pull consumer + 投影仓储。持有装配好的 consumer 句柄,`run` 消费到停。
 pub struct Projector {
@@ -183,23 +193,17 @@ impl Projector {
         })
     }
 
-    /// 后台循环:拉消息 → `apply_message` → 成功 ack,失败留待重投;`shutdown` 置位即退出。
+    /// 后台循环:拉消息(到手几条算几条,见 [`MessageBatches`])→ 应用 → 成功 ack,失败留待重投;`shutdown` 置位即退出。
     pub async fn run(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) {
-        use futures_util::StreamExt;
-        use tokio::time;
-        use tracing::Instrument;
-
-        use crate::infra::telemetry;
-
-        let mut messages = match self.consumer.messages().await {
-            Ok(messages) => messages,
+        let mut batches = match MessageBatches::try_new(&self.consumer).await {
+            Ok(batches) => batches,
             Err(error) => {
                 tracing::warn!(error = %error, "projector 无法建立消息流,由看管者稍后重启");
                 return;
             }
         };
 
-        let mut pending_tick = time::interval(telemetry::CONSUMER_INFO_INTERVAL);
+        let mut pending_tick = tokio_time::interval(telemetry::CONSUMER_INFO_INTERVAL);
         loop {
             if *shutdown.borrow() {
                 break;
@@ -209,71 +213,10 @@ impl Projector {
                 _ = pending_tick.tick() => {
                     telemetry::record_consumer_pending(&self.consumer, &self.name).await;
                 }
-                maybe = messages.next() => {
+                maybe = batches.next() => {
                     // 流自己结束 = 连接没了:返回,由看管者(app::supervisor)重启、重新建流。
-                    let Some(received) = maybe else { break };
-                    let message = match received {
-                        Ok(message) => message,
-                        Err(error) => {
-                            tracing::warn!(error = %error, "projector 拉取消息失败,跳过本条");
-                            continue;
-                        }
-                    };
-                    // 成功 / 毒消息 → ack(毒消息永不可投,重投无意义、只会死循环);
-                    // 暂时故障 → **原地重试、不前进**(保序):若跳过本条继续消费,同用户更大 seq
-                    // 先落库推高水位后,ack_wait 重投的本条会被 `idm_seq <` 守卫丢弃,
-                    // 其独有字段变更(如 email)静默永久丢失。
-                    // 重试有上限:Transient 涵盖 repo 的一切错误,含永久性 DB 错(迁移漂移、
-                    // 非法字节),无限重试会让单条坏消息冻结全 stream。指数退避 1s→512s
-                    // (共 ~17min,盖住常规 DB 抖动/故障切换),仍失败按毒消息跳过 + error 级告警
-                    // (数据可经 bin/rebuild_search 回填)。
-                    let mut attempt = 0u32;
-                    let mut outcome = ProjectorOutcome::Ok;
-                    let span = telemetry::projector_span(&self.name);
-                    let should_ack = 'retry: loop {
-                        match Self::apply_with_progress(&*self.repo, &message).instrument(span.clone()).await {
-                            Ok(()) => break 'retry true,
-                            Err(ApplyError::Poison(why)) => {
-                                tracing::warn!(poison = %why, "projector 跳过不可投的毒消息(ack,不重投)");
-                                outcome = ProjectorOutcome::Poison;
-                                break 'retry true;
-                            }
-                            Err(ApplyError::Transient(error)) if attempt >= 10 => {
-                                tracing::error!(error = %error, attempt, "projector 重试超限,按毒消息跳过(投影缺口需 rebuild_search 回填)");
-                                outcome = ProjectorOutcome::Dropped;
-                                break 'retry true;
-                            }
-                            Err(ApplyError::Transient(error)) => {
-                                let backoff = Duration::from_secs(1 << attempt.min(9));
-                                attempt += 1;
-                                tracing::warn!(error = %error, attempt, ?backoff, "projector apply 暂时失败,退避后原地重试(保序)");
-                                // 退避切成 ≤15s 片、每片先发 AckKind::Progress 续期(WIP):
-                                // 不依赖服务端 ack_wait —— 存量 durable 的配置 get_or_create
-                                // 不会更新,仍是默认 30s,整段长 sleep 会被判超时重投副本。
-                                let mut remaining = backoff;
-                                while !remaining.is_zero() {
-                                    let slice = remaining.min(Duration::from_secs(15));
-                                    if let Err(error) = message.ack_with(AckKind::Progress).await {
-                                        tracing::warn!(error = %error, "ack Progress 续期失败(重投风险,幂等守卫兜底)");
-                                    }
-                                    tokio::select! {
-                                        _ = time::sleep(slice) => {}
-                                        changed = shutdown.changed() => {
-                                            if changed.is_err() || *shutdown.borrow() {
-                                                outcome = ProjectorOutcome::Shutdown;
-                                                break 'retry false; // 关停:不 ack,留待重投
-                                            }
-                                        }
-                                    }
-                                    remaining -= slice;
-                                }
-                            }
-                        }
-                    };
-                    telemetry::record_projector_message(&self.name, outcome, &message);
-                    if should_ack && let Err(error) = message.ack().await {
-                        tracing::warn!(error = %error, "projector ack 失败");
-                    }
+                    let Some(messages) = maybe else { break };
+                    self.process(&messages, &mut shutdown).await;
                 }
                 changed = shutdown.changed() => {
                     if changed.is_err() || *shutdown.borrow() {
@@ -284,175 +227,295 @@ impl Projector {
         }
     }
 
-    /// `apply_message` 外套 ack_wait 续期:apply 期间每 ≤15s 发一次 `AckKind::Progress`。
-    /// 慢 apply(如 DB 故障切换时 sqlx 默认 acquire ~30s 阻塞)在存量 durable(get_or_create
-    /// 不更新已存在配置,仍是默认 ack_wait=30s)下会被判超时重投副本 —— 与 `run` 里退避 sleep
-    /// 段的续期同源防御,补上 apply 段这段窗口(见 review round-4)。
-    async fn apply_with_progress(
-        repo: &dyn SearchIndexRepo,
-        message: &Message,
-    ) -> Result<(), ApplyError> {
-        use tokio::time;
+    /// 处理一次取到手的消息:不止一条就整批应用(一个事务),失败再退回一条一条来 —— 哪一条重试、哪一条跳过,都由逐条那条路
+    /// 决定,不连累别的。
+    async fn process(&self, messages: &[Message], shutdown: &mut watch::Receiver<bool>) {
+        if messages.len() > 1
+            && let Some(outcomes) = self.apply_batch(messages).await
+        {
+            for (message, outcome) in messages.iter().zip(outcomes) {
+                self.settle(message, outcome).await;
+            }
+            return;
+        }
+        for nth in 0..messages.len() {
+            if *shutdown.borrow() {
+                return; // 关停:剩下的不 ack,留待重投
+            }
+            let outcome = self.apply_retrying(&messages[nth..], shutdown).await;
+            self.settle(&messages[nth], outcome).await;
+        }
+    }
 
-        // 事件时间 = JetStream 收下这条消息的时刻(信封里没有发生时刻):老事件缺 updated_at / added_at 时用它代替。
-        let event_time = message
-            .info()
-            .map_or_else(|_| OffsetDateTime::now_utc(), |info| info.published);
-        let mut apply = pin!(Self::apply_message(repo, &message.payload, event_time));
+    /// 整批解析、整批应用,全部成功才返回每条的结果;失败 → `None`,这时一条都没生效。
+    async fn apply_batch(&self, messages: &[Message]) -> Option<Vec<ProjectorOutcome>> {
+        let mut events = Vec::with_capacity(messages.len());
+        let mut poisons = Vec::with_capacity(messages.len());
+        for message in messages {
+            match Self::parse_message(&message.payload, event_time(message)) {
+                Ok(event) => {
+                    events.extend(event);
+                    poisons.push(None);
+                }
+                Err(why) => poisons.push(Some(why)),
+            }
+        }
+        let applied = Self::keep_alive(messages, self.repo.apply_batch(&events))
+            .instrument(telemetry::projector_span(&self.name))
+            .await;
+        if let Err(error) = applied {
+            tracing::warn!(error = %error, events = events.len(), "projector 整批应用失败,退回逐条");
+            return None;
+        }
+        let outcomes = poisons.into_iter().map(|poison| match poison {
+            Some(why) => Self::skip_poison(&why),
+            None => ProjectorOutcome::Ok,
+        });
+        Some(outcomes.collect())
+    }
+
+    /// 应用 `pending` 的第一条,暂时故障就地重试;`pending` 里后面的还没轮到,只是跟着续期。
+    ///
+    /// 成功 / 毒消息 → ack(毒消息永不可投,重投无意义、只会死循环);
+    /// 暂时故障 → **原地重试、不前进**(保序):若跳过本条继续消费,同用户更大 seq
+    /// 先落库推高水位后,ack_wait 重投的本条会被 `idm_seq <` 守卫丢弃,
+    /// 其独有字段变更(如 email)静默永久丢失。
+    /// 重试有上限:Transient 涵盖 repo 的一切错误,含永久性 DB 错(迁移漂移、
+    /// 非法字节),无限重试会让单条坏消息冻结全 stream。指数退避 1s→512s
+    /// (共 ~17min,盖住常规 DB 抖动/故障切换),仍失败按毒消息跳过 + error 级告警
+    /// (数据可经 bin/rebuild_search 回填)。
+    async fn apply_retrying(
+        &self,
+        pending: &[Message],
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> ProjectorOutcome {
+        let message = &pending[0];
+        let mut attempt = 0u32;
+        let span = telemetry::projector_span(&self.name);
         loop {
-            tokio::select! {
-                result = &mut apply => return result,
-                _ = time::sleep(Duration::from_secs(15)) => {
-                    if let Err(error) = message.ack_with(AckKind::Progress).await {
-                        tracing::warn!(error = %error, "ack Progress 续期失败(apply 期间,重投风险)");
+            let apply = Self::apply_message(&*self.repo, &message.payload, event_time(message));
+            match Self::keep_alive(pending, apply)
+                .instrument(span.clone())
+                .await
+            {
+                Ok(()) => return ProjectorOutcome::Ok,
+                Err(ApplyError::Poison(why)) => return Self::skip_poison(&why),
+                Err(ApplyError::Transient(error)) if attempt >= 10 => {
+                    tracing::error!(error = %error, attempt, "projector 重试超限,按毒消息跳过(投影缺口需 rebuild_search 回填)");
+                    return ProjectorOutcome::Dropped;
+                }
+                Err(ApplyError::Transient(error)) => {
+                    let backoff = Duration::from_secs(1 << attempt.min(9));
+                    attempt += 1;
+                    tracing::warn!(error = %error, attempt, ?backoff, "projector apply 暂时失败,退避后原地重试(保序)");
+                    // 退避切成 ≤15s 片、每片先发 AckKind::Progress 续期(WIP):
+                    // 不依赖服务端 ack_wait —— 存量 durable 的配置 get_or_create
+                    // 不会更新,仍是默认 30s,整段长 sleep 会被判超时重投副本。
+                    let mut remaining = backoff;
+                    while !remaining.is_zero() {
+                        let slice = remaining.min(PROGRESS_INTERVAL);
+                        Self::extend_ack_deadline(pending).await;
+                        tokio::select! {
+                            _ = tokio_time::sleep(slice) => {}
+                            changed = shutdown.changed() => {
+                                if changed.is_err() || *shutdown.borrow() {
+                                    return ProjectorOutcome::Shutdown; // 关停:不 ack,留待重投
+                                }
+                            }
+                        }
+                        remaining -= slice;
                     }
                 }
             }
         }
     }
 
-    /// 纯路由逻辑(单测入口,不碰 NATS):解 envelope → 按 `type` 分支解 `data` → 调对应
-    /// `repo.apply_*`(`seq` 用 envelope 的、`user_id` 用 data 里的,= aggregate_id)。
-    /// `event_time` = 事件时间(JetStream 收下消息的时刻):`user.updated` / `tenant.member_added` 的 payload
-    /// 没有 `updated_at` / `added_at`(idm 0.11 之前发的老事件)时用它写账号更新时间 / 加入时间。
-    /// 反序列化失败(envelope 或 data)= [`ApplyError::Poison`](调用方 ack 跳过,永不可投);
-    /// repo 写失败 = [`ApplyError::Transient`](调用方不 ack、等重投);未知 type 前向兼容忽略(`Ok`)。
+    fn skip_poison(why: &str) -> ProjectorOutcome {
+        tracing::warn!(poison = %why, "projector 跳过不可投的毒消息(ack,不重投)");
+        ProjectorOutcome::Poison
+    }
+
+    /// 一条消息处理完:计数、ack(被关停打断的不 ack)。
+    async fn settle(&self, message: &Message, outcome: ProjectorOutcome) {
+        telemetry::record_projector_message(&self.name, outcome, message);
+        if outcome != ProjectorOutcome::Shutdown
+            && let Err(error) = message.ack().await
+        {
+            tracing::warn!(error = %error, "projector ack 失败");
+        }
+    }
+
+    /// `work` 跑着的时候续着手上全部消息的 ack 期限:每 ≤15s 发一次 `AckKind::Progress`。
+    /// 慢 apply(如 DB 故障切换时 sqlx 默认 acquire ~30s 阻塞)在存量 durable(get_or_create
+    /// 不更新已存在配置,仍是默认 ack_wait=30s)下会被判超时重投副本 —— 与 [`Self::apply_retrying`] 里退避 sleep
+    /// 段的续期同源防御,补上 apply 段这段窗口(见 review round-4)。
+    async fn keep_alive<T>(messages: &[Message], work: impl Future<Output = T>) -> T {
+        let mut work = pin!(work);
+        loop {
+            tokio::select! {
+                result = &mut work => return result,
+                _ = tokio_time::sleep(PROGRESS_INTERVAL) => Self::extend_ack_deadline(messages).await,
+            }
+        }
+    }
+
+    async fn extend_ack_deadline(messages: &[Message]) {
+        for message in messages {
+            if let Err(error) = message.ack_with(AckKind::Progress).await {
+                tracing::warn!(error = %error, "ack Progress 续期失败(重投风险,幂等守卫兜底)");
+            }
+        }
+    }
+
+    /// 纯路由逻辑(单测入口,不碰 NATS):[`Self::parse_message`] → `repo.apply`(按种类转到对应的 `apply_*`)。
+    /// 解不开 = [`ApplyError::Poison`](调用方 ack 跳过,永不可投);repo 写失败 = [`ApplyError::Transient`]
+    /// (调用方不 ack、原地重试);与本投影无关的类型忽略(`Ok`)。
     async fn apply_message(
         repo: &dyn SearchIndexRepo,
         payload: &[u8],
         event_time: OffsetDateTime,
     ) -> Result<(), ApplyError> {
-        let envelope: Envelope = serde_json::from_slice(payload)
-            .map_err(|e| ApplyError::Poison(format!("envelope 反序列化: {e}")))?;
+        let event = Self::parse_message(payload, event_time).map_err(ApplyError::Poison)?;
+        match event {
+            Some(event) => repo.apply(&event).await.map_err(ApplyError::Transient),
+            None => Ok(()),
+        }
+    }
+
+    /// 解 envelope → 按 `type` 分支解 `data`(`seq` 用 envelope 的、`user_id` 用 data 里的,= aggregate_id)。
+    /// `event_time` = 事件时间(JetStream 收下消息的时刻):`user.updated` / `tenant.member_added` 的 payload
+    /// 没有 `updated_at` / `added_at`(idm 0.11 之前发的老事件)时用它写账号更新时间 / 加入时间。
+    /// 与本投影无关、或还不认识的类型(前向兼容)→ `None`;反序列化失败(envelope 或 data)→ `Err(原因)`。
+    fn parse_message(
+        payload: &[u8],
+        event_time: OffsetDateTime,
+    ) -> Result<Option<SequencedIndexEvent>, String> {
+        let envelope: Envelope =
+            serde_json::from_slice(payload).map_err(|e| format!("envelope 反序列化: {e}"))?;
 
         // auth.* 是 auth_audit projector 的域(同一 stream,它按 events.idm.auth.> 过滤消费)。
         // 本(user-search)projector 只管 user.*/profile.*;存量 durable 没设 filter_subjects
         // 时会一并收到 auth.* —— 显式静默跳过(ack),不当"未知类型"刷 debug。
         if envelope.r#type.starts_with("auth.") {
-            return Ok(());
+            return Ok(None);
         }
 
-        match envelope.r#type.as_str() {
+        let event_type = envelope.r#type.as_str();
+        let event = match event_type {
             "user.created" => {
-                let data: UserCreatedData = serde_json::from_value(envelope.data)
-                    .map_err(|e| ApplyError::Poison(format!("user.created data: {e}")))?;
-                repo.apply_user_created(
-                    AccountCreated {
-                        user_id: data.user_id,
-                        username: &data.username,
-                        email: data.email.as_deref(),
-                        email_verified: data.email_verified,
-                        roles: &data.roles,
-                        created_at: data.created_at,
-                    },
-                    envelope.seq,
-                )
-                .await
-                .map_err(ApplyError::Transient)?;
+                let data: UserCreatedData = parse_data(event_type, envelope.data)?;
+                IndexEvent::UserCreated {
+                    user_id: data.user_id,
+                    username: data.username,
+                    email: data.email,
+                    email_verified: data.email_verified,
+                    roles: data.roles,
+                    created_at: data.created_at,
+                }
             }
             "user.updated" => {
-                let data: UserUpdatedData = serde_json::from_value(envelope.data)
-                    .map_err(|e| ApplyError::Poison(format!("user.updated data: {e}")))?;
-                repo.apply_user_updated(
-                    AccountUpdated {
-                        user_id: data.user_id,
-                        username: &data.username,
-                        email: data.email.as_deref(),
-                        email_verified: data.email_verified,
-                        updated_at: data.updated_at.unwrap_or(event_time),
-                    },
-                    envelope.seq,
-                )
-                .await
-                .map_err(ApplyError::Transient)?;
+                let data: UserUpdatedData = parse_data(event_type, envelope.data)?;
+                IndexEvent::UserUpdated {
+                    user_id: data.user_id,
+                    username: data.username,
+                    email: data.email,
+                    email_verified: data.email_verified,
+                    updated_at: data.updated_at.unwrap_or(event_time),
+                }
             }
             "user.roles_set" => {
-                let data: RolesSetData = serde_json::from_value(envelope.data)
-                    .map_err(|e| ApplyError::Poison(format!("user.roles_set data: {e}")))?;
-                repo.apply_roles_set(data.user_id, &data.roles, envelope.seq)
-                    .await
-                    .map_err(ApplyError::Transient)?;
+                let data: RolesSetData = parse_data(event_type, envelope.data)?;
+                IndexEvent::RolesSet {
+                    user_id: data.user_id,
+                    roles: data.roles,
+                }
             }
             "user.deleted" => {
-                let data: DeletedData = serde_json::from_value(envelope.data)
-                    .map_err(|e| ApplyError::Poison(format!("user.deleted data: {e}")))?;
-                repo.apply_user_deleted(data.user_id, envelope.seq)
-                    .await
-                    .map_err(ApplyError::Transient)?;
+                let data: DeletedData = parse_data(event_type, envelope.data)?;
+                IndexEvent::UserDeleted {
+                    user_id: data.user_id,
+                }
             }
             "profile.updated" => {
-                let data: ProfileUpdatedData = serde_json::from_value(envelope.data)
-                    .map_err(|e| ApplyError::Poison(format!("profile.updated data: {e}")))?;
-                repo.apply_profile_updated(
-                    data.user_id,
-                    data.display_name.as_deref(),
-                    envelope.seq,
-                )
-                .await
-                .map_err(ApplyError::Transient)?;
+                let data: ProfileUpdatedData = parse_data(event_type, envelope.data)?;
+                IndexEvent::ProfileUpdated {
+                    user_id: data.user_id,
+                    display_name: data.display_name,
+                }
             }
             // ── 租户成员(多租户):成员索引一行 = 一个成员关系 ──
             "tenant.member_added" => {
-                let data = member_data(envelope.data, "tenant.member_added")?;
-                repo.apply_member_added(
-                    data.tenant_id,
-                    data.user_id,
-                    data.status.as_deref().unwrap_or(DEFAULT_MEMBER_STATUS),
-                    &data.roles.unwrap_or_default(),
-                    data.added_at.unwrap_or(event_time),
-                    envelope.seq,
-                )
-                .await
-                .map_err(ApplyError::Transient)?;
+                let data: MemberData = parse_data(event_type, envelope.data)?;
+                IndexEvent::MemberAdded {
+                    tenant: data.tenant_id,
+                    user_id: data.user_id,
+                    status: data
+                        .status
+                        .unwrap_or_else(|| DEFAULT_MEMBER_STATUS.to_owned()),
+                    roles: data.roles.unwrap_or_default(),
+                    added_at: data.added_at.unwrap_or(event_time),
+                }
             }
             "tenant.member_updated" => {
-                let data = member_data(envelope.data, "tenant.member_updated")?;
-                let status = data.status.ok_or_else(|| {
-                    ApplyError::Poison("tenant.member_updated data: 缺 status".to_owned())
-                })?;
-                repo.apply_member_updated(data.tenant_id, data.user_id, &status, envelope.seq)
-                    .await
-                    .map_err(ApplyError::Transient)?;
+                let data: MemberData = parse_data(event_type, envelope.data)?;
+                IndexEvent::MemberUpdated {
+                    tenant: data.tenant_id,
+                    user_id: data.user_id,
+                    status: data
+                        .status
+                        .ok_or_else(|| "tenant.member_updated data: 缺 status".to_owned())?,
+                }
             }
             "tenant.member_roles_set" => {
-                let data = member_data(envelope.data, "tenant.member_roles_set")?;
-                let roles = data.roles.ok_or_else(|| {
-                    ApplyError::Poison("tenant.member_roles_set data: 缺 roles".to_owned())
-                })?;
-                repo.apply_member_roles_set(data.tenant_id, data.user_id, &roles, envelope.seq)
-                    .await
-                    .map_err(ApplyError::Transient)?;
+                let data: MemberData = parse_data(event_type, envelope.data)?;
+                IndexEvent::MemberRolesSet {
+                    tenant: data.tenant_id,
+                    user_id: data.user_id,
+                    roles: data
+                        .roles
+                        .ok_or_else(|| "tenant.member_roles_set data: 缺 roles".to_owned())?,
+                }
             }
             "tenant.member_removed" => {
-                let data = member_data(envelope.data, "tenant.member_removed")?;
-                repo.apply_member_removed(data.tenant_id, data.user_id, envelope.seq)
-                    .await
-                    .map_err(ApplyError::Transient)?;
+                let data: MemberData = parse_data(event_type, envelope.data)?;
+                IndexEvent::MemberRemoved {
+                    tenant: data.tenant_id,
+                    user_id: data.user_id,
+                }
             }
             "tenant.deleted" => {
-                let data: TenantData = serde_json::from_value(envelope.data)
-                    .map_err(|e| ApplyError::Poison(format!("tenant.deleted data: {e}")))?;
-                repo.apply_tenant_deleted(data.tenant_id, envelope.seq)
-                    .await
-                    .map_err(ApplyError::Transient)?;
+                let data: TenantData = parse_data(event_type, envelope.data)?;
+                IndexEvent::TenantDeleted {
+                    tenant: data.tenant_id,
+                }
             }
             // 租户建 / 改名 / 停用:成员索引不存租户信息,不用投影(停用租户的成员照样在列表里)。
-            "tenant.created" | "tenant.updated" => {}
+            "tenant.created" | "tenant.updated" => return Ok(None),
             other => {
                 tracing::debug!(
                     event_type = other,
                     "projector 遇到未知事件类型,忽略(前向兼容)"
                 );
+                return Ok(None);
             }
-        }
-
-        Ok(())
+        };
+        Ok(Some(SequencedIndexEvent {
+            sequence: envelope.seq,
+            event,
+        }))
     }
 }
 
-/// 解成员事件的 data;解不开 = 毒消息。
-fn member_data(data: serde_json::Value, what: &str) -> Result<MemberData, ApplyError> {
-    serde_json::from_value(data).map_err(|e| ApplyError::Poison(format!("{what} data: {e}")))
+/// 解某种事件的 data;解不开 = 毒消息。
+fn parse_data<T: DeserializeOwned>(event_type: &str, data: serde_json::Value) -> Result<T, String> {
+    serde_json::from_value(data).map_err(|e| format!("{event_type} data: {e}"))
+}
+
+/// 事件时间 = JetStream 收下这条消息的时刻(信封里没有发生时刻):老事件缺 updated_at / added_at 时用它代替。
+fn event_time(message: &Message) -> OffsetDateTime {
+    message
+        .info()
+        .map_or_else(|_| OffsetDateTime::now_utc(), |info| info.published)
 }
 
 #[cfg(test)]
