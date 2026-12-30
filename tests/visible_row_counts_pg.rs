@@ -7,11 +7,13 @@
 //! 仅 `--features pg-conformance`(`just test-pg`)。
 #![cfg(feature = "pg-conformance")]
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use baserust::infra::pg;
 use baserust::kernel::tenant_id::TenantId;
-use sqlx::{AssertSqlSafe, PgConnection, PgPool};
+use futures_util::future;
+use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
@@ -215,6 +217,141 @@ async fn writers_never_wait_for_each_other(pool: PgPool) {
     );
 }
 
+/// 一个事务里一条一条地写很多行(导入脚本常这么写):从第二条起直接改自己那一片,不再去找。每改一次就多一个旧版本,提交之前清不掉,
+/// 按索引去找要把它们全看一遍 —— 十万行光找就要一百多秒。
+#[sqlx::test(migrations = false)]
+async fn a_transaction_looks_for_its_shard_once(pool: PgPool) {
+    create_orders(&pool).await;
+    track_orders(&pool).await;
+    let scans =
+        "select seq_scan + idx_scan from pg_stat_user_tables where relname = 'visible_row_counts'";
+    let tenant = fresh_tenant();
+    let mut writer = pool.acquire().await.unwrap();
+    let mut before = 0;
+    for rows in [1, 100] {
+        let mut transaction = writer.begin().await.unwrap();
+        for _ in 0..rows {
+            insert(&mut transaction, tenant, 1).await;
+        }
+        transaction.commit().await.unwrap();
+        // 读写统计默认攒着,催它现在就落账。
+        sqlx::query("select pg_stat_force_next_flush()")
+            .execute(&mut *writer)
+            .await
+            .unwrap();
+        let after: i64 = sqlx::query_scalar(scans).fetch_one(&pool).await.unwrap();
+        if rows > 1 {
+            assert!(after - before <= 3, "找了 {} 次", after - before);
+        }
+        before = after;
+    }
+    assert_eq!(counted(&pool, tenant).await, 101);
+}
+
+/// 一个长事务和四个不停写的人写同一个组织:谁也不等谁(等的话,长事务不提交,别人的写就一直卡着),片数也只跟着同时写的人数走。
+#[sqlx::test(migrations = false)]
+async fn a_long_transaction_never_blocks_others(pool: PgPool) {
+    const OTHERS: i64 = 4;
+    create_orders(&pool).await;
+    track_orders(&pool).await;
+    let tenant = fresh_tenant();
+    let mut long = pool.begin().await.unwrap();
+    let writing = AtomicBool::new(true);
+    let others = (0..OTHERS).map(async |_| {
+        let mut connection = pool.acquire().await.unwrap();
+        let mut written = 0;
+        while writing.load(Ordering::Relaxed) {
+            insert(&mut connection, tenant, 1).await;
+            written += 1;
+        }
+        written
+    });
+    let bulk = async {
+        for _ in 0..1_500 {
+            insert(&mut long, tenant, 1).await;
+        }
+        writing.store(false, Ordering::Relaxed);
+    };
+    let finished = future::join(future::join_all(others), bulk);
+    let (written, ()) = timeout(Duration::from_secs(60), finished)
+        .await
+        .expect("有人在等长事务提交");
+    let written: u64 = written.iter().sum();
+    assert_eq!(counted(&pool, tenant).await, written, "长事务还没提交");
+    long.commit().await.unwrap();
+    assert_eq!(counted(&pool, tenant).await, written + 1_500);
+    // 正好一人一片。放宽到两倍:挨个试号的时候,刚试过的可能就空出来了,偶尔会多用一个。
+    let shards = shards(&pool, tenant).await;
+    assert!(shards <= OTHERS * 2, "开了 {shards} 片");
+}
+
+/// 一个事务里换着写两个组织、两张表,中间回滚到保存点:各记各的,只算留下来的。
+#[sqlx::test(migrations = false)]
+async fn savepoints_and_alternating_writes_are_counted(pool: PgPool) {
+    create_orders(&pool).await;
+    track_orders(&pool).await;
+    let (a, b) = (fresh_tenant(), fresh_tenant());
+    let mut transaction = pool.begin().await.unwrap();
+    let write = async |connection: &mut PgConnection, rows: i32| {
+        for tenant in [a, b] {
+            insert(connection, tenant, rows).await;
+            sqlx::query(
+                "insert into widgets (tenant_id, id, name) \
+                 select $1, gen_random_uuid(), gen_random_uuid()::text from generate_series(1, $2)",
+            )
+            .bind(tenant.as_uuid())
+            .bind(rows * 1_000)
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        }
+    };
+    write(&mut transaction, 1).await;
+    let mut abandoned = transaction.begin().await.unwrap();
+    write(&mut abandoned, 2).await;
+    write(&mut abandoned, 2).await;
+    abandoned.rollback().await.unwrap();
+    write(&mut transaction, 4).await;
+    let mut kept = transaction.begin().await.unwrap();
+    write(&mut kept, 8).await;
+    kept.commit().await.unwrap();
+    write(&mut transaction, 16).await;
+    transaction.commit().await.unwrap();
+
+    let mut connection = pool.acquire().await.unwrap();
+    for tenant in [a, b] {
+        for (table, expected) in [("orders", 29), ("widgets", 29_000)] {
+            let count = pg::visible_row_count(&mut connection, tenant, table)
+                .await
+                .unwrap();
+            assert_eq!(count, expected, "{table}");
+        }
+        assert_eq!(shards(&pool, tenant).await, 1);
+    }
+}
+
+/// 分区表和分区都不给接入:往分区里写时父表的触发器不触发,数会悄悄少下去。
+#[sqlx::test(migrations = false)]
+async fn partitioned_tables_are_refused(pool: PgPool) {
+    support::bootstrap_app_schema(&pool)
+        .await
+        .expect("bootstrap app schema + 跑 migrations/app");
+    for sql in [
+        "create table events (tenant_id uuid not null, deleted_at timestamptz) partition by hash (tenant_id)",
+        "create table events_0 partition of events for values with (modulus 1, remainder 0)",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    for table in ["events", "events_0"] {
+        let refused = sqlx::query("select track_visible_rows($1::regclass)")
+            .bind(table)
+            .execute(&pool)
+            .await;
+        let error = refused.expect_err(table).to_string();
+        assert!(error.contains("只能给普通的表计数"), "{error}");
+    }
+}
+
 /// 活着的行数没变的语句不碰计数行(改名、改备注是最常见的写,不该去争它)。
 #[sqlx::test(migrations = false)]
 async fn statements_that_keep_the_count_leave_the_counter_alone(pool: PgPool) {
@@ -268,7 +405,7 @@ async fn counters_are_tenant_isolated(pool: PgPool) {
         .unwrap();
     assert_eq!(touched.rows_affected(), 0, "改不到别的组织的计数");
     let error = sqlx::query(
-        "insert into visible_row_counts (tenant_id, table_name, row_count) values ($1, 'orders', 1)",
+        "insert into visible_row_counts (tenant_id, table_name, shard, row_count) values ($1, 'orders', 0, 1)",
     )
     .bind(theirs.as_uuid())
     .execute(&mut *transaction)
