@@ -201,18 +201,29 @@ struct HttpContext {
     route: Option<String>,
 }
 
+impl HttpContext {
+    /// 要留的字段放哪;别的字段(路径、用户、状态码 …)不留。
+    fn slot(&mut self, name: &str) -> Option<&mut Option<String>> {
+        match name {
+            "request_id" => Some(&mut self.request_id),
+            "method" => Some(&mut self.method),
+            "route" => Some(&mut self.route),
+            _ => None,
+        }
+    }
+}
+
+/// 每个请求建 span 时都走一遍,所以先看是不是要留的字段,再分配字符串。空串和 `-` 当没有。
 impl Visit for HttpContext {
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-        let text = format!("{value:?}");
-        self.record_str(field, &text);
+        if let Some(slot) = self.slot(field.name()) {
+            let text = format!("{value:?}");
+            *slot = (!text.is_empty() && text != "-").then_some(text);
+        }
     }
     fn record_str(&mut self, field: &Field, value: &str) {
-        let present = (!value.is_empty() && value != "-").then(|| value.to_owned());
-        match field.name() {
-            "request_id" => self.request_id = present,
-            "method" => self.method = present,
-            "route" => self.route = present,
-            _ => {}
+        if let Some(slot) = self.slot(field.name()) {
+            *slot = (!value.is_empty() && value != "-").then(|| value.to_owned());
         }
     }
 }
@@ -406,6 +417,65 @@ mod tests {
         assert_eq!(truncate("abc", 5), "abc");
         assert_eq!(truncate("abcdef", 3), "abc…");
         assert_eq!(truncate("中文字符串", 2), "中文…");
+    }
+
+    /// 从 `http` span 取的请求上下文:只留请求 id / 方法 / 路由;空串和 `-`(没有值)当没有,别的字段不留。
+    #[test]
+    fn http_context_keeps_request_id_method_and_route() {
+        use std::sync::Arc;
+
+        use tracing::subscriber;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        #[derive(Clone, Default)]
+        struct Grab(Arc<Mutex<Vec<HttpContext>>>);
+        impl<S: Subscriber> Layer<S> for Grab {
+            fn on_new_span(
+                &self,
+                attributes: &span::Attributes<'_>,
+                _: &span::Id,
+                _: Context<'_, S>,
+            ) {
+                let mut http = HttpContext::default();
+                attributes.record(&mut http);
+                self.0.lock().unwrap().push(http);
+            }
+        }
+        let grab = Grab::default();
+        subscriber::with_default(tracing_subscriber::registry().with(grab.clone()), || {
+            let (method, route, request_id) = ("GET", "/widgets/{id}", "r-1");
+            tracing::info_span!(
+                "http",
+                %method, path = %"/widgets/7", %route, %request_id, user_id = 7
+            );
+            tracing::info_span!("http", method, route, request_id, status = 200);
+            tracing::info_span!("http", %method, route = %"", request_id = %"-");
+            tracing::info_span!("http", method = "", route = "-");
+        });
+        let seen: Vec<_> = grab
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|http| {
+                (
+                    http.method.clone(),
+                    http.route.clone(),
+                    http.request_id.clone(),
+                )
+            })
+            .collect();
+        let some = |text: &str| Some(text.to_owned());
+        let full = (some("GET"), some("/widgets/{id}"), some("r-1"));
+        assert_eq!(
+            seen,
+            [
+                full.clone(),
+                full,
+                (some("GET"), None, None),
+                (None, None, None)
+            ]
+        );
     }
 
     #[test]

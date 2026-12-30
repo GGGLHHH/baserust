@@ -434,28 +434,21 @@ fn make_http_span(request: &Request) -> Span {
     let route = request
         .extensions()
         .get::<MatchedPath>()
-        .map(|m| m.as_str().to_owned())
-        .unwrap_or_default();
+        .map_or("", MatchedPath::as_str);
     // 鉴权中间件在 Trace 层之外先跑,验过的身份已在 extensions:user_id / tenant_id 进根 span,
-    // 该请求的每条日志都带上它们(未认证 / 平台上下文的字段留空)。
+    // 该请求的每条日志都带上它们(未认证 / 平台上下文没有值,字段就不出现)。
+    // 建 span 时一次给全,别事后 `span.record`:JSON 日志每补记一次,都要把已有的字段整段解析出来再重写一遍。
     let user = request.extensions().get::<AuthUser>();
-    let span = tracing::info_span!(
+    tracing::info_span!(
         "http",
         method = %request.method(),
         path = %request.uri().path(),
         route = %route,
         request_id = %request_id,
-        user_id = field::Empty,
-        tenant_id = field::Empty,
+        user_id = user.map(|user| field::display(user.id)),
+        tenant_id = user.and_then(|user| user.tenant_id).map(field::display),
         status = field::Empty,
-    );
-    if let Some(auth_user) = user {
-        span.record("user_id", field::display(auth_user.id));
-        if let Some(tenant_id) = auth_user.tenant_id {
-            span.record("tenant_id", field::display(tenant_id));
-        }
-    }
-    span
+    )
 }
 
 /// 请求完成日志(探针路径没有 span,跳过)。字段同 tower-http 的 DefaultOnResponse。
