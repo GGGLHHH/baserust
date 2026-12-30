@@ -721,6 +721,12 @@ impl RoleRepo for BrokenRoles {
     async fn roles_for_user(&self, _: Uuid) -> Result<Vec<String>, idm::IdmError> {
         Err(idm::IdmError::Conflict("roles".into()))
     }
+    async fn roles_for_users(
+        &self,
+        _: &[Uuid],
+    ) -> Result<HashMap<Uuid, Vec<String>>, idm::IdmError> {
+        Err(idm::IdmError::Conflict("roles".into()))
+    }
     async fn list(&self) -> Result<Vec<idm::Role>, idm::IdmError> {
         Err(idm::IdmError::Conflict("roles".into()))
     }
