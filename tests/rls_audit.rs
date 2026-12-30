@@ -45,7 +45,10 @@ const GLOBAL_TABLES: &[&str] = &[
     "content._sqlx_migrations",
     "search._sqlx_migrations",
     "search.account_index",
+    "search.account_index_tally",
     "search.auth_event",
+    "search.auth_event_hour",
+    "search.auth_event_ip_day",
 ];
 
 /// 某 schema 的三个账号名:运行时 / owner / system。名字跟部署脚本同一套环境变量与缺省
@@ -655,7 +658,14 @@ async fn migration_ledger_is_writable_only_by_owner() {
 }
 
 /// 只许 system 账号写的全局读模型:运行时账号只有 SELECT,system 账号能写(投影器 / rebuild_search 用它)。
-const SYSTEM_WRITE_ONLY: &[(&str, &str)] = &[("search", "account_index"), ("search", "auth_event")];
+const SYSTEM_WRITE_ONLY: &[(&str, &str)] = &[
+    ("search", "account_index"),
+    ("search", "account_index_tally"),
+    ("search", "admin_user_index_tally"),
+    ("search", "auth_event"),
+    ("search", "auth_event_hour"),
+    ("search", "auth_event_ip_day"),
+];
 
 #[tokio::test]
 async fn system_only_write_tables() {

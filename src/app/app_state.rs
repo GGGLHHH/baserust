@@ -331,8 +331,8 @@ impl AppState {
         } else {
             None
         };
-        // search(search schema,读模型归 idm 侧):仅 needs_idm 进程需要。运行时池只给请求路径读成员索引
-        // (租户事务 + RLS);投影器 / 保留期 / 认证审计(平台级)用 system 池。
+        // search(search schema,读模型归 idm 侧):仅 needs_idm 进程需要。运行时池只给请求路径读(成员索引走租户事务 + RLS;
+        // 账号目录、登录日志是平台级表,直接读);投影器 / 保留期用 system 池。
         let search_pool = if needs_idm {
             connect_for_schema(config, Schema::Search).await?
         } else {
@@ -569,9 +569,10 @@ impl AppState {
         let idm_outbox: Option<Arc<dyn OutboxRepo>> = idm_pool
             .as_ref()
             .map(|p| Arc::new(PgOutboxRepo::new(p.clone())) as Arc<dyn OutboxRepo>);
-        // auth_event 是平台级表(spec §6.1:只给平台管理员看,含无租户的行):读写都走 search 的 system 池。
+        // auth_event 是平台级表(spec §6.1:只给平台管理员看,含无租户的行),不开 RLS:写(投影器 / 清理)走 search 的 system 池;
+        // 后台查登录日志走运行时账号的请求池(它对这几张表只读)—— 慢查询有语句时限,也不和投影器抢那几条后台连接。
         // 登录日志排除隐藏账号(系统所有者)的事件:id / 用户名 / 邮箱由 idm 实现的端口给(本进程挂了 idm 才有 auth_audit)。
-        let auth_audit = search_system_pool.as_ref().map(|pool| {
+        let auth_audit = search_pool.as_ref().map(|pool| {
             AuthAuditService::new(
                 Arc::new(PgAuthEventRepo::new(pool.clone())) as Arc<dyn AuthEventRepo>,
                 Arc::new(IdmHiddenAccounts::new(user_admin.clone())),

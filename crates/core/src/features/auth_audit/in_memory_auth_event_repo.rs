@@ -231,7 +231,8 @@ impl AuthEventRepo for InMemoryAuthEventRepo {
             .into_iter()
             .map(|(key, count)| ReasonCount { key, count })
             .collect();
-        reasons.sort_by_key(|reason| Reverse(reason.count));
+        // 次数相同按键名排:顺序确定,和 PG 实现一致(否则每次刷新并列的几项会换位置)。
+        reasons.sort_by_key(|reason| (Reverse(reason.count), reason.key.as_str()));
 
         let mut type_counts: HashMap<AuthEventType, i64> = HashMap::new();
         for event in in_range.iter() {
@@ -245,7 +246,7 @@ impl AuthEventRepo for InMemoryAuthEventRepo {
             .into_iter()
             .map(|(key, count)| TypeCount { key, count })
             .collect();
-        types.sort_by_key(|entry| Reverse(entry.count));
+        types.sort_by_key(|entry| (Reverse(entry.count), entry.key.as_str()));
 
         let mut ip_stats: HashMap<String, IpTally> = HashMap::new();
         for event in in_range.iter() {
@@ -265,7 +266,12 @@ impl AuthEventRepo for InMemoryAuthEventRepo {
                 total: tally.total,
             })
             .collect();
-        top_ips.sort_by(|a, b| b.failures.cmp(&a.failures).then(b.total.cmp(&a.total)));
+        top_ips.sort_by(|a, b| {
+            b.failures
+                .cmp(&a.failures)
+                .then(b.total.cmp(&a.total))
+                .then_with(|| a.ip.cmp(&b.ip))
+        });
         top_ips.truncate(6);
 
         let total = in_range.len() as i64;
