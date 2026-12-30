@@ -61,6 +61,8 @@ services:
     build:
       context: .
       target: runtime
+    # 文件描述符上限:Docker 29 起容器里缺省只有 1024,一条连接占一个(同 docker-compose.prod.yml)。
+    ulimits: { nofile: 65536 }
     depends_on:
       pg:
         condition: service_healthy
@@ -154,6 +156,7 @@ services:
       context: .
       target: runtime
     entrypoint: ["idm"]
+    ulimits: { nofile: 65536 }   # 同 app
     depends_on:
       pg:
         condition: service_healthy

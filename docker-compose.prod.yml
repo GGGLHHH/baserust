@@ -70,6 +70,9 @@ services:
     mem_limit: ${APP_MEM_LIMIT:-1g}
     # 进程收到 SIGTERM 后先排空在途请求(10 秒),再让后台任务收尾;默认的 10 秒宽限不够,到点会被 SIGKILL。
     stop_grace_period: 30s
+    # 文件描述符上限。Docker 29 起容器里缺省只有 1024(之前是 1048576),一条连接占一个:到顶之后新连接没人接、也不报错,
+    # 健康检查同样连不进来。只有这两个 Rust 进程要写,其余镜像(node / nginx / redis / nats / minio)启动时会自己抬高。
+    ulimits: { nofile: 65536 }
     depends_on:
       pg: { condition: service_healthy }
       migrate: { condition: service_completed_successfully }
@@ -125,6 +128,7 @@ services:
     restart: unless-stopped
     mem_limit: ${IDM_MEM_LIMIT:-1g}
     stop_grace_period: 30s   # 同 app:排空在途请求 + 后台任务(outbox relay、投影器)收尾
+    ulimits: { nofile: 65536 }   # 同 app
     depends_on:
       pg: { condition: service_healthy }
       migrate: { condition: service_completed_successfully }
