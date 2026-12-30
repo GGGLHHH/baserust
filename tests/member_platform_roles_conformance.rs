@@ -47,7 +47,7 @@ async fn batch(port: &dyn MemberPlatformRoles, ids: &[Uuid]) -> HashMap<Uuid, Ve
 }
 
 async fn contract(users: Arc<dyn UserRepo>, roles: Arc<dyn RoleRepo>) {
-    let port = IdmMemberPlatformRoles::new(users.clone(), roles.clone());
+    let port = IdmMemberPlatformRoles::new(roles.clone());
     let (users, roles) = (users.as_ref(), roles.as_ref());
 
     // 角色目录里一个平台角色都没有:谁都不持有(不是「不筛」)

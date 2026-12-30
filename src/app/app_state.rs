@@ -572,10 +572,7 @@ impl AppState {
             idm_sessions.clone(),
             MemberEnrichment {
                 profiles: Arc::new(InProcessProfileDirectory::new(profile_repo.clone())),
-                platform_roles: Arc::new(IdmMemberPlatformRoles::new(
-                    idm_users.clone(),
-                    idm_roles.clone(),
-                )),
+                platform_roles: Arc::new(IdmMemberPlatformRoles::new(idm_roles.clone())),
             },
             member_search,
         );
