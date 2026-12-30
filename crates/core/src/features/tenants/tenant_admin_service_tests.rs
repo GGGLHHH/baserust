@@ -19,7 +19,9 @@ fn new_user<'fields>(username: &'fields str, email: Option<&'fields str>) -> New
     }
 }
 
-use crate::features::tenants::ports::{MemberSearchPage, MemberSearchRow, MemberSearchSort};
+use crate::features::tenants::ports::{
+    MemberProfile, MemberSearchPage, MemberSearchRow, MemberSearchSort,
+};
 use crate::kernel::pagination::PageInfo;
 use crate::kernel::sort_order::SortOrder;
 
@@ -688,4 +690,115 @@ async fn hidden_owner_excluded_from_members_and_404_by_id() {
             .is_none()
     );
     assert!(active(&env, "boss-home").await);
+}
+
+/// 资料来源坏了。
+struct BrokenProfiles;
+
+#[async_trait::async_trait]
+impl MemberProfiles for BrokenProfiles {
+    async fn batch(&self, _: &[Uuid]) -> Result<HashMap<Uuid, MemberProfile>, AppError> {
+        Err(AppError::Conflict("profiles".into()))
+    }
+}
+
+/// 角色目录坏了。
+struct BrokenRoles;
+
+#[async_trait::async_trait]
+impl RoleRepo for BrokenRoles {
+    async fn upsert(&self, _: NewRole<'_>, _: Option<&str>) -> Result<Uuid, IdmError> {
+        unreachable!("列表用不到")
+    }
+    async fn grant(&self, _: idm::RoleGrant, _: Option<&str>) -> Result<(), IdmError> {
+        unreachable!("列表用不到")
+    }
+    async fn roles_for_user(&self, _: Uuid) -> Result<Vec<String>, IdmError> {
+        Err(IdmError::Conflict("roles".into()))
+    }
+    async fn list(&self) -> Result<Vec<idm::Role>, IdmError> {
+        Err(IdmError::Conflict("roles".into()))
+    }
+    async fn set_roles(&self, _: Uuid, _: &[Uuid], _: Option<&str>) -> Result<(), IdmError> {
+        unreachable!("列表用不到")
+    }
+}
+
+/// 成员列表的补充数据出错时报哪一个:资料在前、平台角色在后,两个都坏报资料的;本页没有人就不看平台角色(它坏了照样是空页)。
+/// 投影路和 idm 直查路一样。
+#[tokio::test]
+async fn enrichment_errors_surface_in_a_fixed_order() {
+    let env = env_with(None).await;
+    let acme = tenant(&env, "acme").await;
+    let empty = tenant(&env, "empty").await;
+    let bob = account(&env, "bob").await;
+    env.service
+        .put_member(acme, bob, &[RoleName::User], None)
+        .await
+        .unwrap();
+    let row = MemberSearchRow {
+        user_id: bob,
+        username: "bob".into(),
+        email: None,
+        display_name: None,
+        roles: vec!["user".into()],
+        status: Some("active".into()),
+        added_at: None,
+    };
+    let service = |rows: Option<Vec<MemberSearchRow>>, profiles_ok: bool, roles_ok: bool| {
+        let profiles: Arc<dyn MemberProfiles> = if profiles_ok {
+            Arc::new(StaticMemberProfiles::new())
+        } else {
+            Arc::new(BrokenProfiles)
+        };
+        let roles: Arc<dyn RoleRepo> = if roles_ok {
+            env.roles.clone()
+        } else {
+            Arc::new(BrokenRoles)
+        };
+        TenantAdminService::new(
+            env.tenants.clone(),
+            env.members.clone(),
+            env.users.clone(),
+            roles,
+            env.sessions.clone(),
+            profiles,
+            rows.map(|rows| Arc::new(FakeIndex(rows)) as Arc<dyn MemberSearchIndex>),
+        )
+    };
+    let failure = async |service: TenantAdminService, tenant: TenantId| match service
+        .list_members(tenant, &ListMembers::default(), page())
+        .await
+    {
+        Ok(_) => None,
+        Err(AppError::Conflict(source)) => Some(source),
+        Err(other) => panic!("没料到的错误: {other:?}"),
+    };
+    for projection in [Some(vec![row]), None] {
+        let with = |profiles_ok, roles_ok| service(projection.clone(), profiles_ok, roles_ok);
+        assert_eq!(failure(with(true, true), acme).await, None);
+        assert_eq!(
+            failure(with(true, false), acme).await.as_deref(),
+            Some("roles")
+        );
+        assert_eq!(
+            failure(with(false, true), acme).await.as_deref(),
+            Some("profiles")
+        );
+        assert_eq!(
+            failure(with(false, false), acme).await.as_deref(),
+            Some("profiles")
+        );
+    }
+    for projection in [Some(vec![]), None] {
+        let listing = service(projection, true, false)
+            .list_members(empty, &ListMembers::default(), page())
+            .await
+            .unwrap();
+        assert!(listing.items.is_empty());
+        assert!(matches!(
+            listing.page_info,
+            PageInfo::Offset { total: Some(0), .. }
+        ));
+    }
 }

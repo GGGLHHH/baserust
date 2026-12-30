@@ -283,3 +283,54 @@ async fn rate_limit_off_by_default_lets_all_through() {
         assert_eq!(response.status(), StatusCode::OK, "默认关闭限流,不应 429");
     }
 }
+
+/// 限流的位置:在 CORS / 安全头**之内**(挡下的响应浏览器读得到)、在鉴权和 request-id **之外**(不验令牌、不生成 id);
+/// 跨域预检在它之外,额度用完也照样应答。
+#[tokio::test]
+async fn limited_response_keeps_outer_headers_and_order() {
+    let app = rate_limited_app(1, 1);
+    let send = |method: &'static str, origin: Option<&'static str>| {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri("/api/v1/frontend/widgets")
+            .header("x-forwarded-for", "1.2.3.4")
+            .header("authorization", "Bearer not-a-token");
+        if let Some(origin) = origin {
+            builder = builder
+                .header("origin", origin)
+                .header("access-control-request-method", "GET");
+        }
+        app.clone().oneshot(builder.body(Body::empty()).unwrap())
+    };
+    let first = send("GET", None).await.unwrap();
+    assert_eq!(first.status(), StatusCode::UNAUTHORIZED, "额度内:正常处理");
+    assert!(first.headers().contains_key("x-request-id"));
+
+    let limited = send("GET", Some("http://example.test")).await.unwrap();
+    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    let headers = limited.headers();
+    assert_eq!(headers["x-content-type-options"], "nosniff");
+    assert_eq!(headers["x-frame-options"], "DENY");
+    assert_eq!(headers["referrer-policy"], "no-referrer");
+    assert_eq!(headers["access-control-allow-origin"], "*");
+    assert_eq!(headers["retry-after"], headers["x-ratelimit-after"]);
+    assert!(!headers.contains_key("x-request-id"));
+    assert!(!headers.contains_key("x-accel-buffering"));
+
+    let preflight = send("OPTIONS", Some("http://example.test")).await.unwrap();
+    assert_eq!(preflight.status(), StatusCode::OK, "预检不占额度");
+    assert_eq!(preflight.headers()["access-control-allow-methods"], "*");
+    assert!(!preflight.headers().contains_key("x-request-id"));
+    assert!(!preflight.headers().contains_key("x-frame-options"));
+}
+
+/// 认不出来源(没有对端地址、也没有代理头)→ 400,同样带安全头。
+#[tokio::test]
+async fn request_without_a_source_is_rejected() {
+    let response = rate_limited_app(1, 1)
+        .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+}

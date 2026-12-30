@@ -473,10 +473,18 @@ fn on_http_response(response: &Response, latency: Duration, span: &Span) {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{self, Write};
+    use std::mem;
+    use std::sync::Mutex;
+
     use super::*;
     use axum::body::{self, Body};
     use axum::routing::get;
     use tower::ServiceExt;
+    use tracing::{Dispatch, dispatcher};
+    use tracing_subscriber::fmt;
+    use tracing_subscriber::layer::SubscriberExt;
+    use uuid::Uuid;
 
     /// panic 必须被兜成统一的 ErrorBody JSON,且原始 panic 信息不泄露给客户端。
     #[tokio::test]
@@ -554,6 +562,99 @@ mod tests {
         let seen = seen.lock().unwrap().join(" ");
         assert!(seen.contains(&format!("user_id={user}")), "{seen}");
         assert!(seen.contains(&format!("tenant_id={tenant}")), "{seen}");
+    }
+
+    /// 收日志输出的缓冲(`fmt` 层的 writer)。
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl LogBuffer {
+        fn take(&self) -> String {
+            String::from_utf8(mem::take(&mut *self.0.lock().unwrap())).unwrap()
+        }
+    }
+
+    impl Write for LogBuffer {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// 走一遍「建 span → 响应 → 记访问日志」,返回打出来的那一行。
+    fn access_log_line(user: Option<AuthUser>, log_as_json: bool) -> String {
+        let buffer = LogBuffer::default();
+        let writer = buffer.clone();
+        let layer = fmt::layer()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || writer.clone());
+        let registry = tracing_subscriber::registry();
+        let subscriber: Dispatch = if log_as_json {
+            registry.with(layer.json()).into()
+        } else {
+            registry.with(layer).into()
+        };
+        dispatcher::with_default(&subscriber, || {
+            let mut request = Request::get("/api/v1/frontend/widgets?page=1")
+                .header("x-request-id", "r-1")
+                .body(Body::empty())
+                .unwrap();
+            if let Some(user) = user {
+                request.extensions_mut().insert(user);
+            }
+            let span = make_http_span(&request);
+            let _entered = span.enter();
+            let response = StatusCode::CREATED.into_response();
+            on_http_response(&response, Duration::from_millis(12), &span);
+        });
+        buffer.take()
+    }
+
+    /// 访问日志的一行**逐字**不变(日志采集按字段名取值):租户成员带用户和组织,平台上下文只带用户,没登录的两个都没有
+    /// (不是空串、也不是 null)。
+    #[test]
+    fn access_log_line_is_stable() {
+        let id = Uuid::from_u128(7);
+        let tenant = Uuid::from_u128(1);
+        let platform_admin = || AuthUser::new(id, "u".into(), vec![]);
+        let member = || platform_admin().in_tenant(tenant, vec![]);
+        let json_span = |identity: &str| {
+            format!(
+                r#"{{"method":"GET","path":"/api/v1/frontend/widgets","request_id":"r-1","route":"","status":201,{identity}"name":"http"}}"#
+            )
+        };
+        for (user, identity) in [
+            (
+                Some(member()),
+                format!(r#""tenant_id":"{tenant}","user_id":"{id}","#),
+            ),
+            (Some(platform_admin()), format!(r#""user_id":"{id}","#)),
+            (None, String::new()),
+        ] {
+            let span = json_span(&identity);
+            assert_eq!(
+                access_log_line(user, true),
+                format!(
+                    r#"{{"level":"INFO","fields":{{"message":"finished processing request","status":201,"latency_ms":12}},"target":"baserust::app::router","span":{span},"spans":[{span}]}}"#
+                ) + "\n"
+            );
+        }
+        for (user, identity) in [
+            (Some(member()), format!(" user_id={id} tenant_id={tenant}")),
+            (Some(platform_admin()), format!(" user_id={id}")),
+            (None, String::new()),
+        ] {
+            assert_eq!(
+                access_log_line(user, false),
+                format!(
+                    " INFO http{{method=GET path=/api/v1/frontend/widgets route= request_id=r-1{identity} status=201}}: \
+                     baserust::app::router: finished processing request status=201 latency_ms=12\n"
+                )
+            );
+        }
     }
 
     /// 横切错误契约:**超时也回统一 `ErrorBody`**(408 + `{code:"timeout"}`),不是空体。

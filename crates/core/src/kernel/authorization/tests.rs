@@ -716,3 +716,119 @@ fn hidden_accounts_are_owner_holders() {
     assert!(!is_hidden_account(&names(&["editor", "admin"])));
     assert!(!is_hidden_account(&names(&["Owner", "OWNER"])));
 }
+
+/// 一次判定的结果(`AppError` 不能直接比较)。
+#[derive(Debug, PartialEq, Eq)]
+enum Decision {
+    Allowed,
+    Forbidden,
+    TenantRequired,
+}
+
+fn decision(result: Result<(), AppError>) -> Decision {
+    match result {
+        Ok(()) => Decision::Allowed,
+        Err(AppError::Forbidden) => Decision::Forbidden,
+        Err(AppError::TenantRequired) => Decision::TenantRequired,
+        Err(other) => panic!("授权判定不该出别的错误: {other:?}"),
+    }
+}
+
+/// 判定和「把角色展开成权限集、再看在不在里面」逐项一致:平台 / 租户角色的组合 × 有没有当前租户 × 令牌 scope ×
+/// 每个权限,外加后台准入。判定可以不真的展开,结果不能变。
+#[test]
+fn every_decision_matches_the_expanded_permission_set() {
+    let policy = Policy::new(
+        RoleName::ALL
+            .iter()
+            .map(|role| (role.as_str().to_owned(), role.default_permissions()))
+            .chain([
+                // 闭集外的角色名:载入不过滤,两种作用域的权限都有
+                (
+                    "mixed".to_owned(),
+                    vec![
+                        Permission::UsersAdmin,
+                        Permission::WidgetReadAll,
+                        Permission::ContentWriteAll,
+                    ],
+                ),
+                ("empty".to_owned(), vec![]),
+            ]),
+    );
+    let role_sets: [&[&str]; 12] = [
+        &[],
+        &["owner"],
+        &["superadmin"],
+        &["platform_admin"],
+        &["admin"],
+        &["user"],
+        &["mixed"],
+        &["empty"],
+        &["no-such-role"],
+        &["user", "admin"],
+        &["no-such-role", "mixed", "platform_admin"],
+        &["admin", "admin"],
+    ];
+    let scopes: [&[Permission]; 6] = [
+        &[],
+        &[Permission::WidgetRead],
+        &[Permission::WidgetReadAll],
+        &[Permission::UsersAdmin, Permission::ContentWriteAll],
+        &[Permission::AdminLogin],
+        &Permission::ALL,
+    ];
+    for platform_roles in role_sets {
+        for tenant_roles in role_sets {
+            for current_tenant in [None, Some(DEFAULT_TENANT_ID.as_uuid())] {
+                let mut identity = user(platform_roles);
+                identity.tenant_id = current_tenant;
+                identity.tenant_roles = tenant_roles.iter().map(|s| s.to_string()).collect();
+                let granted = policy.permissions_of(&identity);
+                for scope in scopes {
+                    let expected = |permission: Permission| {
+                        let in_scope = scope.is_empty()
+                            || scope.iter().any(|held| {
+                                *held == permission || held.implies().contains(&permission)
+                            });
+                        if permission.scope() == PermissionScope::Tenant && current_tenant.is_none()
+                        {
+                            Decision::TenantRequired
+                        } else if in_scope && granted.contains(&permission) {
+                            Decision::Allowed
+                        } else {
+                            Decision::Forbidden
+                        }
+                    };
+                    let context = format!(
+                        "平台 {platform_roles:?} 租户 {tenant_roles:?} 当前租户 {current_tenant:?} scope {scope:?}"
+                    );
+                    for permission in Permission::ALL {
+                        assert_eq!(
+                            decision(policy.require_scoped(&identity, scope, permission)),
+                            expected(permission),
+                            "{permission:?}: {context}"
+                        );
+                    }
+                    let holds_platform_permission = granted
+                        .iter()
+                        .any(|permission| permission.scope() == PermissionScope::Platform);
+                    let expected_entry = if admin_entry_permissions()
+                        .into_iter()
+                        .any(|permission| expected(permission) == Decision::Allowed)
+                    {
+                        Decision::Allowed
+                    } else if current_tenant.is_none() && !holds_platform_permission {
+                        Decision::TenantRequired
+                    } else {
+                        Decision::Forbidden
+                    };
+                    assert_eq!(
+                        decision(policy.require_admin_entry(&identity, scope)),
+                        expected_entry,
+                        "后台准入: {context}"
+                    );
+                }
+            }
+        }
+    }
+}
