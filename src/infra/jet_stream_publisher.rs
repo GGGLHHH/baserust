@@ -52,6 +52,8 @@ const ATOMIC_BATCH_MIN: usize = 256;
 const ENQUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// server 端去重窗口:同一 `Nats-Msg-Id` 在此窗口内重复 publish 只落一次 —— relay 崩溃重试的安全网。
+/// 它不保证「恰好一次」:其实已经进流、但确认没收到,又断线超过这么久才重发,就会再落一份(见 [`publish_preferring_whole`])。
+/// 不为此拉长窗口:窗口里的去重键全在 NATS 的内存里;消费端按编号幂等,重复的那份不改变结果。
 const DUPLICATE_WINDOW: Duration = Duration::from_secs(120);
 
 /// JetStream 发布端。持有 `Context`(内部即 `Client` 的 Arc 句柄,廉价 Clone)。
@@ -224,9 +226,13 @@ impl EventPublisher for JetStreamPublisher {
 
 /// 条数多(见 [`ATOMIC_BATCH_MIN`])先试整批,没成就退回逐条:发一截就返回,调用方标记之后拿剩下的再来,那时重新试整批。
 ///
-/// 退回总是安全的,不管原子批没成是因为什么:它要么整批在流里(确认丢了、超时了),逐条重发时每一条都被去重键认出来;要么
-/// 一条都不在,逐条发就是第一次发。晚到的原子批也插不进来 —— 逐条已经发过的去重键会让它整批被拒。上一个进程发到一半就
-/// 退出、有几条已经在流里时,同样是整批被拒、逐条补齐。
+/// 不管整批没成是因为什么,退回逐条都**不会乱序、不会丢**:
+/// - 一条都没进流:逐条发就是第一次发;
+/// - 其实整批进流了,只是确认没收到:重发的每一条都由去重键认出来。晚到的整批同理插不进来 —— 逐条发过的去重键会让它整批被拒;
+/// - 上一个进程发到一半就没了、有几条已经在流里:整批被拒,逐条补齐。
+///
+/// **但可能重复**:去重键只管最近 [`DUPLICATE_WINDOW`]。整批进了流、确认丢了,又断线超过这个窗口才重发,流里就多出一份(最多一轮
+/// 取的量),照样是按先后排的。投递本来就是至少一次,消费端按编号幂等,多出来的那份什么也不改。
 async fn publish_preferring_whole<P: AtomicBatches>(
     publisher: &P,
     events: &[OutboundEvent<'_>],

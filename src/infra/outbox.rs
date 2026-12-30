@@ -168,7 +168,10 @@ struct PublishedBatch {
 
 /// 通用发件箱中继:轮询 [`OutboxSource`] → 按 id 升序整批发布到 [`EventPublisher`] →
 /// 只标记发布成功的前缀。发布失败即停止本批(避免标记未发的、避免乱序),
-/// 未标记的记录留到下一轮重试 —— at-least-once,JetStream `Nats-Msg-Id` 去重兜底。
+/// 未标记的记录留到下一轮重试。
+///
+/// **投递是至少一次**:确认丢了,或者发完还没标记进程就没了,都会再发一遍。JetStream 按 `Nats-Msg-Id` 去重,但只记得最近一段
+/// 时间的(`jet_stream_publisher` 的去重窗口);隔得更久才重发的,流里会多出一份,最多一轮取的量。所以消费端要按编号幂等。
 pub struct OutboxRelay {
     /// 指标 / 链路里的来源名(`idm` / `app`),见 [`OutboxRelay::named`]。
     name: &'static str,
