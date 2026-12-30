@@ -13,6 +13,8 @@
     reason = "各 http_* 测试文件按需取用,单个测试 crate 里总有用不到的帮手"
 )]
 
+pub mod faulty_contents;
+
 use baserust::app;
 use bytes::Bytes;
 use futures_util::Stream;

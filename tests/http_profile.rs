@@ -29,6 +29,7 @@ use std::sync::Arc;
 use baserust::app::adapters::ContentAvatarProbe;
 use baserust::features::profile::{InMemoryProfileRepo, ProfileService};
 use baserust::kernel::authorization::Permission;
+use http_support::faulty_contents::{Broken, FaultyContents};
 use http_support::{
     ADMIN, Client, DEFAULT_TENANT, OWNER, PASSWORD, SUPERADMIN, TestServer, USER, expect,
     expect_error, expect_json, mint, owner_token, superadmin_token, user_token,
@@ -1046,6 +1047,54 @@ async fn avatar_dangling_after_content_delete_degrades() {
         "not_found",
     )
     .await;
+}
+
+/// 内容库读失败时(整个读不出来,或者只有元数据读不出来):头像端点按「头像不可用」答 404(不是 500);
+/// 读资料降级 avatar_url=null;绑定头像要先校验,校验不了 → 500。库恢复后一切照旧。
+#[tokio::test]
+async fn content_read_failure_degrades_reads_but_fails_binding() {
+    let faulty = Arc::new(FaultyContents::default());
+    let repo = Arc::clone(&faulty);
+    let server = TestServer::start_with(move |state| {
+        let contents = AppContentService::new(
+            repo,
+            Arc::new(content::InMemoryObjectRepo::new()),
+            Arc::new(content::InMemoryObjectStore::new()),
+            "memory",
+        );
+        state.profiles = ProfileService::new(
+            Arc::new(InMemoryProfileRepo::new()),
+            Arc::new(ContentAvatarProbe::new(contents.clone())),
+        );
+        state.contents = contents;
+    })
+    .await;
+    let (alice, user_id) = fresh_user(&server);
+    let content_id = my_avatar_id(&alice, "image/png").await;
+
+    for broken in [Broken::AllReads, Broken::Metadata] {
+        faulty.set_broken(broken);
+        expect_error(
+            alice.get(&avatar_path(&user_id)).await,
+            StatusCode::NOT_FOUND,
+            "not_found",
+        )
+        .await;
+        let me = expect_json(alice.get(ME).await, StatusCode::OK).await;
+        assert!(me["avatar_url"].is_null(), "探测失败应降级 null: {me}");
+        assert_eq!(me["avatar_content_id"], content_id, "原始引用保留");
+        expect_error(
+            put_my_avatar_id(&alice, &content_id).await,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+        )
+        .await;
+    }
+
+    faulty.set_broken(Broken::Nothing);
+    expect_avatar_bytes(alice.get(&avatar_path(&user_id)).await, "image/png").await;
+    let me = expect_json(alice.get(ME).await, StatusCode::OK).await;
+    assert_eq!(me["avatar_url"], avatar_path(&user_id));
 }
 
 /// 持 write:all 的平台角色(系统所有者)也不能把**自己的**头像绑成别人的头像(content 的 owner 必须是目标用户)。
