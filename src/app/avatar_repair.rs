@@ -22,13 +22,15 @@
 //!   之后只看那以后改过的资料,不再每次启动把全部头像读一遍。
 //! - `seed` CLI 的 [`repair_legacy_avatars`]:不看记录,强制全量。
 //!
+//! 记录只为省时间,不为它拦启动:读不了就全量修,写不了就不记(比如换了 system 账号、老表的权限没补授),各打一条 WARN。
+//!
 //! 为什么记的是时刻、不是「修过了」:程序可以只退版本、不动库(换回旧镜像、本机切分支)。旧程序跑着的时候改过的头像,`profiles` 的
 //! `updated_at`(触发器盖的,哪个版本写都有)必然晚于记录,再升级时会被重新看到。库一起退的情况见迁移 0901 里的说明。
 
 use std::collections::{HashMap, HashSet};
 
 use anyhow::Context;
-use sqlx::{FromRow, PgConnection, PgPool};
+use sqlx::{Connection, FromRow, PgConnection, PgPool};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
@@ -100,9 +102,10 @@ pub async fn repair_new_legacy_avatars(
         .acquire()
         .await
         .context("content system 池取连接失败")?;
-    let checked_at = checked_at(&mut connection)
-        .await
-        .context("读旧头像修到哪了失败")?;
+    let checked_at = checked_at(&mut connection).await.unwrap_or_else(|error| {
+        tracing::warn!(%error, "读不到旧头像修到哪了,这次全量修");
+        None
+    });
     drop(connection);
     repair(
         pools,
@@ -128,19 +131,20 @@ async fn can_record(connection: &mut PgConnection) -> sqlx::Result<bool> {
         .await
 }
 
-/// 记下修到哪了。几个实例同时启动时取晚的那个。
-async fn record(connection: &mut PgConnection, checked_at: OffsetDateTime) -> sqlx::Result<()> {
-    if can_record(connection).await? {
+/// 记下修到哪了。几个实例同时启动时取晚的那个。跑在保存点里:写不进去只丢这条记录,同一个事务里的修复照常。
+async fn record(transaction: &mut PgConnection, checked_at: OffsetDateTime) -> sqlx::Result<()> {
+    let mut savepoint = transaction.begin().await?;
+    if can_record(&mut savepoint).await? {
         sqlx::query(
             "insert into avatar_repair (checked_at) values ($1) \
              on conflict (singleton) do update set \
                checked_at = greatest(avatar_repair.checked_at, excluded.checked_at)",
         )
         .bind(checked_at)
-        .execute(connection)
+        .execute(&mut *savepoint)
         .await?;
     }
-    Ok(())
+    savepoint.commit().await
 }
 
 /// 全量修一遍,不看修没修过(见模块注释)。
@@ -189,9 +193,9 @@ async fn repair(
         .await
         .context("content system 池开事务失败")?;
     // 和下面的修复同一个事务:修到一半失败,记录也不留。
-    record(&mut transaction, checked_at)
-        .await
-        .context("记旧头像修到哪了失败")?;
+    if let Err(error) = record(&mut transaction, checked_at).await {
+        tracing::warn!(%error, "记不下旧头像修到哪了,下次启动还会再修一遍");
+    }
     if referenced.is_empty() {
         transaction.commit().await.context("提交旧头像修复失败")?;
         return Ok(report);
