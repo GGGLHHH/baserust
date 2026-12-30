@@ -30,12 +30,30 @@ pub enum PageGathering {
     AllMatches,
 }
 
+/// 抽样结果:看了 `sampled` 个,其中 `matched` 个符合条件。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sample {
+    pub matched: i64,
+    pub sampled: i64,
+}
+
 impl PageGathering {
-    /// 由抽样结果决定:抽了 `sampled` 行,其中 `matched` 行符合条件。
+    /// 抽的是列表最前面的一批行:这里面常见,一页很快就能凑满。
     #[must_use]
-    pub fn from_sample(matched: i64, sampled: i64) -> Self {
-        if matched * 100 > sampled * COMMON_PERCENT {
+    pub fn from_first_rows(rows: Sample) -> Self {
+        if rows.matched * 100 > rows.sampled * COMMON_PERCENT {
             Self::InOrder
+        } else {
+            Self::AllMatches
+        }
+    }
+
+    /// 从整张表里随机抽了几十个数据页。前后脚写入的行在同一页上、又常常长得像(连号的用户名),抽到那一页会显得很多,所以还要看
+    /// 符合条件的行散不散:过半的页上都有才算常见。
+    #[must_use]
+    pub fn from_random_pages(rows: Sample, pages: Sample) -> Self {
+        if pages.matched * 2 > pages.sampled {
+            Self::from_first_rows(rows)
         } else {
             Self::AllMatches
         }
@@ -64,6 +82,43 @@ pub fn contains_pattern(term: &str) -> String {
 mod tests {
     use super::*;
 
+    /// 一页上全是、别的页上一个没有:按行数算 5%,其实很少见。
+    #[test]
+    fn matches_crowded_on_one_page_are_not_common() {
+        let rows = Sample {
+            matched: 50,
+            sampled: 1_000,
+        };
+        for (matched, expected) in [
+            (1, PageGathering::AllMatches),
+            (10, PageGathering::AllMatches),
+            (11, PageGathering::InOrder),
+        ] {
+            let pages = Sample {
+                matched,
+                sampled: 20,
+            };
+            assert_eq!(
+                PageGathering::from_random_pages(rows, pages),
+                expected,
+                "{matched} 页"
+            );
+        }
+        // 散在每一页上、但每页只有零星几行:仍按行数算。
+        let sparse = Sample {
+            matched: 20,
+            sampled: 1_000,
+        };
+        let everywhere = Sample {
+            matched: 20,
+            sampled: 20,
+        };
+        assert_eq!(
+            PageGathering::from_random_pages(sparse, everywhere),
+            PageGathering::AllMatches
+        );
+    }
+
     #[test]
     fn common_matches_are_read_in_order_and_rare_ones_gathered_first() {
         for (matched, sampled, expected) in [
@@ -76,7 +131,7 @@ mod tests {
             (1, 10, PageGathering::InOrder),
         ] {
             assert_eq!(
-                PageGathering::from_sample(matched, sampled),
+                PageGathering::from_first_rows(Sample { matched, sampled }),
                 expected,
                 "{matched}/{sampled}"
             );

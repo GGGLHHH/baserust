@@ -22,7 +22,7 @@ use crate::features::auth_audit::model::{
 };
 use crate::infra::offset_window::{OffsetWindow, ScanFrom, total_from_page};
 use crate::infra::page_gathering::{
-    BEGIN_GATHERING, PageGathering, SAMPLE_ROWS, contains_pattern, has_grams,
+    BEGIN_GATHERING, PageGathering, SAMPLE_ROWS, Sample, contains_pattern, has_grams,
 };
 use crate::infra::pg::{BEGIN_READ_SNAPSHOT, saturating_i64};
 use crate::infra::rollup_range::{RollupRange, TimeBounds, cell_start};
@@ -357,13 +357,6 @@ struct EventSearch<'query> {
     gathering: PageGathering,
 }
 
-/// 最新的一批事件,其中多少含搜索词。
-#[derive(FromRow)]
-struct Sample {
-    matched: i64,
-    sampled: i64,
-}
-
 /// 一页事件,和顺手带回来的总数。
 struct EventWindow {
     rows: Vec<AuthEventRow>,
@@ -498,12 +491,12 @@ impl PgAuthEventRepo {
             )
             .push_bind(SAMPLE_ROWS)
             .push(") event");
-        let Sample { matched, sampled } = query
+        let (matched, sampled): (i64, i64) = query
             .build_query_as()
             .fetch_one(connection)
             .await
             .map_err(internal)?;
-        Ok(PageGathering::from_sample(matched, sampled))
+        Ok(PageGathering::from_first_rows(Sample { matched, sampled }))
     }
 
     async fn list_page(

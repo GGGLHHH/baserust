@@ -30,7 +30,7 @@ use crate::features::search::model::{
 use crate::features::search::search_index_repo::SearchIndexRepo;
 use crate::infra::offset_window::{OffsetWindow, ScanFrom, total_from_page};
 use crate::infra::page_gathering::{
-    BEGIN_GATHERING, PageGathering, SAMPLE_ROWS, contains_pattern, has_grams,
+    BEGIN_GATHERING, PageGathering, SAMPLE_ROWS, Sample, contains_pattern, has_grams,
 };
 use crate::infra::pg;
 use crate::kernel::app_error::AppError;
@@ -474,11 +474,13 @@ async fn tallied_total(
     Ok(u64::try_from(total).unwrap_or_default())
 }
 
-/// 随机抽的一批账号,其中多少符合条件。
+/// 随机抽的几十个数据页:多少行符合条件、散在多少页上。
 #[derive(FromRow)]
-struct Sample {
-    matched: i64,
-    sampled: i64,
+struct AccountSample {
+    matched_rows: i64,
+    sampled_rows: i64,
+    matched_pages: i64,
+    sampled_pages: i64,
 }
 
 /// 账号列表的一页怎么取(见 `infra::page_gathering`)。没有过滤条件的按顺序走;有的先抽样:按页随机抽([`SAMPLE_ROWS`] 行左右,
@@ -490,16 +492,18 @@ async fn account_gathering(
     if counted_by_tally(Target::Accounts, filter) {
         return Ok(PageGathering::InOrder);
     }
-    let Sample { matched, sampled }: Sample = sqlx::query_as(
-        "select count(*) filter (where username is not null and not deleted \
-                                   and ($1::text is null or username ilike $1 or display_name ilike $1) \
-                                   and ($2::text is null or username ilike $2) \
-                                   and ($3::text[] is null or roles && $3) \
-                                   and ($4::timestamptz is null or created_at >= $4) \
-                                   and ($5::timestamptz is null or created_at <= $5)) as matched, \
-                count(*) as sampled \
-         from account_index tablesample system \
-              (least(100, 100 * $6::float8 / greatest((select visible from account_index_tally), 1)))",
+    let sample: AccountSample = sqlx::query_as(
+        "select count(*) filter (where matches) as matched_rows, count(*) as sampled_rows, \
+                count(distinct page) filter (where matches) as matched_pages, count(distinct page) as sampled_pages \
+         from (select (ctid::text::point)[0] as page, \
+                      username is not null and not deleted \
+                      and ($1::text is null or username ilike $1 or display_name ilike $1) is true \
+                      and ($2::text is null or username ilike $2) \
+                      and ($3::text[] is null or roles && $3) \
+                      and ($4::timestamptz is null or created_at >= $4) is true \
+                      and ($5::timestamptz is null or created_at <= $5) is true as matches \
+               from account_index tablesample system \
+                    (least(100, 100 * $6::float8 / greatest((select visible from account_index_tally), 1)))) sample",
     )
     .bind(search_term(filter.query.as_deref()).map(contains_pattern))
     .bind(search_term(filter.username.as_deref()).map(contains_pattern))
@@ -510,7 +514,16 @@ async fn account_gathering(
     .fetch_one(connection)
     .await
     .map_err(internal)?;
-    Ok(PageGathering::from_sample(matched, sampled))
+    Ok(PageGathering::from_random_pages(
+        Sample {
+            matched: sample.matched_rows,
+            sampled: sample.sampled_rows,
+        },
+        Sample {
+            matched: sample.matched_pages,
+            sampled: sample.sampled_pages,
+        },
+    ))
 }
 
 /// 成员列表的一页怎么取。带总数又有过滤条件时反正要把本组织过一遍才数得出来,就一遍做完;不带总数、或者 cursor 翻页时

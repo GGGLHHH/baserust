@@ -14,7 +14,9 @@ use super::store::{
     Severity, StoredLog, Tier, hour_start,
 };
 use crate::infra::offset_window::{OffsetWindow, ScanFrom, total_from_page};
-use crate::infra::page_gathering::{BEGIN_GATHERING, PageGathering, SAMPLE_ROWS, contains_pattern};
+use crate::infra::page_gathering::{
+    BEGIN_GATHERING, PageGathering, SAMPLE_ROWS, Sample, contains_pattern,
+};
 use crate::infra::pg::{BEGIN_READ_SNAPSHOT, saturating_i64};
 use crate::infra::rollup_range::{RollupRange, TimeBounds};
 use crate::kernel::time_range::TimeRange;
@@ -336,10 +338,10 @@ impl PgOpsStore {
         .push_bind(SAMPLE_ROWS)
         .push(") newest");
         let row = sql.build().fetch_one(connection).await?;
-        Ok(PageGathering::from_sample(
-            row.try_get("matched")?,
-            row.try_get("sampled")?,
-        ))
+        Ok(PageGathering::from_first_rows(Sample {
+            matched: row.try_get("matched")?,
+            sampled: row.try_get("sampled")?,
+        }))
     }
 
     async fn log_page(
