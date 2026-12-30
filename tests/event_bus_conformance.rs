@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use baserust::features::widget::{EventBus, MemoryEventBus, WidgetEvent};
 use baserust::kernel::tenant_id::{DEFAULT_TENANT_ID, TenantId};
-use tokio::time::timeout;
+use tokio::time::{self, timeout};
 use uuid::Uuid;
 
 /// 契约里发事件用的租户(默认租户;第 4 条用例另起一个租户验证租户随负载往返)。
@@ -90,6 +90,63 @@ async fn event_bus_contract(bus: &dyn EventBus) {
     );
 }
 
+/// 一个新租户:共用的 PG 频道 / NATS subject 上可能有别的测试在发事件,按租户就分得清哪些是自己的。
+fn fresh_tenant() -> TenantId {
+    TenantId::try_new(Uuid::now_v7()).unwrap()
+}
+
+fn deleted(tenant_id: TenantId, id: Uuid) -> WidgetEvent {
+    WidgetEvent::Deleted {
+        tenant_id,
+        id,
+        created_by: None,
+    }
+}
+
+/// 5s 内等到 `tenant` 的下一条事件,别的租户的跳过。
+async fn next_of(subscription: &mut dyn EventSubscription, tenant: TenantId) -> WidgetEvent {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let event = subscription.recv().await.expect("总线不应关闭");
+            if event.tenant_id() == tenant {
+                return event;
+            }
+        }
+    })
+    .await
+    .expect("5s 内应收到事件")
+}
+
+/// 顺序:同一个发布方连着发的事件,每个订阅者都按发的顺序、一条不少地收到。
+async fn events_keep_their_order(bus: &dyn EventBus) {
+    let tenant = fresh_tenant();
+    let mut first = bus.subscribe().await.unwrap();
+    let mut second = bus.subscribe().await.unwrap();
+    let sent: Vec<WidgetEvent> = (0..50).map(|_| deleted(tenant, Uuid::now_v7())).collect();
+    for event in &sent {
+        bus.publish(event.clone()).await;
+    }
+    for subscription in [&mut first, &mut second] {
+        for expected in &sent {
+            assert_eq!(next_of(&mut **subscription, tenant).await, *expected);
+        }
+    }
+}
+
+#[tokio::test]
+async fn memory_events_keep_their_order() {
+    events_keep_their_order(&MemoryEventBus::new()).await;
+}
+
+/// 频道上可能出现的坏负载:不是 JSON、不认识的事件类型、没带租户、租户是 nil。
+#[cfg(any(feature = "pg-conformance", feature = "nats-conformance"))]
+const BAD_PAYLOADS: [&str; 4] = [
+    "not json",
+    r#"{"type":"exploded","tenant_id":"00000000-0000-0000-0000-000000000001"}"#,
+    r#"{"type":"deleted","id":"00000000-0000-0000-0000-000000000001","created_by":null}"#,
+    r#"{"type":"deleted","tenant_id":"00000000-0000-0000-0000-000000000000","id":"00000000-0000-0000-0000-000000000001","created_by":null}"#,
+];
+
 #[tokio::test]
 async fn memory_satisfies_event_bus_contract() {
     event_bus_contract(&MemoryEventBus::new()).await;
@@ -147,6 +204,51 @@ mod pg {
     async fn pg_satisfies_event_bus_contract(pool: PgPool) {
         event_bus_contract(&PgEventBus::new(pool)).await;
     }
+
+    #[sqlx::test(migrations = false)]
+    async fn pg_events_keep_their_order(pool: PgPool) {
+        events_keep_their_order(&PgEventBus::new(pool)).await;
+    }
+
+    /// 坏负载跳过,不断流:后面的好事件照收。
+    #[sqlx::test(migrations = false)]
+    async fn pg_bad_payloads_are_skipped(pool: PgPool) {
+        let bus = PgEventBus::new(pool.clone());
+        let mut subscription = bus.subscribe().await.unwrap();
+        for payload in BAD_PAYLOADS {
+            sqlx::query("select pg_notify('widget_events', $1)")
+                .bind(payload)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let good = deleted(fresh_tenant(), Uuid::now_v7());
+        bus.publish(good.clone()).await;
+        assert_eq!(next_of(&mut *subscription, good.tenant_id()).await, good);
+    }
+
+    /// 监听的连接被掐断:自动重连、流不断(断开期间的事件丢了就丢了,契约如此)。
+    #[sqlx::test(migrations = false)]
+    async fn pg_subscription_survives_a_dropped_connection(pool: PgPool) {
+        let bus = PgEventBus::new(pool.clone());
+        let tenant = fresh_tenant();
+        let mut subscription = bus.subscribe().await.unwrap();
+        let receiving = tokio::spawn(async move { next_of(&mut *subscription, tenant).await });
+        let killed: Vec<bool> = sqlx::query_scalar(
+            "select pg_terminate_backend(pid) from pg_stat_activity \
+              where datname = current_database() and pid <> pg_backend_pid() and query ilike 'listen %'",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(killed, [true], "应该正好有一条连接在监听");
+        // 重连要一点时间,期间发的收不到:隔一会儿发一条,直到收到为止(收不到由 next_of 的 5s 兜住)。
+        while !receiving.is_finished() {
+            bus.publish(deleted(tenant, Uuid::now_v7())).await;
+            time::sleep(Duration::from_millis(100)).await;
+        }
+        receiving.await.expect("重连之后应继续收到事件");
+    }
 }
 
 // ── 入口 3:NATS(需 --features nats-conformance + 跑着的 nats,`just up` 含;用 `just test-nats`)──
@@ -164,5 +266,35 @@ mod nats {
             .await
             .expect("需要跑着的 NATS(先 just up)");
         event_bus_contract(&bus).await;
+    }
+
+    #[tokio::test]
+    async fn nats_events_keep_their_order() {
+        let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://localhost:2224".to_owned());
+        let bus = NatsEventBus::try_new(&url)
+            .await
+            .expect("需要跑着的 NATS(先 just up)");
+        events_keep_their_order(&bus).await;
+    }
+
+    /// 坏负载跳过,不断流:后面的好事件照收。
+    #[tokio::test]
+    async fn nats_bad_payloads_are_skipped() {
+        let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://localhost:2224".to_owned());
+        let bus = NatsEventBus::try_new(&url)
+            .await
+            .expect("需要跑着的 NATS(先 just up)");
+        let mut subscription = bus.subscribe().await.unwrap();
+        let client = async_nats::connect(&url).await.unwrap();
+        for payload in BAD_PAYLOADS {
+            client
+                .publish("widget.events", payload.into())
+                .await
+                .unwrap();
+        }
+        client.flush().await.unwrap();
+        let good = deleted(fresh_tenant(), Uuid::now_v7());
+        bus.publish(good.clone()).await;
+        assert_eq!(next_of(&mut *subscription, good.tenant_id()).await, good);
     }
 }

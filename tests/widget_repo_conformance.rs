@@ -5,11 +5,13 @@
 //! 内存入口:默认 `cargo test` 就跑(零 DB)。
 //! PG 入口:`cargo test --features pg-conformance`(DATABASE_URL 连 app_owner 建库迁移、仓储走运行时账号 app;用 `just test-pg`)。
 
+use baserust::features::widget::model::Widget;
 use baserust::features::widget::{WidgetRepo, WidgetSortField};
 use baserust::kernel::app_error::AppError;
 use baserust::kernel::pagination::{CursorAnchor, PageInfo, PageParams};
 use baserust::kernel::sort_order::SortOrder;
 use baserust::kernel::tenant_id::TenantId;
+use futures_util::future;
 use uuid::Uuid;
 
 /// 契约唯一真相源。内存与 PG 都调它 —— 加实现/加断言只改这一处。
@@ -627,6 +629,271 @@ async fn widget_repo_contract(repo: &dyn WidgetRepo, tenant: TenantId) {
     );
 }
 
+/// 列表的四种排法(两个排序字段 × 两个方向)。
+const SORTS: [(WidgetSortField, SortOrder); 4] = [
+    (WidgetSortField::CreatedAt, SortOrder::Desc),
+    (WidgetSortField::CreatedAt, SortOrder::Asc),
+    (WidgetSortField::Name, SortOrder::Desc),
+    (WidgetSortField::Name, SortOrder::Asc),
+];
+
+/// 参照答案:把活着的行放在内存里,按同样的口径过滤、排序。
+fn expected_rows(
+    alive: &[Widget],
+    owner: Option<&str>,
+    (sort_by, order): (WidgetSortField, SortOrder),
+) -> Vec<Widget> {
+    let mut rows: Vec<Widget> = alive
+        .iter()
+        .filter(|widget| owner.is_none_or(|owner| widget.created_by.as_deref() == Some(owner)))
+        .cloned()
+        .collect();
+    rows.sort_by(|left, right| {
+        let key = match sort_by {
+            WidgetSortField::CreatedAt => left.created_at.cmp(&right.created_at),
+            WidgetSortField::Name => left.name.cmp(&right.name),
+        };
+        let ascending = key.then_with(|| left.id.cmp(&right.id));
+        match order {
+            SortOrder::Asc => ascending,
+            SortOrder::Desc => ascending.reverse(),
+        }
+    });
+    rows
+}
+
+/// **每一页都和参照一致**:每种排序 × 两个方向 × 有没有创建人过滤 × 各种页大小(1 条、除不尽、差一条满、刚好一页、
+/// 多一条、一页装下还有余),从第一页翻到越界两页 —— 行(逐字段)、顺序、总数、总页数都对。cursor 逐页走完也是同一个序列。
+/// 怎么数总数、从哪头扫、分几步取,都不许看出差别。
+async fn every_page_matches_the_reference(repo: &dyn WidgetRepo) {
+    let tenant = fresh_tenant();
+    repo.create(fresh_tenant(), "别的组织的行".into(), Some("u1".into()))
+        .await
+        .unwrap();
+    // 名字的顺序和创建的顺序错开;大小写、中文、带重音的都有(按字节序排)。
+    let names = [
+        "m-07", "Banana", "m-03", "apple", "苹果", "m-11", "Äpfel", "m-01", "zebra", "m-05", "Zoo",
+        "m-09", "香蕉", "m-02", "a", "m-10", "A", "m-04", "~", "m-08", "0", "m-06", "é",
+    ];
+    let mut alive = Vec::new();
+    for (i, name) in names.into_iter().enumerate() {
+        let owner = ["u1", "u1", "u2"][i % 3];
+        let widget = repo
+            .create(tenant, name.into(), Some(owner.into()))
+            .await
+            .unwrap();
+        alive.push(widget);
+    }
+    // 三行软删(头、尾、中间各一):哪一页、哪个总数里都不该有。
+    for i in [22, 9, 0] {
+        let widget = alive.remove(i);
+        repo.soft_delete(tenant, widget.id, None).await.unwrap();
+    }
+
+    for owner in [None, Some("u1"), Some("u2"), Some("没建过的人")] {
+        for sort in SORTS {
+            let expected = expected_rows(&alive, owner, sort);
+            let len = expected.len();
+            let mut sizes = vec![1, 3, len.saturating_sub(1), len, len + 1, 100];
+            sizes.retain(|size| *size > 0);
+            sizes.dedup();
+            for size in sizes {
+                for page in 1..=len.div_ceil(size) + 2 {
+                    for with_total in [true, false] {
+                        let got = repo
+                            .list(
+                                tenant,
+                                &PageParams::Offset {
+                                    page: page as u64,
+                                    size: size as u64,
+                                    with_total,
+                                },
+                                owner,
+                                sort.0,
+                                sort.1,
+                            )
+                            .await
+                            .unwrap();
+                        let context = format!("{owner:?} {sort:?} page={page} size={size}");
+                        let rows: Vec<Widget> = expected
+                            .iter()
+                            .skip((page - 1) * size)
+                            .take(size)
+                            .cloned()
+                            .collect();
+                        assert_eq!(got.items, rows, "{context}");
+                        let info = PageInfo::Offset {
+                            page: page as u64,
+                            size: size as u64,
+                            total: with_total.then_some(len as u64),
+                            total_pages: with_total.then_some(len.div_ceil(size) as u64),
+                        };
+                        assert_eq!(got.page_info, info, "{context}");
+                    }
+                }
+            }
+            for limit in [1, 3, len.max(1), 100] {
+                let walked = walk_cursor(repo, tenant, owner, sort, limit as u64).await;
+                assert_eq!(walked, expected, "cursor {owner:?} {sort:?} limit={limit}");
+            }
+        }
+    }
+}
+
+/// 用 cursor 从头翻到尾,拼成一串。翻不完(漏了严格不等)就 panic,不挂死。
+async fn walk_cursor(
+    repo: &dyn WidgetRepo,
+    tenant: TenantId,
+    owner: Option<&str>,
+    (sort_by, order): (WidgetSortField, SortOrder),
+    limit: u64,
+) -> Vec<Widget> {
+    let mut rows = Vec::new();
+    let mut after = None;
+    for _ in 0..100 {
+        let page = repo
+            .list(
+                tenant,
+                &PageParams::Cursor { after, limit },
+                owner,
+                sort_by,
+                order,
+            )
+            .await
+            .unwrap();
+        rows.extend(page.items);
+        match page.page_info {
+            PageInfo::Cursor {
+                next_after: Some(anchor),
+                ..
+            } => after = Some(anchor),
+            PageInfo::Cursor { .. } => return rows,
+            PageInfo::Offset { .. } => panic!("应是 cursor 模式"),
+        }
+    }
+    panic!("cursor 翻不到头:{sort_by:?} {order:?} limit={limit}");
+}
+
+/// 列表给出的总数。每页 1 条:只要有行,这一页就是满的,总数不可能从这一页推出来。
+async fn total_of(repo: &dyn WidgetRepo, tenant: TenantId, owner: Option<&str>) -> u64 {
+    let page = repo
+        .list(
+            tenant,
+            &PageParams::Offset {
+                page: 1,
+                size: 1,
+                with_total: true,
+            },
+            owner,
+            Default::default(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    match page.page_info {
+        PageInfo::Offset {
+            total: Some(total), ..
+        } => total,
+        other => panic!("要了总数却没有:{other:?}"),
+    }
+}
+
+/// **总数跟着每一次写走**:建、带标签建、删会动它;改名、撞名、整笔回滚、够不着的行、重复删都不动它。
+async fn totals_follow_every_write(repo: &dyn WidgetRepo) {
+    let (tenant, elsewhere) = (fresh_tenant(), fresh_tenant());
+    let theirs = repo
+        .create(elsewhere, "theirs".into(), Some("u1".into()))
+        .await
+        .unwrap();
+    let totals = async || {
+        assert_eq!(total_of(repo, elsewhere, None).await, 1, "别的组织不受影响");
+        (
+            total_of(repo, tenant, None).await,
+            total_of(repo, tenant, Some("u1")).await,
+        )
+    };
+
+    assert_eq!(totals().await, (0, 0), "从没写过的组织");
+    let a = repo
+        .create(tenant, "a".into(), Some("u1".into()))
+        .await
+        .unwrap();
+    assert_eq!(totals().await, (1, 1));
+    let b = repo.create(tenant, "b".into(), None).await.unwrap();
+    assert_eq!(totals().await, (2, 1));
+    let labels = || vec!["x".to_owned(), "y".to_owned()];
+    repo.create_with_tags(tenant, "c".into(), labels(), Some("u1".into()))
+        .await
+        .unwrap();
+    assert_eq!(totals().await, (3, 2));
+
+    // 都不改变「有几行活着」。
+    assert!(repo.create(tenant, "a".into(), None).await.is_err());
+    let duplicated = vec!["x".to_owned(), "x".to_owned()];
+    assert!(
+        repo.create_with_tags(tenant, "d".into(), duplicated, None)
+            .await
+            .is_err()
+    );
+    repo.update(tenant, a.id, "a2".into(), None).await.unwrap();
+    assert!(repo.update(tenant, b.id, "a2".into(), None).await.is_err());
+    assert!(repo.soft_delete(tenant, theirs.id, None).await.is_err());
+    assert_eq!(totals().await, (3, 2));
+
+    repo.soft_delete(tenant, a.id, None).await.unwrap();
+    assert_eq!(totals().await, (2, 1));
+    assert!(repo.soft_delete(tenant, a.id, None).await.is_err());
+    assert_eq!(totals().await, (2, 1), "删过的再删不能再减一次");
+    repo.create(tenant, "a2".into(), Some("u1".into()))
+        .await
+        .expect("删掉的名字可以再用");
+    assert_eq!(totals().await, (3, 2));
+}
+
+/// **并发写之后总数是准的**:同一个组织里 8 个写入者交错地建、改、删,不丢不重;同一行只删得掉一次。
+async fn totals_are_exact_after_concurrent_writes(repo: &dyn WidgetRepo) {
+    const WRITERS: usize = 8;
+    const ROWS: usize = 12;
+    let tenant = fresh_tenant();
+    let contested = repo.create(tenant, "contested".into(), None).await.unwrap();
+    let writers = (0..WRITERS).map(|writer| async move {
+        let owner = format!("u{writer}");
+        for i in 0..ROWS {
+            let name = format!("{writer}-{i}");
+            let widget = repo
+                .create(tenant, name.clone(), Some(owner.clone()))
+                .await
+                .unwrap();
+            if i % 4 == 0 {
+                repo.update(tenant, widget.id, format!("{name}-renamed"), None)
+                    .await
+                    .unwrap();
+            }
+            if i % 3 == 0 {
+                repo.soft_delete(tenant, widget.id, None).await.unwrap();
+            }
+        }
+        repo.soft_delete(tenant, contested.id, None).await.is_ok()
+    });
+    let won = future::join_all(writers).await;
+    assert_eq!(
+        won.into_iter().filter(|won| *won).count(),
+        1,
+        "同一行只能删成一次"
+    );
+
+    let alive = (ROWS - ROWS.div_ceil(3)) as u64;
+    assert_eq!(
+        total_of(repo, tenant, None).await,
+        alive * WRITERS as u64,
+        "本组织的总数"
+    );
+    for writer in 0..WRITERS {
+        let owner = format!("u{writer}");
+        assert_eq!(total_of(repo, tenant, Some(&owner)).await, alive, "{owner}");
+    }
+}
+
 // ── 入口 1:内存(零 DB,默认 cargo test 就编译+跑)──
 #[tokio::test]
 async fn memory_satisfies_widget_contract() {
@@ -640,6 +907,24 @@ async fn memory_tenant_isolation() {
     tenant_isolation(&InMemoryWidgetRepo::new()).await;
 }
 
+#[tokio::test]
+async fn memory_every_page_matches_the_reference() {
+    use baserust::features::widget::InMemoryWidgetRepo;
+    every_page_matches_the_reference(&InMemoryWidgetRepo::new()).await;
+}
+
+#[tokio::test]
+async fn memory_totals_follow_every_write() {
+    use baserust::features::widget::InMemoryWidgetRepo;
+    totals_follow_every_write(&InMemoryWidgetRepo::new()).await;
+}
+
+#[tokio::test]
+async fn memory_totals_are_exact_after_concurrent_writes() {
+    use baserust::features::widget::InMemoryWidgetRepo;
+    totals_are_exact_after_concurrent_writes(&InMemoryWidgetRepo::new()).await;
+}
+
 // ── 入口 2:PG(需 --features pg-conformance + DATABASE_URL 连 app_owner + 跑着的 pg;仓储走运行时账号)──
 // support 由分组根 tests/conformance.rs 声明一次(tests/support/mod.rs),这里引进来给 mod pg 用。
 #[cfg(feature = "pg-conformance")]
@@ -647,11 +932,371 @@ use crate::support;
 
 #[cfg(feature = "pg-conformance")]
 mod pg {
-    use super::{fresh_tenant, support, tenant_isolation, widget_repo_contract};
-    use baserust::features::widget::{PgWidgetRepo, WidgetRepo};
+    use super::*;
+    use std::time::Duration;
+
+    use baserust::features::widget::PgWidgetRepo;
     use baserust::infra::pg;
     use sqlx::{AssertSqlSafe, PgPool};
-    use uuid::Uuid;
+    use tokio::time;
+
+    /// 临时库建好 app schema,返回运行时账号的连接池(非 owner,RLS 真的生效)。
+    async fn bootstrap(pool: &PgPool) -> PgPool {
+        support::bootstrap_app_schema(pool)
+            .await
+            .expect("bootstrap app schema + 跑 migrations/app");
+        support::runtime_pool(pool)
+            .await
+            .expect("运行时账号连临时库")
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn pg_every_page_matches_the_reference(pool: PgPool) {
+        let runtime_pool = bootstrap(&pool).await;
+        every_page_matches_the_reference(&PgWidgetRepo::new(runtime_pool.clone())).await;
+        runtime_pool.close().await;
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn pg_totals_follow_every_write(pool: PgPool) {
+        let runtime_pool = bootstrap(&pool).await;
+        totals_follow_every_write(&PgWidgetRepo::new(runtime_pool.clone())).await;
+        runtime_pool.close().await;
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn pg_totals_are_exact_after_concurrent_writes(pool: PgPool) {
+        let runtime_pool = bootstrap(&pool).await;
+        totals_are_exact_after_concurrent_writes(&PgWidgetRepo::new(runtime_pool.clone())).await;
+        runtime_pool.close().await;
+    }
+
+    /// 最朴素的一页:整个排好序再跳过。深翻页怎么省力都得和它逐行相同。
+    async fn plain_page(
+        pool: &PgPool,
+        tenant: TenantId,
+        owner: Option<&str>,
+        (sort_by, order): (WidgetSortField, SortOrder),
+        (size, offset): (u64, u64),
+    ) -> Vec<Uuid> {
+        let key = match sort_by {
+            WidgetSortField::CreatedAt => "created_at",
+            WidgetSortField::Name => r#"name collate "C""#,
+        };
+        let direction = match order {
+            SortOrder::Asc => "asc",
+            SortOrder::Desc => "desc",
+        };
+        sqlx::query_scalar(AssertSqlSafe(format!(
+            "select id from widgets \
+              where tenant_id = $1 and deleted_at is null and ($2::text is null or created_by = $2) \
+              order by {key} {direction}, id {direction} limit $3 offset $4"
+        )))
+        .bind(tenant.as_uuid())
+        .bind(owner)
+        .bind(size as i64)
+        .bind(offset as i64)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    /// **翻得深的页和朴素的 `LIMIT / OFFSET` 逐行相同**:两千多行,创建时刻成批相同(全靠 id 定序),夹着已删的、
+    /// 别人的和别的组织的。前几页、正中间、最后几页、越界的页都比。
+    #[sqlx::test(migrations = false)]
+    async fn pg_deep_pages_match_plain_offset(pool: PgPool) {
+        let runtime_pool = bootstrap(&pool).await;
+        let repo = PgWidgetRepo::new(runtime_pool.clone());
+        let tenant = fresh_tenant();
+        for (tenant, rows) in [(tenant, 2_600), (fresh_tenant(), 300)] {
+            sqlx::query(
+                "insert into widgets (tenant_id, id, name, created_by, created_at, deleted_at) \
+                 select $1, gen_random_uuid(), md5(n::text), case when n % 4 = 0 then 'u2' else 'u1' end, \
+                        timestamptz '2026-01-01' + (n / 9) * interval '1 second', \
+                        case when n % 13 = 0 then now() end \
+                   from generate_series(1, $2) n",
+            )
+            .bind(tenant.as_uuid())
+            .bind(rows)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query("vacuum analyze widgets")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        for (owner, total) in [(None, 2_400_u64), (Some("u1"), 1_800), (Some("u2"), 600)] {
+            for sort in SORTS {
+                for size in [20, 100] {
+                    let last = total.div_ceil(size);
+                    let middle = last / 2;
+                    let mut pages = vec![1, 2, 11, 49, 50, 51, 52, 53, middle - 1, middle];
+                    pages.extend([middle + 1, middle + 2, last - 2, last - 1, last, last + 1]);
+                    pages.extend([last + 2, last * 10]);
+                    for page in pages {
+                        let context = format!("{owner:?} {sort:?} page={page} size={size}");
+                        let offset = (page - 1) * size;
+                        let expected = plain_page(&pool, tenant, owner, sort, (size, offset)).await;
+                        for with_total in [true, false] {
+                            let got = repo
+                                .list(
+                                    tenant,
+                                    &PageParams::Offset {
+                                        page,
+                                        size,
+                                        with_total,
+                                    },
+                                    owner,
+                                    sort.0,
+                                    sort.1,
+                                )
+                                .await
+                                .unwrap();
+                            let ids: Vec<Uuid> = got.items.iter().map(|w| w.id).collect();
+                            assert_eq!(ids, expected, "{context}");
+                            let info = PageInfo::Offset {
+                                page,
+                                size,
+                                total: with_total.then_some(total),
+                                total_pages: with_total.then_some(last),
+                            };
+                            assert_eq!(got.page_info, info, "{context}");
+                        }
+                    }
+                }
+            }
+        }
+        runtime_pool.close().await;
+    }
+
+    /// 每个组织(和其中 u1 建的)的总数,都等于现数一遍的行数。
+    async fn assert_totals_match(
+        pool: &PgPool,
+        repo: &PgWidgetRepo,
+        tenants: &[TenantId],
+        after: &str,
+    ) {
+        for tenant in tenants {
+            let (all, by_u1): (i64, i64) = sqlx::query_as(
+                "select count(*), count(*) filter (where created_by = 'u1') \
+                   from widgets where tenant_id = $1 and deleted_at is null",
+            )
+            .bind(tenant.as_uuid())
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            assert_eq!(total_of(repo, *tenant, None).await, all as u64, "{after}");
+            assert_eq!(
+                total_of(repo, *tenant, Some("u1")).await,
+                by_u1 as u64,
+                "{after}(u1 建的)"
+            );
+        }
+    }
+
+    /// **不经仓储、直接用 SQL 写,总数也对**:手工修数据、批量任务、以后新加的写法都算。一条语句动很多行、同时动几个组织、
+    /// 部分回滚、一条语句里又删又插,一样不差。
+    #[sqlx::test(migrations = false)]
+    async fn pg_totals_match_after_any_sql_write(pool: PgPool) {
+        let runtime_pool = bootstrap(&pool).await;
+        let repo = PgWidgetRepo::new(runtime_pool.clone());
+        let tenants = [fresh_tenant(), fresh_tenant(), fresh_tenant()];
+        let ids: Vec<Uuid> = tenants.iter().map(TenantId::as_uuid).collect();
+        // $1 = 三个组织的 id。每条都一次动几个组织的许多行。
+        let steps = [
+            (
+                "批量建(夹着一开始就是已删的)",
+                "insert into widgets (tenant_id, id, name, created_by, deleted_at) \
+                 select t, gen_random_uuid(), 'w-' || n, case when n % 3 = 0 then 'u1' end, \
+                        case when n % 5 = 0 then now() end \
+                   from unnest($1::uuid[]) t, generate_series(1, 40) n",
+            ),
+            (
+                "批量软删",
+                "update widgets set deleted_at = now() \
+                  where tenant_id = any($1) and name like 'w-1%' and deleted_at is null",
+            ),
+            (
+                "批量恢复",
+                "update widgets set deleted_at = null \
+                  where tenant_id = any($1) and name in ('w-5', 'w-10', 'w-11', 'w-12')",
+            ),
+            (
+                "批量改名、改创建人(活着的行数不变)",
+                "update widgets set name = name || '!', created_by = 'u1' where tenant_id = any($1)",
+            ),
+            (
+                "只改一个组织",
+                "update widgets set deleted_at = now() where tenant_id = ($1::uuid[])[1] and name like 'w-2%'",
+            ),
+            (
+                "硬删(活着的和已删的都有)",
+                "delete from widgets where tenant_id = any($1) and (name like 'w-3%' or name like 'w-1%')",
+            ),
+            (
+                "没命中任何行的删改",
+                "with gone as (delete from widgets where tenant_id = any($1) and name = '没有这行' returning 1) \
+                 update widgets set deleted_at = now() where tenant_id = any($1) and name = '也没有这行'",
+            ),
+            (
+                "整行搬到别的组织",
+                "update widgets set tenant_id = ($1::uuid[])[2], name = 'moved-' || id \
+                  where tenant_id = ($1::uuid[])[3] and name like 'w-2%'",
+            ),
+            (
+                "插入撞主键转更新(新行照插、旧行改成已删)",
+                "insert into widgets (tenant_id, id, name, created_by) \
+                 select tenant_id, id, name, 'u1' from widgets where tenant_id = ($1::uuid[])[2] and deleted_at is null \
+                 union all select t, gen_random_uuid(), 'fresh', 'u1' from unnest($1::uuid[]) t \
+                 on conflict (id) do update set deleted_at = now()",
+            ),
+            (
+                "一条语句里又删又插",
+                "with gone as (delete from widgets where tenant_id = ($1::uuid[])[1] returning *) \
+                 insert into widgets (tenant_id, id, name, created_by) \
+                 select ($1::uuid[])[3], id, 'again-' || id, 'u1' from gone",
+            ),
+            (
+                "merge:命中的删掉,没命中的建",
+                "merge into widgets w \
+                 using (select tenant_id, id from widgets where tenant_id = ($1::uuid[])[3] and name like 'again-%' \
+                        union all select t, gen_random_uuid() from unnest($1::uuid[]) t) s on w.id = s.id \
+                 when matched and w.name < 'again-8' then delete \
+                 when matched then update set deleted_at = now() \
+                 when not matched then insert (tenant_id, id, name, created_by) values (s.tenant_id, s.id, 'merged', 'u1')",
+            ),
+        ];
+        assert_totals_match(&pool, &repo, &tenants, "还没写过").await;
+        for (what, sql) in steps {
+            sqlx::query(sql).bind(&ids).execute(&pool).await.unwrap();
+            assert_totals_match(&pool, &repo, &tenants, what).await;
+        }
+
+        // 回滚的不算;保存点回滚只撤掉后半段。
+        let insert = "insert into widgets (tenant_id, id, name, created_by) \
+                      select t, gen_random_uuid(), $2 || n, 'u1' from unnest($1::uuid[]) t, generate_series(1, 5) n";
+        let mut transaction = pool.begin().await.unwrap();
+        for prefix in ["rolled-back-", "also-rolled-back-"] {
+            sqlx::query(insert)
+                .bind(&ids)
+                .bind(prefix)
+                .execute(&mut *transaction)
+                .await
+                .unwrap();
+        }
+        transaction.rollback().await.unwrap();
+        assert_totals_match(&pool, &repo, &tenants, "整笔回滚").await;
+        let mut transaction = pool.begin().await.unwrap();
+        for statement in [
+            insert,
+            "savepoint half",
+            insert,
+            "rollback to savepoint half",
+        ] {
+            let query = sqlx::query(statement);
+            let query = if statement == insert {
+                query.bind(&ids).bind("half-")
+            } else {
+                query
+            };
+            // 第二次插入和第一次重名,撞唯一约束:正好验证出错的那半段被保存点撤掉。
+            let _ = query.execute(&mut *transaction).await;
+        }
+        transaction.commit().await.unwrap();
+        assert_totals_match(&pool, &repo, &tenants, "回滚到保存点").await;
+
+        sqlx::query("truncate widgets cascade")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_totals_match(&pool, &repo, &tenants, "清空整张表").await;
+        sqlx::query(insert)
+            .bind(&ids)
+            .bind("after-truncate-")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_totals_match(&pool, &repo, &tenants, "清空之后重新写").await;
+        runtime_pool.close().await;
+    }
+
+    /// **别人没提交的写不挡我写**:同一个组织里开着三个没提交的写事务,仓储照样立刻建得成、删得掉;它们提交前总数里没有,
+    /// 提交后才有。
+    #[sqlx::test(migrations = false)]
+    async fn pg_open_transactions_do_not_block_other_writers(pool: PgPool) {
+        let runtime_pool = bootstrap(&pool).await;
+        let repo = PgWidgetRepo::new(runtime_pool.clone());
+        let tenant = fresh_tenant();
+        let mut open = Vec::new();
+        for i in 0..3 {
+            let mut transaction = pool.begin().await.unwrap();
+            sqlx::query(
+                "insert into widgets (tenant_id, id, name) values ($1, gen_random_uuid(), $2)",
+            )
+            .bind(tenant.as_uuid())
+            .bind(format!("uncommitted-{i}"))
+            .execute(&mut *transaction)
+            .await
+            .unwrap();
+            open.push(transaction);
+        }
+        time::timeout(Duration::from_secs(5), async {
+            for i in 0..40 {
+                let widget = repo.create(tenant, format!("w-{i}"), None).await.unwrap();
+                if i % 2 == 0 {
+                    repo.soft_delete(tenant, widget.id, None).await.unwrap();
+                }
+            }
+        })
+        .await
+        .expect("别的事务没提交,不该挡住同组织的写");
+        assert_eq!(total_of(&repo, tenant, None).await, 20, "没提交的不算");
+        for transaction in open {
+            transaction.commit().await.unwrap();
+        }
+        assert_eq!(total_of(&repo, tenant, None).await, 23, "提交了才算");
+        runtime_pool.close().await;
+    }
+
+    /// 几条连接同时用 SQL 乱写同一个组织(建、批量软删、批量恢复、硬删),写完总数和现数一遍的一样。
+    #[sqlx::test(migrations = false)]
+    async fn pg_totals_are_exact_after_concurrent_sql(pool: PgPool) {
+        let runtime_pool = bootstrap(&pool).await;
+        let repo = PgWidgetRepo::new(runtime_pool.clone());
+        let tenants = [fresh_tenant()];
+        let tenant = tenants[0].as_uuid();
+        let pool_ref = &pool;
+        let writers = (0..4).map(|writer| async move {
+            for round in 0..40 {
+                // 每个写入者只动自己名字开头的行:测的是计数,不是行锁顺序。
+                let mine = format!("{writer}-%");
+                let sql = match round % 4 {
+                    0 | 1 => {
+                        "insert into widgets (tenant_id, id, name, created_by) \
+                         select $1, gen_random_uuid(), replace($2, '%', '') || gen_random_uuid(), 'u1' \
+                           from generate_series(1, 7)"
+                    }
+                    2 => {
+                        "update widgets set deleted_at = case when deleted_at is null then now() end \
+                          where tenant_id = $1 and name like $2 and id::text > '8'"
+                    }
+                    _ => "delete from widgets where tenant_id = $1 and name like $2 and id::text > 'c'",
+                };
+                sqlx::query(sql)
+                    .bind(tenant)
+                    .bind(&mine)
+                    .execute(pool_ref)
+                    .await
+                    .unwrap();
+            }
+        });
+        future::join_all(writers).await;
+        assert_totals_match(&pool, &repo, &tenants, "并发乱写之后").await;
+        assert!(total_of(&repo, tenants[0], None).await > 0, "得真有行剩下");
+        runtime_pool.close().await;
+    }
 
     #[sqlx::test(migrations = false)]
     async fn pg_satisfies_widget_contract(pool: PgPool) -> sqlx::Result<()> {
