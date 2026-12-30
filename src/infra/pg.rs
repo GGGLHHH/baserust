@@ -249,7 +249,8 @@ pub const BEGIN_READ_SNAPSHOT: &str = "begin isolation level repeatable read rea
 /// 本租户在 `table` 里看得见(没软删)的行数。读触发器维护的计数表(`migrations/app/0011`),和现数一遍的 `count(*)`
 /// 一样准,代价和行数无关。跑在调用方的租户事务上,`connection` 的 search_path 要是那张表所在的 schema。
 ///
-/// 表要先在迁移里 `select track_visible_rows('<table>')`;没接入的表这里恒为 0。
+/// 表要先在迁移里 `select track_visible_rows('<table>')`;没接入的表这里恒为 0。计数被人手工改坏、加起来成了负的,也当 0:
+/// 直接转成无符号数会变成一个天文数字,页数跟着错得离谱(修的办法是重新接入一次,见那个迁移)。
 pub async fn visible_row_count(
     connection: &mut PgConnection,
     tenant: TenantId,
@@ -263,7 +264,7 @@ pub async fn visible_row_count(
     .bind(table)
     .fetch_one(connection)
     .await?;
-    Ok(count as u64)
+    Ok(u64::try_from(count).unwrap_or(0))
 }
 
 #[cfg(test)]

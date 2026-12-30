@@ -93,10 +93,15 @@ async fn tracking_starts_from_the_existing_rows_and_can_be_repeated(pool: PgPool
     assert_eq!(counted(&pool, busy).await, 31);
     assert_eq!(counted(&pool, quiet).await, 1);
 
-    sqlx::query("update visible_row_counts set row_count = row_count + 1000")
+    sqlx::query("update visible_row_counts set row_count = row_count - 1000")
         .execute(&pool)
         .await
         .unwrap();
+    assert_eq!(
+        counted(&pool, busy).await,
+        0,
+        "负的当 0,不能变成一个天文数字"
+    );
     track_orders(&pool).await;
     assert_eq!(counted(&pool, busy).await, 31, "重新数一遍");
     assert_eq!(shards(&pool, busy).await, 1, "旧的分片清掉了");
