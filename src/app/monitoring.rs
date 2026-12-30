@@ -447,16 +447,19 @@ pub async fn build_history(
             .or_default()
             .merge(&row.totals);
     }
+    let details = TimeRange {
+        from: details_from,
+        to,
+    };
+    let (route_rows, operation_rows) = tokio::join!(
+        store.route_totals(details),
+        store.db_operation_totals(details)
+    );
     let mut routes: BTreeMap<String, Vec<RouteStats>> = BTreeMap::new();
     for InstanceRouteTotals {
         instance,
         totals: route_totals,
-    } in store
-        .route_totals(TimeRange {
-            from: details_from,
-            to,
-        })
-        .await?
+    } in route_rows?
     {
         routes.entry(instance).or_default().push(RouteStats {
             method: route_totals.method,
@@ -472,12 +475,7 @@ pub async fn build_history(
     for InstanceDbOperationTotals {
         instance,
         totals: operation_totals,
-    } in store
-        .db_operation_totals(TimeRange {
-            from: details_from,
-            to,
-        })
-        .await?
+    } in operation_rows?
     {
         db_operations
             .entry(instance)

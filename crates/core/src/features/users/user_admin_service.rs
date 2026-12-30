@@ -320,8 +320,7 @@ impl UserAdminService {
 
     /// 详情。不存在/软删/隐藏账号 → 404。
     pub async fn get(&self, id: Uuid) -> Result<AdminUserView, AppError> {
-        let user = self.users.find_by_id(id).await?;
-        let roles = self.roles.roles_for_user(id).await?;
+        let (user, roles) = self.account_with_raw_roles(id).await?;
         if is_hidden_account(&roles) {
             return Err(AppError::NotFound);
         }
@@ -491,8 +490,14 @@ impl UserAdminService {
     /// **不**隐藏系统所有者:这是给闸用的原始事实(防接管闸、`DELETE /me` 的「所有者不能注销自己」都靠它看出 owner)。
     /// 后台按 id 的接口要对隐藏账号 404,在调它之前先 [`Self::reject_hidden`]。
     pub async fn raw_role_names(&self, id: Uuid) -> Result<Vec<String>, AppError> {
-        self.users.find_by_id(id).await?; // 保持 404 契约(不存在/软删)
-        Ok(self.roles.roles_for_user(id).await?)
+        let (_, roles) = self.account_with_raw_roles(id).await?; // 不存在 / 软删 → 404
+        Ok(roles)
+    }
+
+    /// 账号和它的**原始**角色名,两样一起读。不存在 / 软删 → 404,先于角色读不到的错误。
+    async fn account_with_raw_roles(&self, id: Uuid) -> Result<(User, Vec<String>), AppError> {
+        let (user, roles) = tokio::join!(self.users.find_by_id(id), self.roles.roles_for_user(id));
+        Ok((user?, roles?))
     }
 
     /// 角色 id → **原始**角色名(未过滤目录;未知 id → 422;**租户角色 → 422**:账号管理写的是
