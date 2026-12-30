@@ -37,7 +37,8 @@ const SCHEMAS: &[&str] = &["app", "content", "search"];
 /// 资料全局一份(profiles)、权限词表、所有 outbox(payload 里带 tenant_id)、迁移台账;
 /// auth_event 平台级、只走 system 池(plan Task 8);account_index 是账号目录投影(账号全局,一个账号一行,
 /// 成员索引的账号列从它抄)。这两张 —— **只有 system 账号能写**,运行时账号只读(迁移 search/0003 与 10-tenancy-roles.sh
-/// 第 6 步收回运行时账号的 INSERT / UPDATE / DELETE,[`system_only_write_tables`] 守着)。
+/// 第 6 步收回运行时账号的 INSERT / UPDATE / DELETE,[`system_only_write_tables`] 守着);
+/// avatar_repair 只有一行,记旧头像修到哪了(迁移 content/0901),没有业务数据。
 const GLOBAL_TABLES: &[&str] = &[
     "app._sqlx_migrations",
     "app.outbox",
@@ -45,6 +46,7 @@ const GLOBAL_TABLES: &[&str] = &[
     "app.profiles",
     "app.role_permissions",
     "content._sqlx_migrations",
+    "content.avatar_repair",
     "search._sqlx_migrations",
     "search.account_index",
     "search.account_index_tally",

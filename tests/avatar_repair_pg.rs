@@ -4,16 +4,24 @@
 //!
 //! 仅 `--features pg-conformance`(`just test-pg`)。用**已迁移的共享测试库**(同 rls_audit):先以 owner 账号
 //! 幂等迁移 app / content,再用 app 运行时账号写资料、content system 账号(BYPASSRLS)铺旧形状的数据。
+//! 启动时那条路(`repair_new_legacy_avatars`)另验:修过一遍之后不再全量,但之后出现的旧头像(程序退回旧版本期间改的)照样修得到,
+//! 记录没了(库恢复到修复之前的备份、content 迁移退过再跑)就重新全量。
 //! 数据都用随机 id,并打上 [`MARKER`](content.name / profiles.display_name):开头先按标记清掉上次残留,
 //! 结束(含断言失败 panic)由 [`Cleanup`] 的 drop 再清一次 —— 失败也不在共享库里留脏数据。
 #![cfg(feature = "pg-conformance")]
 
-use baserust::app::avatar_repair::{AvatarRepairPools, repair_legacy_avatars};
+use baserust::app::avatar_repair::{
+    AvatarRepairPools, repair_legacy_avatars, repair_new_legacy_avatars,
+};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{AssertSqlSafe, PgPool};
 use std::{env, thread};
 use tokio::runtime::Builder;
+use tokio::sync::Mutex;
 use uuid::Uuid;
+
+/// 「修到哪了」全库只有一条,资料也是全表扫:这里的用例一个一个跑。
+static SERIAL: Mutex<()> = Mutex::const_new(());
 
 const DEFAULT_TENANT: Uuid = Uuid::from_u128(1);
 
@@ -211,8 +219,82 @@ impl Drop for Cleanup {
     }
 }
 
+/// 一个账号 + 引用旧头像的资料,资料「上次改动」在 `age` 之前;返回头像 id。
+async fn legacy_avatar(app: &PgPool, system_pool: &PgPool, age: &str) -> Uuid {
+    let user = Uuid::now_v7();
+    let LegacyContent { content, .. } = legacy_content(system_pool, DEFAULT_TENANT, user).await;
+    sqlx::query(
+        "insert into profiles (user_id, display_name, avatar_content_id, updated_at)
+         values ($1, $2, $3, now() - $4::text::interval)",
+    )
+    .bind(user)
+    .bind(MARKER)
+    .bind(content)
+    .bind(age)
+    .execute(app)
+    .await
+    .unwrap();
+    content
+}
+
+async fn is_personal(system_pool: &PgPool, content: Uuid) -> bool {
+    tenant_of(system_pool, "content", "id", content)
+        .await
+        .is_none()
+}
+
+#[tokio::test]
+async fn startup_repairs_everything_once_then_only_what_changed_since() {
+    let _serial = SERIAL.lock().await;
+    migrate().await;
+    let app = PgPool::connect(&app_url())
+        .await
+        .expect("连 app 运行时账号");
+    let system_pool = PgPool::connect(&content_system_url())
+        .await
+        .expect("连 content system 账号(BYPASSRLS)");
+    cleanup(&app, &system_pool).await;
+    let _guard = Cleanup;
+    let pools = AvatarRepairPools {
+        app: &app,
+        content_system: &system_pool,
+    };
+    let forget = || async {
+        sqlx::query("delete from avatar_repair")
+            .execute(&system_pool)
+            .await
+            .unwrap();
+    };
+
+    // 没修过:不管资料多久没动,全量修。
+    forget().await;
+    let years_old = legacy_avatar(&app, &system_pool, "3 years").await;
+    repair_new_legacy_avatars(pools).await.expect("第一次启动");
+    assert!(is_personal(&system_pool, years_old).await);
+
+    // 修过:很久没动的资料不再看(这一条是硬塞的,正常流程到不了这一步);刚改过的照样修 —— 程序退回旧版本期间换的头像就是这样。
+    let untouched = legacy_avatar(&app, &system_pool, "3 days").await;
+    let changed_since = legacy_avatar(&app, &system_pool, "0 seconds").await;
+    let report = repair_new_legacy_avatars(pools).await.expect("再次启动");
+    assert!(is_personal(&system_pool, changed_since).await, "{report:?}");
+    assert!(!is_personal(&system_pool, untouched).await, "{report:?}");
+
+    // 强制全量(seed CLI)不看记录。
+    repair_legacy_avatars(pools).await.expect("强制全量");
+    assert!(is_personal(&system_pool, untouched).await);
+
+    // 记录没了(恢复了更早的备份、迁移退过再跑):重新全量。
+    let restored = legacy_avatar(&app, &system_pool, "3 days").await;
+    repair_new_legacy_avatars(pools).await.expect("有记录");
+    assert!(!is_personal(&system_pool, restored).await);
+    forget().await;
+    repair_new_legacy_avatars(pools).await.expect("没有记录");
+    assert!(is_personal(&system_pool, restored).await);
+}
+
 #[tokio::test]
 async fn legacy_avatars_become_personal_idempotently() {
+    let _serial = SERIAL.lock().await;
     migrate().await;
     let app = PgPool::connect(&app_url())
         .await
