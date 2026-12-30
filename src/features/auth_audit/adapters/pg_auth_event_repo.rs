@@ -10,11 +10,14 @@
 
 use std::collections::BTreeMap;
 
+use std::slice;
+
 use async_trait::async_trait;
 use sqlx::{Connection, FromRow, PgConnection, PgPool, Postgres, QueryBuilder, Row};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
+use super::pg_auth_event_batch;
 use crate::features::auth_audit::auth_event_repo::AuthEventRepo;
 use crate::features::auth_audit::model::{
     AuthEventExclusion, AuthEventQuery, AuthEventRow, AuthEventType, AuthKpi, AuthOutcome,
@@ -673,36 +676,14 @@ impl PgAuthEventRepo {
 impl AuthEventRepo for PgAuthEventRepo {
     #[tracing::instrument(name = "pg.auth_events.insert", skip_all)]
     async fn insert(&self, event: &NewAuthEvent) -> Result<bool, AppError> {
-        // 显式列 INSERT + ON CONFLICT (event_seq) DO NOTHING(幂等)。富化列不写 → DB 默认 null。
-        // ip 用 ::inet cast(sea-query 无 inet 类型,用文本 cast 交给 sqlx bind)。
-        let sql = r#"insert into auth_event
-            (id, event_type, occurred_at, channel, auth_method, user_id, identifier_attempted,
-             session_id, actor, outcome, failure_reason, ip, forwarded_chain, user_agent, request_id, event_seq,
-             tenant_id)
-            values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::inet,$13,$14,$15,$16,$17)
-            on conflict (event_seq) do nothing"#;
-        let result = sqlx::query(sql)
-            .bind(event.id)
-            .bind(&event.event_type)
-            .bind(event.occurred_at)
-            .bind(&event.channel)
-            .bind(&event.auth_method)
-            .bind(event.user_id)
-            .bind(&event.identifier_attempted)
-            .bind(event.session_id)
-            .bind(&event.actor)
-            .bind(&event.outcome)
-            .bind(&event.failure_reason)
-            .bind(event.ip.map(|ip| ip.to_string()))
-            .bind(&event.forwarded_chain)
-            .bind(&event.user_agent)
-            .bind(&event.request_id)
-            .bind(event.event_sequence)
-            .bind(event.tenant_id)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| AppError::Internal(e.into()))?;
-        Ok(result.rows_affected() > 0)
+        let inserted =
+            pg_auth_event_batch::insert_batch(&self.pool, slice::from_ref(event)).await?;
+        Ok(inserted == [true])
+    }
+
+    #[tracing::instrument(name = "pg.auth_events.insert_batch", skip_all)]
+    async fn insert_batch(&self, events: &[NewAuthEvent]) -> Result<Vec<bool>, AppError> {
+        pg_auth_event_batch::insert_batch(&self.pool, events).await
     }
 
     #[tracing::instrument(name = "pg.auth_events.list", skip_all)]

@@ -8,6 +8,7 @@ pub mod client_context;
 pub mod config;
 pub mod http;
 pub mod jet_stream_publisher;
+pub mod message_batches;
 pub mod monitor;
 pub mod offset_window;
 pub mod openapi;

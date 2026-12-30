@@ -6,21 +6,22 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use anyhow::Context;
-use async_nats::jetstream;
 use async_nats::jetstream::consumer::{AckPolicy, Consumer, pull};
-use futures_util::StreamExt;
+use async_nats::jetstream::{self, Message};
 use serde::Deserialize;
 use serde_json::Value;
 use time::OffsetDateTime;
 use tokio::sync::watch;
 // 别名:本文件还用着 `time` crate(`OffsetDateTime`、serde 的 `time::serde::rfc3339`)。
 use tokio::time as tokio_time;
+use tracing::Instrument;
 use uuid::Uuid;
 
 use crate::features::auth_audit::auth_event_bus::AuthEventBus;
 use crate::features::auth_audit::auth_event_repo::AuthEventRepo;
 use crate::features::auth_audit::model::{AuthEventRow, AuthEventType, NewAuthEvent, to_row};
 use crate::infra::jet_stream_publisher::{DurableConsumer, STREAM_NAME};
+use crate::infra::message_batches::MessageBatches;
 use crate::infra::monitor::ProjectorOutcome;
 use crate::infra::telemetry;
 use crate::kernel::app_error::AppError;
@@ -79,6 +80,12 @@ enum ApplyError {
     Transient(AppError),
 }
 
+/// 一条要落库的事件:写模型,和落库之后推给 SSE 的读模型行。
+struct Projection {
+    event: NewAuthEvent,
+    row: AuthEventRow,
+}
+
 /// JetStream durable pull consumer + 投影仓储。持有装配好的 consumer 句柄,`run` 消费到停。
 pub struct AuthEventProjector {
     /// durable 消费者名(指标 / 链路标签)。
@@ -129,16 +136,14 @@ impl AuthEventProjector {
         })
     }
 
-    /// 后台循环:拉消息 → `apply_message` → 成功 ack,失败留待重投;`shutdown` 置位即退出。
+    /// 后台循环:拉消息(到手几条算几条,见 [`MessageBatches`])→ 落库 → 成功 ack,失败留待重投;`shutdown` 置位即退出。
     /// **与 `search::projector::Projector::run` 的差异**:审计事件 append-only(`insert` 按
     /// `event_seq` 幂等),无 per-user 水位覆盖问题,故这里**刻意不做**保序退避重试 / ack_wait
     /// 续期(search 侧那套是为防"跳过本条→更大 seq 推高水位→本条重投被丢弃"的字段丢失)。
     /// 慢 apply 触发的 ack_wait 重投由 `event_seq` 幂等吞掉(重复无害),无需续期。
     pub async fn run(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) {
-        use tracing::Instrument;
-
-        let mut messages = match self.consumer.messages().await {
-            Ok(messages) => messages,
+        let mut batches = match MessageBatches::try_new(&self.consumer).await {
+            Ok(batches) => batches,
             Err(error) => {
                 tracing::warn!(error = %error, "projector 无法建立消息流,由看管者稍后重启");
                 return;
@@ -155,42 +160,10 @@ impl AuthEventProjector {
                 _ = pending_tick.tick() => {
                     telemetry::record_consumer_pending(&self.consumer, &self.name).await;
                 }
-                maybe = messages.next() => {
+                maybe = batches.next() => {
                     // 流自己结束 = 连接没了:返回,由看管者(app::supervisor)重启、重新建流。
-                    let Some(received) = maybe else { break };
-                    let message = match received {
-                        Ok(message) => message,
-                        Err(error) => {
-                            tracing::warn!(error = %error, "projector 拉取消息失败,跳过本条");
-                            continue;
-                        }
-                    };
-                    // 成功 / 毒消息 → ack(毒消息永不可投,重投无意义、只会死循环);暂时故障 → 不 ack、等重投。
-                    let span = telemetry::projector_span(&self.name);
-                    let mut outcome = ProjectorOutcome::Ok;
-                    let should_ack = match Self::apply_message(&*self.repo, &message.payload).instrument(span).await {
-                        Ok(row) => {
-                            // SSE 推送:发布失败(无订阅者)不影响落库结果,fire-and-forget。
-                            if let (Some(bus), Some(row)) = (&self.bus, row) {
-                                bus.publish(row);
-                            }
-                            true
-                        }
-                        Err(ApplyError::Poison(why)) => {
-                            tracing::warn!(poison = %why, "projector 跳过不可投的毒消息(ack,不重投)");
-                            outcome = ProjectorOutcome::Poison;
-                            true
-                        }
-                        Err(ApplyError::Transient(error)) => {
-                            tracing::warn!(error = %error, "projector apply 暂时失败,不 ack、等重投");
-                            outcome = ProjectorOutcome::Transient;
-                            false
-                        }
-                    };
-                    telemetry::record_projector_message(&self.name, outcome, &message);
-                    if should_ack && let Err(error) = message.ack().await {
-                        tracing::warn!(error = %error, "projector ack 失败");
-                    }
+                    let Some(messages) = maybe else { break };
+                    self.process(&messages, &shutdown).await;
                 }
                 changed = shutdown.changed() => {
                     if changed.is_err() || *shutdown.borrow() {
@@ -201,13 +174,105 @@ impl AuthEventProjector {
         }
     }
 
-    /// 纯路由逻辑(单测入口,不碰 NATS):解 envelope → 非 `auth.*` 忽略(前向兼容)→
-    /// 解 `data` → 组装 `NewAuthEvent` → `repo.insert`。成功落库 → `Some(row)`(供 `run()` 发布 SSE);
-    /// 非 auth.* 忽略 → `None`。
+    /// 处理一次取到手的消息:不止一条就整批落库,写不进去(库暂时不可用、某一行有问题)再退回一条一条来 ——
+    /// 只有写不进的那几条等重投,不连累别的。落库之后按消息的先后推送、ack。
+    async fn process(&self, messages: &[Message], shutdown: &watch::Receiver<bool>) {
+        if messages.len() > 1
+            && let Some(results) = self.apply_batch(messages).await
+        {
+            for (message, result) in messages.iter().zip(results) {
+                self.settle(message, result).await;
+            }
+            return;
+        }
+        for message in messages {
+            if *shutdown.borrow() {
+                return; // 关停:剩下的不 ack,留待重投
+            }
+            let span = telemetry::projector_span(&self.name);
+            let result = Self::apply_message(&*self.repo, &message.payload)
+                .instrument(span)
+                .await;
+            self.settle(message, result).await;
+        }
+    }
+
+    /// 整批解析、整批落库;结果和逐条调 [`Self::apply_message`] 的一一对应。写失败 → `None`,这时一行都没落。
+    async fn apply_batch(
+        &self,
+        messages: &[Message],
+    ) -> Option<Vec<Result<Option<AuthEventRow>, ApplyError>>> {
+        let mut events = Vec::with_capacity(messages.len());
+        let mut results = Vec::with_capacity(messages.len());
+        for message in messages {
+            results.push(Self::parse_message(&message.payload).map(|projection| {
+                projection.map(|Projection { event, row }| {
+                    events.push(event);
+                    row
+                })
+            }));
+        }
+        let span = telemetry::projector_span(&self.name);
+        let inserted = match self.repo.insert_batch(&events).instrument(span).await {
+            Ok(inserted) => inserted,
+            Err(error) => {
+                tracing::warn!(error = %error, events = events.len(), "projector 整批落库失败,退回逐条");
+                return None;
+            }
+        };
+        // 重投被幂等吞掉的不推送(同 `apply_message`)。
+        let mut inserted = inserted.into_iter();
+        for row in results.iter_mut().flatten() {
+            row.take_if(|_| inserted.next() != Some(true));
+        }
+        Some(results)
+    }
+
+    /// 一条消息处理完:推送、计数、ack。成功 / 毒消息 → ack(毒消息永不可投,重投无意义、只会死循环);
+    /// 暂时故障 → 不 ack、等重投。
+    async fn settle(&self, message: &Message, result: Result<Option<AuthEventRow>, ApplyError>) {
+        let outcome = match result {
+            Ok(row) => {
+                // SSE 推送:发布失败(无订阅者)不影响落库结果,fire-and-forget。
+                if let (Some(bus), Some(row)) = (&self.bus, row) {
+                    bus.publish(row);
+                }
+                ProjectorOutcome::Ok
+            }
+            Err(ApplyError::Poison(why)) => {
+                tracing::warn!(poison = %why, "projector 跳过不可投的毒消息(ack,不重投)");
+                ProjectorOutcome::Poison
+            }
+            Err(ApplyError::Transient(error)) => {
+                tracing::warn!(error = %error, "projector apply 暂时失败,不 ack、等重投");
+                ProjectorOutcome::Transient
+            }
+        };
+        telemetry::record_projector_message(&self.name, outcome, message);
+        if outcome != ProjectorOutcome::Transient
+            && let Err(error) = message.ack().await
+        {
+            tracing::warn!(error = %error, "projector ack 失败");
+        }
+    }
+
+    /// 纯路由逻辑(单测入口,不碰 NATS):[`Self::parse_message`] → `repo.insert`。
+    /// 成功落库 → `Some(row)`(供 `run()` 发布 SSE);非 auth.* 忽略 → `None`。
     async fn apply_message(
         repo: &dyn AuthEventRepo,
         payload: &[u8],
     ) -> Result<Option<AuthEventRow>, ApplyError> {
+        let Some(Projection { event, row }) = Self::parse_message(payload)? else {
+            return Ok(None);
+        };
+        let inserted = repo.insert(&event).await.map_err(ApplyError::Transient)?;
+        // 重投被幂等吞掉 → 不再 SSE 发布(row.id 是本次新造的,库里根本不存在)。
+        Ok(inserted.then_some(row))
+    }
+
+    /// 解 envelope → 非 `auth.*` 忽略(`None`,前向兼容)→ 解 `data` → 组装要落库的事件。
+    /// 解不开 / 闭集外取值 = [`ApplyError::Poison`]。
+    fn parse_message(payload: &[u8]) -> Result<Option<Projection>, ApplyError> {
         let envelope: Envelope = serde_json::from_slice(payload)
             .map_err(|e| ApplyError::Poison(format!("envelope 反序列化: {e}")))?;
         if !envelope.r#type.starts_with("auth.") {
@@ -223,7 +288,7 @@ impl AuthEventProjector {
         }
         let data: AuthEventData = serde_json::from_value(envelope.data)
             .map_err(|e| ApplyError::Poison(format!("{} data: {e}", envelope.r#type)))?;
-        let new = NewAuthEvent {
+        let event = NewAuthEvent {
             id: Uuid::now_v7(),
             event_type: envelope.r#type,
             occurred_at: data.occurred_at,
@@ -248,10 +313,8 @@ impl AuthEventProjector {
         };
         // 闭集校验在信任边界:to_row 是唯一解析权威,wire 串不在枚举内 → Poison
         // (语义非法的 payload 不落库、不 panic)。
-        let row = to_row(&new).map_err(ApplyError::Poison)?;
-        let inserted = repo.insert(&new).await.map_err(ApplyError::Transient)?;
-        // 重投被幂等吞掉 → 不再 SSE 发布(row.id 是本次新造的,库里根本不存在)。
-        Ok(inserted.then_some(row))
+        let row = to_row(&event).map_err(ApplyError::Poison)?;
+        Ok(Some(Projection { event, row }))
     }
 }
 

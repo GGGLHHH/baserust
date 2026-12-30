@@ -223,13 +223,41 @@ async fn auth_event_contract(repo: &dyn AuthEventRepo, fixture: &Fixture) -> Aut
     let id = |i: usize| events[i].id;
 
     // ── 1. 插入 + 幂等(同 event_seq 重投 → false,不重复) ──
-    for event in events {
+    //    前两条单条插;其余整批插,批里夹着库里已有的、和批里前面刚出现过的编号(内容不同,好认出落库的是先来的)。
+    for event in &events[..2] {
         assert!(repo.insert(event).await.unwrap(), "首次插入应为 true");
     }
     assert!(
         !repo.insert(&events[1]).await.unwrap(),
         "同 event_seq 重投应被幂等吞掉"
     );
+    let redelivered = |i: usize| NewAuthEvent {
+        id: Uuid::now_v7(),
+        user_id: None,
+        actor: Some("redelivered".to_owned()),
+        ..events[i].clone()
+    };
+    let batch = [
+        redelivered(1),
+        events[2].clone(),
+        events[3].clone(),
+        redelivered(2),
+        events[4].clone(),
+        redelivered(0),
+        events[5].clone(),
+        redelivered(5),
+    ];
+    assert_eq!(
+        repo.insert_batch(&batch).await.unwrap(),
+        [false, true, true, false, true, false, true, false],
+        "只有真插入的才是 true,逐条对应"
+    );
+    assert_eq!(
+        repo.insert_batch(&batch).await.unwrap(),
+        [false; 8],
+        "整批重投一条都不再插"
+    );
+    assert!(repo.insert_batch(&[]).await.unwrap().is_empty());
 
     // ── 2. 按用户列:id 倒序 + total ──
     let query = AuthEventQuery {
@@ -544,7 +572,8 @@ mod pg {
     #[tokio::test]
     async fn pg_satisfies_auth_event_contract_and_matches_memory_stats() {
         let fixture = fixture();
-        let pg = PgAuthEventRepo::new(connect().await);
+        let pool = connect().await;
+        let pg = PgAuthEventRepo::new(pool.clone());
         let pg_stats = auth_event_contract(&pg, &fixture).await;
         let memory_stats = auth_event_contract(&InMemoryAuthEventRepo::new(), &fixture).await;
         assert_eq!(
@@ -552,5 +581,74 @@ mod pg {
             normalized(memory_stats),
             "内存与 PG 的统计口径应完全一致"
         );
+        // 放在同一个用例里先后跑:两边都会按时间清掉旧行,并发跑会删到对方的。
+        batch_writes_every_column(pool).await;
+    }
+
+    /// 整批写入把每一列都原样落库(列表只读其中一部分列,这里直接查表):有值的、为空的混在一批里各归各位。
+    async fn batch_writes_every_column(pool: PgPool) {
+        let repo = PgAuthEventRepo::new(pool.clone());
+        let fixture = fixture();
+        let full = NewAuthEvent {
+            auth_method: "phone_code".to_owned(),
+            session_id: Some(Uuid::now_v7()),
+            identifier_attempted: Some("o'brien, \"x\" {1} \\ 张三".to_owned()),
+            ip: Some("2001:db8::1".parse().unwrap()),
+            forwarded_chain: Some("203.0.113.7, 10.0.0.1".to_owned()),
+            user_agent: Some(String::new()),
+            request_id: Some("req-1".to_owned()),
+            tenant_id: Some(fixture.tenant),
+            ..fixture.events[2].clone()
+        };
+        let bare = NewAuthEvent {
+            user_id: None,
+            identifier_attempted: None,
+            actor: None,
+            failure_reason: None,
+            ip: None,
+            user_agent: None,
+            ..fixture.events[3].clone()
+        };
+        let events = [full, bare];
+        assert_eq!(repo.insert_batch(&events).await.unwrap(), [true, true]);
+        for event in &events {
+            let same: bool = sqlx::query_scalar(
+                "select (id, event_type, occurred_at, channel, auth_method, user_id, identifier_attempted, session_id, \
+                         actor, outcome, failure_reason, host(ip), forwarded_chain, user_agent, request_id, tenant_id) \
+                   is not distinct from ($2::uuid, $3::text, $4::timestamptz, $5::text, $6::text, $7::uuid, $8::text, \
+                         $9::uuid, $10::text, $11::text, $12::text, $13::text, $14::text, $15::text, $16::text, $17::uuid) \
+                 from auth_event where event_seq = $1",
+            )
+            .bind(event.event_sequence)
+            .bind(event.id)
+            .bind(&event.event_type)
+            .bind(event.occurred_at)
+            .bind(&event.channel)
+            .bind(&event.auth_method)
+            .bind(event.user_id)
+            .bind(&event.identifier_attempted)
+            .bind(event.session_id)
+            .bind(&event.actor)
+            .bind(&event.outcome)
+            .bind(&event.failure_reason)
+            .bind(event.ip.map(|ip| ip.to_string()))
+            .bind(&event.forwarded_chain)
+            .bind(&event.user_agent)
+            .bind(&event.request_id)
+            .bind(event.tenant_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert!(same, "落库的列和事件不一致: {event:?}");
+        }
+
+        // 一批里有一条写不进去(PG 的 text 不收 NUL)→ 报错,整批一条都不落:投影器据此退回逐条,不会漏推送。
+        let [good, mut bad] = [&fixture.events[4], &fixture.events[5]].map(Clone::clone);
+        bad.actor = Some("写不\0进去".to_owned());
+        assert!(repo.insert_batch(&[good.clone(), bad]).await.is_err());
+        assert!(repo.insert(&good).await.unwrap(), "整批失败时它没有落库");
+        repo.delete_older_than(fixture.t + Duration::days(1))
+            .await
+            .unwrap();
     }
 }

@@ -617,6 +617,18 @@ impl AuthEventRepo for FlakyAuditLog {
         self.inner.insert(event).await
     }
 
+    /// 一批里有一条该失败 → 整批都不写(那一条先不算失败过,留给逐条重来时失败)。
+    async fn insert_batch(&self, events: &[NewAuthEvent]) -> Result<Vec<bool>, AppError> {
+        let fail_once = self.fail_once.lock().unwrap().clone();
+        if events
+            .iter()
+            .any(|event| fail_once.contains(&event.event_sequence))
+        {
+            return Err(AppError::Internal(anyhow::anyhow!("库暂时不可用")));
+        }
+        self.inner.insert_batch(events).await
+    }
+
     async fn list(
         &self,
         query: &AuthEventQuery,

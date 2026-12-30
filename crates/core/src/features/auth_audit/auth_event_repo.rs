@@ -14,6 +14,9 @@ pub trait AuthEventRepo: Send + Sync {
     /// 幂等落库:同 event_seq 重投不重复(ON CONFLICT DO NOTHING)。
     /// 返回是否**真插入**(false = 重投被幂等吞掉)—— projector 据此决定要不要 SSE 发布。
     async fn insert(&self, event: &NewAuthEvent) -> Result<bool, AppError>;
+    /// 一批幂等落库,逐条对应地返回是否**真插入**(口径同 [`Self::insert`];批里编号重复的,先来的算插入、后来的算重投)。
+    /// **要么整批落库、要么一行不落**:出错后 projector 退回逐条,已经落了一半的话,那一半会被当成重投、不再推送。
+    async fn insert_batch(&self, events: &[NewAuthEvent]) -> Result<Vec<bool>, AppError>;
     /// keyset(id v7)+ 过滤列表。`query.exclude` 命中的行不出现(total 同口径)。
     async fn list(
         &self,

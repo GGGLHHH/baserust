@@ -89,6 +89,17 @@ fn hidden(event: &NewAuthEvent, exclude: &AuthEventExclusion) -> bool {
     exclude.hides(event.user_id, event.identifier_attempted.as_deref())
 }
 
+/// 编号没见过才追加,返回是否真追加了(幂等:重投不重复、不再发布)。
+fn push_if_new(rows: &mut Vec<NewAuthEvent>, event: &NewAuthEvent) -> bool {
+    let is_new = rows
+        .iter()
+        .all(|row| row.event_sequence != event.event_sequence);
+    if is_new {
+        rows.push(event.clone());
+    }
+    is_new
+}
+
 /// 单个 IP 的计数累加器(`stats` 的 top_ips 用)。
 #[derive(Default)]
 struct IpTally {
@@ -99,15 +110,15 @@ struct IpTally {
 #[async_trait]
 impl AuthEventRepo for InMemoryAuthEventRepo {
     async fn insert(&self, event: &NewAuthEvent) -> Result<bool, AppError> {
+        Ok(push_if_new(&mut self.rows.lock().expect("锁未中毒"), event))
+    }
+
+    async fn insert_batch(&self, events: &[NewAuthEvent]) -> Result<Vec<bool>, AppError> {
         let mut rows = self.rows.lock().expect("锁未中毒");
-        if rows
+        Ok(events
             .iter()
-            .any(|r| r.event_sequence == event.event_sequence)
-        {
-            return Ok(false); // 幂等:重投不重复、不再发布
-        }
-        rows.push(event.clone());
-        Ok(true)
+            .map(|event| push_if_new(&mut rows, event))
+            .collect())
     }
 
     async fn list(
