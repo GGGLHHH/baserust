@@ -72,6 +72,14 @@ test-redis:
 test-s3:
     S3_ENDPOINT="{{env_var_or_default('S3_ENDPOINT', 'http://localhost:' + env_var_or_default('MINIO_PORT', '9862'))}}" cargo test --features s3-conformance --test conformance -- --nocapture s3_object_store_smoke::
 
+# 往**专用的空库**里灌百万级的压测数据(用法和前置步骤见 scripts/bench/README.md)。库名必给:不许默认灌进开发库。
+bench-seed db users="1000000" events="3000000" logs="500000":
+    psql "postgres://{{env_var_or_default('POSTGRES_USER','baserust')}}:{{env_var_or_default('POSTGRES_PASSWORD','baserust')}}@{{pg_host}}:{{pg_port}}/{{db}}" -v users={{users}} -v events={{events}} -v logs={{logs}} -f scripts/bench/seed.sql
+
+# 后台各列表 / 搜索 / 统计在大数据量下的耗时,一行一个接口:just bench [服务地址] [并发] [每项秒数] [名字正则]
+bench *args:
+    bash scripts/bench/run.sh {{args}}
+
 # 黑盒 HTTP 验收(tests/http_*.rs):真实端口 + reqwest,测试体不认识 web 框架。也包含在 `just test` 里;单独跑用这个。
 test-http:
     cargo test --test http

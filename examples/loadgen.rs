@@ -14,7 +14,9 @@
 //! - `widgets`:登录后 `GET /api/v1/frontend/widgets`,过鉴权 + 一次仓储读(列表);
 //! - `create`:登录后 `POST /api/v1/frontend/widgets`,一次仓储写。**每个请求留下一行数据**:内存模式下列表是全表扫描,
 //!   跑过 `create` 之后再量 `widgets` 会慢几个数量级 —— 要比较就先量读、后量写,或者重启服务;
-//! - `login`:`POST /api/v1/public/auth/login`,耗时由 argon2 主导(量的是 CPU,不是 I/O)。
+//! - `login`:`POST /api/v1/public/auth/login`,耗时由 argon2 主导(量的是 CPU,不是 I/O);
+//! - `get`:登录后 `GET <--path>`,任意一个读接口。`/api/v1/admin` 下的走后台登录。后台各列表在百万级数据下的一整套见
+//!   `scripts/bench/`(`just bench-seed` / `just bench`)。
 //!
 //! 其它参数:`--username` / `--password`(默认 seed 里的 `admin` / `pwd`)。
 //!
@@ -28,8 +30,8 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::task::JoinSet;
 
-const USAGE: &str = "用法: loadgen [--base URL] [--scenario health|widgets|create|login] [--concurrency N] \
-                     [--seconds N] [--username NAME] [--password PASSWORD]";
+const USAGE: &str = "用法: loadgen [--base URL] [--scenario health|widgets|create|login|get] [--path PATH] \
+                     [--concurrency N] [--seconds N] [--username NAME] [--password PASSWORD]";
 
 /// 压测场景(见文件头)。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +40,7 @@ enum Scenario {
     Widgets,
     Create,
     Login,
+    Get,
 }
 
 impl Scenario {
@@ -47,6 +50,7 @@ impl Scenario {
             "widgets" => Some(Self::Widgets),
             "create" => Some(Self::Create),
             "login" => Some(Self::Login),
+            "get" => Some(Self::Get),
             _ => None,
         }
     }
@@ -55,13 +59,13 @@ impl Scenario {
     fn expected_status(self) -> StatusCode {
         match self {
             Self::Create => StatusCode::CREATED,
-            Self::Health | Self::Widgets | Self::Login => StatusCode::OK,
+            Self::Health | Self::Widgets | Self::Login | Self::Get => StatusCode::OK,
         }
     }
 
     /// 发请求前要不要先登录(拿 httponly cookie)。
     fn needs_session(self) -> bool {
-        matches!(self, Self::Widgets | Self::Create)
+        matches!(self, Self::Widgets | Self::Create | Self::Get)
     }
 }
 
@@ -70,6 +74,8 @@ impl Scenario {
 struct Options {
     base: String,
     scenario: Scenario,
+    /// `get` 场景请求的路径(含查询参数)。
+    path: String,
     concurrency: usize,
     duration: Duration,
     username: String,
@@ -83,6 +89,7 @@ fn parse_options(arguments: &[String]) -> Result<Options, String> {
     let mut options = Options {
         base: "http://127.0.0.1:8137".to_owned(),
         scenario: Scenario::Health,
+        path: "/health".to_owned(),
         concurrency: 32,
         duration: Duration::from_secs(10),
         username: "admin".to_owned(),
@@ -102,6 +109,7 @@ fn parse_options(arguments: &[String]) -> Result<Options, String> {
                 options.scenario =
                     Scenario::from_name(value).ok_or_else(|| format!("不认识的场景: {value}"))?;
             }
+            "--path" => options.path.clone_from(value),
             "--concurrency" => {
                 let concurrency: usize = value
                     .parse()
@@ -141,8 +149,15 @@ fn new_client() -> Result<Client, String> {
 }
 
 async fn login(client: &Client, options: &Options) -> Result<(), String> {
+    // 前台、后台各一个会话:后台接口只认后台登录的 cookie。
+    let surface = if options.scenario == Scenario::Get && options.path.starts_with("/api/v1/admin")
+    {
+        "admin"
+    } else {
+        "public"
+    };
     let response = client
-        .post(format!("{}/api/v1/public/auth/login", options.base))
+        .post(format!("{}/api/v1/{surface}/auth/login", options.base))
         .json(&json!({ "identifier": options.username, "password": options.password }))
         .send()
         .await
@@ -168,6 +183,7 @@ async fn send_one(
         Scenario::Create => client
             .post(format!("{base}/api/v1/frontend/widgets"))
             .json(&json!({ "name": format!("loadgen-{}-{worker}-{sequence}", options.run_tag) })),
+        Scenario::Get => client.get(format!("{base}{}", options.path)),
         Scenario::Login => client
             .post(format!("{base}/api/v1/public/auth/login"))
             .json(&json!({ "identifier": options.username, "password": options.password })),
