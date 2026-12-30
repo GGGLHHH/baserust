@@ -8,6 +8,8 @@
 //! **system 池**(BYPASSRLS)装配写侧(投影器、rebuild);读方法 `query` / `get_member` 每次在租户事务里
 //! (`set_config('app.tenant_id', …, true)`)执行,请求路径用运行时池。
 
+use std::slice;
+
 use async_trait::async_trait;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -103,11 +105,23 @@ pub trait SearchIndexRepo: Send + Sync {
     /// idm `tenant.deleted`:该租户全部成员行 `removed=true`(水位落后于 `sequence` 的行)。
     async fn apply_tenant_deleted(&self, tenant: TenantId, sequence: i64) -> Result<(), AppError>;
 
-    /// 重建 bin 用:**无守卫**全量覆写账号目录一行。
-    async fn rebuild_account(&self, row: AccountIndexRow) -> Result<(), AppError>;
+    /// 重建 bin 用:**无守卫**全量覆写账号目录的一批行(回填的一页),要么全写进去、要么一行不写。空批什么也不做。
+    /// 同一个 user_id 在一批里只许出现一次。
+    async fn rebuild_accounts(&self, rows: &[AccountIndexRow]) -> Result<(), AppError>;
 
-    /// 重建 bin 用:**无守卫**全量覆写一条成员行。
-    async fn rebuild_member(&self, row: AdminUserIndexRow) -> Result<(), AppError>;
+    /// 重建 bin 用:**无守卫**全量覆写一批成员行(可以跨租户),口径同 [`Self::rebuild_accounts`];
+    /// 同一个 (租户, user_id) 在一批里只许出现一次。
+    async fn rebuild_members(&self, rows: &[AdminUserIndexRow]) -> Result<(), AppError>;
+
+    /// [`Self::rebuild_accounts`] 只写一行。
+    async fn rebuild_account(&self, row: AccountIndexRow) -> Result<(), AppError> {
+        self.rebuild_accounts(slice::from_ref(&row)).await
+    }
+
+    /// [`Self::rebuild_members`] 只写一行。
+    async fn rebuild_member(&self, row: AdminUserIndexRow) -> Result<(), AppError> {
+        self.rebuild_members(slice::from_ref(&row)).await
+    }
 
     /// 测试 / 运维用:按 user_id 读账号目录一行;不存在 → `None`。
     async fn get_account(&self, user_id: Uuid) -> Result<Option<AccountIndexRow>, AppError>;

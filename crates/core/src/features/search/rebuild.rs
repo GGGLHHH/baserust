@@ -95,7 +95,7 @@ pub async fn rebuild(
     Ok(RebuildCounts { accounts, members })
 }
 
-/// 账号目录:存活账号逐页 upsert(无守卫)。
+/// 账号目录:存活账号逐页 upsert(无守卫),一页一批。
 async fn rebuild_accounts(
     users: &dyn UserRepo,
     profiles: &dyn DisplayNameSource,
@@ -127,25 +127,25 @@ async fn rebuild_accounts(
         let ids: Vec<Uuid> = page.rows.iter().map(|row| row.id).collect();
         let display_names = profiles.display_names_by_ids(&ids).await?;
 
-        for row in page.rows {
-            let display_name = display_names.get(&row.id).cloned().flatten();
-            index
-                .rebuild_account(AccountIndexRow {
-                    user_id: row.id,
-                    username: Some(row.username),
-                    email: row.email,
-                    email_verified: row.email_verified,
-                    display_name,
-                    roles: row.roles,
-                    created_at: Some(row.created_at),
-                    account_updated_at: Some(row.updated_at),
-                    deleted: false,
-                    idm_sequence: Some(watermarks.idm),
-                    profile_sequence: Some(watermarks.app),
-                })
-                .await?;
-            written += 1;
-        }
+        let rows: Vec<AccountIndexRow> = page
+            .rows
+            .into_iter()
+            .map(|row| AccountIndexRow {
+                user_id: row.id,
+                username: Some(row.username),
+                email: row.email,
+                email_verified: row.email_verified,
+                display_name: display_names.get(&row.id).cloned().flatten(),
+                roles: row.roles,
+                created_at: Some(row.created_at),
+                account_updated_at: Some(row.updated_at),
+                deleted: false,
+                idm_sequence: Some(watermarks.idm),
+                profile_sequence: Some(watermarks.app),
+            })
+            .collect();
+        index.rebuild_accounts(&rows).await?;
+        written += rows.len();
         tracing::info!(written, page_len, "rebuild_search 账号目录回填进度");
 
         // next_after 为 None = 没有下一页(keyset 的终止条件,不看页是否满)。
@@ -158,7 +158,7 @@ async fn rebuild_accounts(
     Ok(written)
 }
 
-/// 成员索引:逐个存活租户、逐页成员关系 → 批量取账号 + 显示名 → 每个成员关系 upsert 一行(无守卫)。
+/// 成员索引:逐个存活租户、逐页成员关系 → 批量取账号 + 显示名 → 每个成员关系 upsert 一行(无守卫),一页一批。
 /// 账号已删(`find_by_ids` 查不到)的成员关系跳过 —— 不写行,和事件路径「已删账号不出现在列表里」一致。
 async fn rebuild_members(
     idm: &IdmSources<'_>,
@@ -199,12 +199,13 @@ async fn rebuild_members(
                     .map(|u| (u.id, u))
                     .collect();
                 let display_names = profiles.display_names_by_ids(&ids).await?;
-                for membership in page.rows {
-                    let Some(user) = users.get(&membership.user_id) else {
-                        continue; // 账号已删:不进成员列表
-                    };
-                    index
-                        .rebuild_member(AdminUserIndexRow {
+                let rows: Vec<AdminUserIndexRow> = page
+                    .rows
+                    .into_iter()
+                    .filter_map(|membership| {
+                        // 账号已删:不进成员列表
+                        let user = users.get(&membership.user_id)?;
+                        Some(AdminUserIndexRow {
                             tenant_id,
                             user_id: membership.user_id,
                             username: Some(user.username.clone()),
@@ -221,9 +222,10 @@ async fn rebuild_members(
                             removed: false,
                             member_sequence: Some(watermarks.idm),
                         })
-                        .await?;
-                    written += 1;
-                }
+                    })
+                    .collect();
+                index.rebuild_members(&rows).await?;
+                written += rows.len();
                 match page.next_after {
                     Some(next) => member_after = Some(next),
                     None => break,

@@ -352,10 +352,13 @@ async fn memory_satisfies_rebuild_contract() {
 
 #[cfg(feature = "pg-conformance")]
 mod pg {
-    use super::rebuild_contract;
-    use baserust::features::search::PgSearchIndexRepo;
+    use super::{rebuild_contract, stale_account};
+    use baserust::features::search::{PgSearchIndexRepo, SearchIndexRepo};
     use sqlx::PgPool;
     use std::env;
+    use std::time::Duration;
+    use tokio::time;
+    use uuid::Uuid;
 
     async fn connect(variable: &str, user: &str) -> PgPool {
         let url = env::var(variable).unwrap_or_else(|_| {
@@ -364,6 +367,47 @@ mod pg {
         PgPool::connect(&url)
             .await
             .unwrap_or_else(|error| panic!("连 {user} 失败(先 `just db-ensure-roles`): {error}"))
+    }
+
+    /// 投影器一个事务里锁很多行,可能和回填的一页互相等。PG 约 1 秒后挑一个报 40P01;被挑中的是回填时它自己重来,
+    /// 不能让整个回填失败(部署脚本在等它)。
+    #[tokio::test]
+    async fn pg_rebuild_survives_a_deadlock() {
+        let system = connect("SEARCH_SYSTEM_DATABASE_URL", "search_system").await;
+        let mut ids = [Uuid::now_v7(), Uuid::now_v7()];
+        ids.sort();
+        let [first, last] = ids;
+        let rows = ids.map(stale_account);
+        let repo = PgSearchIndexRepo::new(system.clone());
+        repo.rebuild_accounts(&rows).await.unwrap();
+
+        const LOCK_ROW: &str = "update account_index set username = 'projected' where user_id = $1";
+        let mut projector = system.begin().await.unwrap();
+        sqlx::query(LOCK_ROW)
+            .bind(last)
+            .execute(&mut *projector)
+            .await
+            .unwrap();
+        let rebuilt = rows.clone();
+        let rebuild = tokio::spawn(async move { repo.rebuild_accounts(&rebuilt).await });
+        // 等回填锁住第一行、停在最后一行上,再去锁第一行:互相等。回填先等的,先到 1 秒、先发现,被放弃的就是它。
+        time::sleep(Duration::from_millis(400)).await;
+        sqlx::query(LOCK_ROW)
+            .bind(first)
+            .execute(&mut *projector)
+            .await
+            .expect("被放弃的应是等得更久的回填");
+        projector.commit().await.unwrap();
+
+        rebuild.await.unwrap().expect("回填应自己重来");
+        let reader = PgSearchIndexRepo::new(system);
+        for row in rows {
+            assert_eq!(
+                reader.get_account(row.user_id).await.unwrap(),
+                Some(row),
+                "回填的值落了库"
+            );
+        }
     }
 
     #[tokio::test]

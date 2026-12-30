@@ -23,6 +23,7 @@ use sqlx::{AssertSqlSafe, Connection, FromRow, PgConnection, PgPool, Postgres, R
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use super::pg_search_index_batch;
 use crate::features::search::model::{
     AccountCreated, AccountIndexRow, AccountUpdated, AdminUserIndexRow, IndexQuery,
     IndexQueryResult, IndexSort,
@@ -998,24 +999,6 @@ const ACCOUNT_PROFILE_UPDATED_SQL: &str = "insert into account_index (user_id, d
        updated_at = (now() at time zone 'utc') \
      where account_index.profile_seq is null or account_index.profile_seq < excluded.profile_seq";
 
-/// 重建 bin 用:全列 upsert,**无 WHERE 守卫**——无条件覆写(快照重建语义,非事件回放)。
-const ACCOUNT_REBUILD_SQL: &str = "insert into account_index \
-     (user_id, username, email, email_verified, display_name, roles, created_at, deleted, \
-      idm_seq, profile_seq, account_updated_at) \
-     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
-     on conflict (user_id) do update set \
-       username = excluded.username, \
-       email = excluded.email, \
-       email_verified = excluded.email_verified, \
-       display_name = excluded.display_name, \
-       roles = excluded.roles, \
-       created_at = excluded.created_at, \
-       account_updated_at = excluded.account_updated_at, \
-       deleted = excluded.deleted, \
-       idm_seq = excluded.idm_seq, \
-       profile_seq = excluded.profile_seq, \
-       updated_at = (now() at time zone 'utc')";
-
 // ── 账号事件同步到该用户的**全部**成员行(每行各自的水位守卫;只有已存在的行,不建新行)──
 
 const MEMBERS_USER_CREATED_SQL: &str = "update admin_user_index set \
@@ -1058,20 +1041,6 @@ fn member_sql(values: &str, set: &str) -> String {
          member_seq = excluded.member_seq, updated_at = {NOW_UTC}{MEMBER_GUARD}"
     )
 }
-
-/// 重建 bin 用:成员行全列 upsert,无守卫。
-const MEMBER_REBUILD_SQL: &str = "insert into admin_user_index \
-     (tenant_id, user_id, username, email, email_verified, display_name, created_at, deleted, \
-      idm_seq, profile_seq, roles, status, removed, member_seq, added_at) \
-     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) \
-     on conflict (tenant_id, user_id) do update set \
-       username = excluded.username, email = excluded.email, \
-       email_verified = excluded.email_verified, display_name = excluded.display_name, \
-       created_at = excluded.created_at, deleted = excluded.deleted, \
-       idm_seq = excluded.idm_seq, profile_seq = excluded.profile_seq, \
-       roles = excluded.roles, status = excluded.status, removed = excluded.removed, \
-       member_seq = excluded.member_seq, added_at = excluded.added_at, \
-       updated_at = (now() at time zone 'utc')";
 
 /// `tenant.deleted`:该租户全部成员行标记移出(水位落后的行)。
 const TENANT_DELETED_SQL: &str = "update admin_user_index set \
@@ -1312,48 +1281,13 @@ impl SearchIndexRepo for PgSearchIndexRepo {
 
     // span 名沿用多租户之前的 `rebuild_upsert`(账号目录就是原表;历史按 span 名存,改名会断开)。
     #[tracing::instrument(name = "pg.search_index.rebuild_upsert", skip_all)]
-    async fn rebuild_account(&self, row: AccountIndexRow) -> Result<(), AppError> {
-        sqlx::query(ACCOUNT_REBUILD_SQL)
-            .bind(row.user_id)
-            .bind(row.username)
-            .bind(row.email)
-            .bind(row.email_verified)
-            .bind(row.display_name)
-            .bind(row.roles)
-            .bind(row.created_at)
-            .bind(row.deleted)
-            .bind(row.idm_sequence)
-            .bind(row.profile_sequence)
-            .bind(row.account_updated_at)
-            .execute(&self.pool)
-            .await
-            .map_err(internal)?;
-        Ok(())
+    async fn rebuild_accounts(&self, rows: &[AccountIndexRow]) -> Result<(), AppError> {
+        pg_search_index_batch::rebuild_accounts(&self.pool, rows).await
     }
 
     #[tracing::instrument(name = "pg.search_index.rebuild_member", skip_all)]
-    async fn rebuild_member(&self, row: AdminUserIndexRow) -> Result<(), AppError> {
-        let mut transaction = self.tenant_transaction(row.tenant_id).await?;
-        sqlx::query(MEMBER_REBUILD_SQL)
-            .bind(row.tenant_id.as_uuid())
-            .bind(row.user_id)
-            .bind(row.username)
-            .bind(row.email)
-            .bind(row.email_verified)
-            .bind(row.display_name)
-            .bind(row.created_at)
-            .bind(row.deleted)
-            .bind(row.idm_sequence)
-            .bind(row.profile_sequence)
-            .bind(row.roles)
-            .bind(row.status)
-            .bind(row.removed)
-            .bind(row.member_sequence)
-            .bind(row.added_at)
-            .execute(&mut *transaction)
-            .await
-            .map_err(internal)?;
-        transaction.commit().await.map_err(internal)
+    async fn rebuild_members(&self, rows: &[AdminUserIndexRow]) -> Result<(), AppError> {
+        pg_search_index_batch::rebuild_members(&self.pool, rows).await
     }
 
     // span 名沿用原来的 `get`(同上)。

@@ -345,12 +345,12 @@ impl SearchIndexRepo for FlakyIndex {
         self.inner.apply_tenant_deleted(tenant, sequence).await
     }
 
-    async fn rebuild_account(&self, row: AccountIndexRow) -> Result<(), AppError> {
-        self.inner.rebuild_account(row).await
+    async fn rebuild_accounts(&self, rows: &[AccountIndexRow]) -> Result<(), AppError> {
+        self.inner.rebuild_accounts(rows).await
     }
 
-    async fn rebuild_member(&self, row: AdminUserIndexRow) -> Result<(), AppError> {
-        self.inner.rebuild_member(row).await
+    async fn rebuild_members(&self, rows: &[AdminUserIndexRow]) -> Result<(), AppError> {
+        self.inner.rebuild_members(rows).await
     }
 
     async fn get_account(&self, user_id: Uuid) -> Result<Option<AccountIndexRow>, AppError> {

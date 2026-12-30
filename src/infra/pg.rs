@@ -157,6 +157,11 @@ pub fn is_pool_timeout(error: &anyhow::Error) -> bool {
     })
 }
 
+/// 取出每一行的同一个字段,作为批量写入的一列(参数是「一列一个数组」,SQL 里用 `unnest` 拼回行)。
+pub fn column<'rows, R, T>(rows: &'rows [R], field: impl FnMut(&'rows R) -> T) -> Vec<T> {
+    rows.iter().map(field).collect()
+}
+
 /// 开一个**带租户上下文**的事务:`begin` 和 `set_config('app.tenant_id', <tenant>, true)` 作为同一条语句发出。
 ///
 /// 写租户数据的 PG 仓储方法一律经它开事务(只读的方法用 [`tenant_read_transaction`]),再在业务 SQL 里**同时**写

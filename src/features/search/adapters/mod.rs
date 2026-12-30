@@ -1,5 +1,6 @@
 //! search 的**适配器**(外层):JetStream 投影器(驱动侧)、内存 / Postgres 仓储。
 
+mod pg_search_index_batch;
 pub mod pg_search_index_repo;
 pub mod projector;
 
