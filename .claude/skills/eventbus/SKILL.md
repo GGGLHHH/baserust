@@ -25,7 +25,8 @@ publish 在 **service 层、repo 写成功之后**(`repo.xxx().await?` 的下一
 
 - 每个事件变体都带 `tenant_id: TenantId`(样板 `WidgetEvent::tenant_id()`),线格式 DTO 也带上,跨实例(PG NOTIFY / NATS)不丢。
 - **外部频道 / subject 不按租户分,全实例广播**(租户是运行期数据,频道是部署期常量);**进了进程才按租户分发**:`subscribe(tenant)` 只收自己租户的事件,
-  别的租户再忙也不唤醒它、不挤掉它没读的事件。
+  别的租户再忙也不唤醒它。没读的事件**每条订阅各攒各的**(最多 65536 条,空着不占内存),攒满了跳过最旧的、不断流;别换成一个频道大家共用一段缓冲,
+  批量写一万行就是一万条事件,一直在读的人也会被挤掉。
 - **分发是省事,不是授权**:SSE handler 取 `CurrentTenant`,照样逐帧 `if event.tenant_id() != tenant || !access.allows_created_by(..) { continue }`
   —— 跳帧,**不**结束流。
 - 进 outbox 的可靠事件(NATS 投影):payload 写 `tenant_id`,`infra::outbox` 会把合法(非 nil)的抄到信封上;全局事件(如 profile)信封为 null。

@@ -118,7 +118,7 @@ pub trait UserDirectory: Send + Sync {
 /// - **best-effort、无回放**:订阅只收订阅之后的事件,断线丢事件(要回放 = 事件表 + 游标,另一个范式);
 /// - **按租户分发**:订阅时说好要哪个租户的,别的租户的事件不会送来、也不会唤醒订阅者。这是省事,不是授权 —— 能不能看
 ///   仍由 SSE handler 逐帧判;
-/// - 慢消费者掉队(Lagged)跳过继续,不断流。
+/// - 慢消费者掉队:跳过最旧的继续,不断流。每条订阅各攒各的没读的事件,有人读得慢不影响别人。
 #[async_trait]
 pub trait EventBus: Send + Sync {
     /// fire-and-forget:失败只落日志(warn),**绝不让写操作失败**。

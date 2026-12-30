@@ -46,8 +46,9 @@ trait Broker: Send + Sync {
     async fn receive(&self) -> anyhow::Result<BoxStream<'static, anyhow::Result<Bytes>>>;
 }
 
-/// 每个租户留最近多少条事件给它的 SSE 连接慢慢读。落后超过它就掉队:跳过最旧的,不断流。
-const SUBSCRIBER_BACKLOG: usize = 1024;
+/// 每条订阅最多攒多少条没读的;再多就掉队:跳过最旧的,不断流。和 async-nats 给每条订阅的默认缓冲一样大:批量改一万行就是一万条
+/// 事件,一直在读的人也要一会儿才读得完。空着不占内存,攒着的只是指针(同租户的订阅共用同一份事件)。
+const SUBSCRIBER_BACKLOG: usize = 65_536;
 
 /// 上游断了、恢复不了之后,隔多久再试。
 const RECONNECT_DELAY: Duration = Duration::from_secs(1);
@@ -395,6 +396,24 @@ mod tests {
         let event = deleted(tenant);
         running.bus.publish(event.clone()).await;
         assert_eq!(again.recv().await.as_deref(), Some(&event));
+    }
+
+    /// 一次来很多(批量改一万行就是一万条),读的人还没开始读:都攒着,按顺序一条不少。
+    #[tokio::test(start_paused = true)]
+    async fn a_burst_waits_for_a_slow_reader() {
+        let running = start(FakeBroker::default());
+        let tenant = fresh_tenant();
+        let mut subscription = running.bus.subscribe(tenant).await.unwrap();
+        let events: Vec<WidgetEvent> = (0..20_000).map(|_| deleted(tenant)).collect();
+        for event in &events {
+            running.bus.publish(event.clone()).await;
+        }
+        // 时钟停着,别的任务都没事可做了才会往前走 —— 睡醒的时候已经全部分发完了。
+        time::sleep(Duration::from_secs(1)).await;
+        for event in &events {
+            let received = time::timeout(Duration::from_secs(1), subscription.recv()).await;
+            assert_eq!(received.expect("一条都不该丢").as_deref(), Some(event));
+        }
     }
 
     /// broker 一直连不上:订阅等一会儿就报「不可用」(503),不给一条永远收不到东西的流;恢复之后订阅成功。
