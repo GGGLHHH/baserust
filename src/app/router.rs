@@ -162,39 +162,37 @@ pub fn build_router(state: AppState, config: &Config, mount: Mount) -> Router {
                 "该路径不支持此方法",
             )
         })
-        // 内层中间件栈(tower 语义:后 .layer() 更外、请求最先过,故**自内向外**书写)。
+        // 内层中间件栈,**从外到内书写**(元组里第一个最外、请求最先过)。
+        // 合成一次 `.layer()` 而不是一层调一次:axum 每调一次就多包一层 `Route`,请求每过一层 `Route` 都要把里面剩下的
+        // 整条链(连同 handler 拿着的 `AppState`)重新克隆、装箱一遍,层数一多就是平方级的开销。
         // CORS / 安全响应头 / 限流刻意包在此栈**之外**(见下),好让限流 429、panic 500 等短路响应
         // 也带上 CORS 与安全头 —— 否则浏览器读不到跨域的错误响应。
-        //
-        // timeout:超时也走 ErrorBody JSON(tower-http TimeoutLayer 只给空体,故自己包一层)
-        .layer(middleware::from_fn(timeout_middleware))
-        // panic:兜底为 500 + ErrorBody JSON(原始 panic 信息只进日志,绝不泄露给客户端)。
-        // 本项目有意的取舍(见 AGENTS.md「CatchPanicLayer」):不依赖它保证任何性质(没有它 panic 的请求只是断连,
-        // 同样不泄露);自己的代码不调 `catch_unwind`,也已禁 unwrap、expect 都写 `# Panics`。
-        .layer(CatchPanicLayer::custom(handle_panic))
-        // 请求统计(后台监控页):包在 panic 兜底之外,panic 转成的 500 也记得到;
-        // 作为路由层中间件,读得到 MatchedPath(按路由模板聚合,不按带 id 的真实路径)。
-        .layer(middleware::from_fn(monitor::track_requests))
-        // Trace 必须在 panic/timeout **之外**:span 在它们之内才进得去。
-        // 放最内(旧接法)时,`handle_panic` 的 error! 是在 unwind 过 Trace 之后才打的、
-        // `timeout_or_408` 的 warn! 同理 —— 两条日志都不带 method/path/request_id,
-        // 而"原始细节只进日志"的范式恰恰指望这些细节能对回某个请求;且 unwind/取消会让
-        // `DefaultOnResponse` 根本不触发 → panic 与超时的请求**一条访问日志都没有**,
-        // 偏偏它们正是你要翻日志找的那些。仍在 SetRequestId 之内(span 要读 x-request-id 头)。
-        .layer(
+        .layer((
+            SetRequestIdLayer::x_request_id(MakeRequestUuid),
+            PropagateRequestIdLayer::x_request_id(),
+            // 鉴权:best-effort 解析 token(cookie 优先/Bearer 兜底),验过塞 AuthUser 进 extensions(无/非法不报错,下游决定)
+            middleware::from_fn_with_state(state.clone(), auth::authenticate),
+            // 可信反代跳数(TRUSTED_PROXY_HOPS)注入 extension,供 ClientContext 提取器解析真实客户端 IP
+            Extension(TrustedHops(config.trusted_proxy_hops)),
+            // Trace 必须在 panic/timeout **之外**:span 在它们之内才进得去。
+            // 放最内(旧接法)时,`handle_panic` 的 error! 是在 unwind 过 Trace 之后才打的、
+            // `timeout_or_408` 的 warn! 同理 —— 两条日志都不带 method/path/request_id,
+            // 而"原始细节只进日志"的范式恰恰指望这些细节能对回某个请求;且 unwind/取消会让
+            // `DefaultOnResponse` 根本不触发 → panic 与超时的请求**一条访问日志都没有**,
+            // 偏偏它们正是你要翻日志找的那些。仍在 SetRequestId 之内(span 要读 x-request-id 头)。
             TraceLayer::new_for_http()
                 .make_span_with(make_http_span)
                 .on_response(on_http_response),
-        )
-        // 可信反代跳数(TRUSTED_PROXY_HOPS)注入 extension,供 ClientContext 提取器解析真实客户端 IP
-        .layer(Extension(TrustedHops(config.trusted_proxy_hops)))
-        // 鉴权:best-effort 解析 token(cookie 优先/Bearer 兜底),验过塞 AuthUser 进 extensions(无/非法不报错,下游决定)
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            auth::authenticate,
-        ))
-        .layer(PropagateRequestIdLayer::x_request_id())
-        .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid));
+            // 请求统计(后台监控页):包在 panic 兜底之外,panic 转成的 500 也记得到;
+            // 作为路由层中间件,读得到 MatchedPath(按路由模板聚合,不按带 id 的真实路径)。
+            middleware::from_fn(monitor::track_requests),
+            // panic:兜底为 500 + ErrorBody JSON(原始 panic 信息只进日志,绝不泄露给客户端)。
+            // 本项目有意的取舍(见 AGENTS.md「CatchPanicLayer」):不依赖它保证任何性质(没有它 panic 的请求只是断连,
+            // 同样不泄露);自己的代码不调 `catch_unwind`,也已禁 unwrap、expect 都写 `# Panics`。
+            CatchPanicLayer::custom(handle_panic),
+            // timeout:超时也走 ErrorBody JSON(tower-http TimeoutLayer 只给空体,故自己包一层)
+            middleware::from_fn(timeout_middleware),
+        ));
 
     // 限流(opt-in,RATE_LIMIT_ENABLED):按 IP 令牌桶,超限 429 + 统一 ErrorBody。
     // 加在最外(请求最先过),IP 滥用在鉴权/业务前就挡。配了 Redis 时同一角色的多个实例共用一份额度。
@@ -228,28 +226,30 @@ pub fn build_router(state: AppState, config: &Config, mount: Mount) -> Router {
 
     // CORS + 安全响应头包在**最外**(限流之外):限流 429 / panic 500 等短路响应也带上它们
     // —— 否则浏览器读不到跨域的错误响应(429 body 被 CORS 挡),且这些响应缺安全头。
-    let router = router
-        .layer(SetResponseHeaderLayer::overriding(
-            HeaderName::from_static("x-content-type-options"),
-            HeaderValue::from_static("nosniff"),
-        ))
-        .layer(SetResponseHeaderLayer::overriding(
-            HeaderName::from_static("x-frame-options"),
-            HeaderValue::from_static("DENY"),
-        ))
-        .layer(SetResponseHeaderLayer::overriding(
-            HeaderName::from_static("referrer-policy"),
-            HeaderValue::from_static("no-referrer"),
-        ))
+    // 同上:从外到内书写,合成一层。
+    let router = router.layer((
+        cors_layer(config),
         // SSE 响应带 `X-Accel-Buffering: no`:前面的 nginx 看到它,只对**这一个响应**关缓冲、逐帧透传。
         // 把「事件流不许缓冲」写成显式约定,不依赖反代在缓冲模式下碰巧及时转发小帧(实测 nginx 1.31 会,
         // 但这不是它承诺的行为)。按 Content-Type 认,新加的 SSE 端点不用各自记得加;普通 JSON 响应不带,
         // 走反代默认的缓冲模式 —— 所以 nginx.conf 里不用整段 `proxy_buffering off`。
-        .layer(SetResponseHeaderLayer::if_not_present(
+        SetResponseHeaderLayer::if_not_present(
             HeaderName::from_static("x-accel-buffering"),
             sse_proxy_buffering,
-        ))
-        .layer(cors_layer(config));
+        ),
+        SetResponseHeaderLayer::overriding(
+            HeaderName::from_static("referrer-policy"),
+            HeaderValue::from_static("no-referrer"),
+        ),
+        SetResponseHeaderLayer::overriding(
+            HeaderName::from_static("x-frame-options"),
+            HeaderValue::from_static("DENY"),
+        ),
+        SetResponseHeaderLayer::overriding(
+            HeaderName::from_static("x-content-type-options"),
+            HeaderValue::from_static("nosniff"),
+        ),
+    ));
 
     // 文档端点(/docs、/api-docs/*)只在**非 prod** 暴露,prod 收起减少攻击面。
     let router = if config.app_environment.expose_docs() {

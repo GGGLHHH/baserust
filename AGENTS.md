@@ -32,7 +32,7 @@ Go→Rust 后端**脚手架**:提供可复用的**范式**(不是业务逻辑)�
   - **HTTP DTO 与领域模型分开**:DTO 保持原 Rust 类型名 → OpenAPI schema 名与生成的前端类型不变;领域模型可以自由演进。
   - **可拔插仓储**:service 持 `Arc<dyn Repo>` 端口;内存实现是默认(零 DB 跑测试、也是核心单测的假适配器),PG 实现按 `*_DB_HOST` 启动时二选一。
   - **核心业务 = 一次同步调用 + 一个本地事务**;事件只做请求外副作用(先进程内,需要可靠投递再 outbox + MQ,消费端幂等)。
-- **composition root = `src/app/`**:唯一耦合所有模块处 —— `router.rs`(Mount 枚举 + 中间件栈)、`runtime.rs`(`run`)、`app_state.rs`(`AppState::try_new` 装配,字段在 `AppComponents`;`AppState` 是它的共享句柄,克隆只加一次引用计数 —— axum 每层中间件都会克隆它 + `connect_for_schema` + 库服务的类型别名 `AppAuthService` / `AppContentService`)、`adapters/`(跨模块适配器)。**业务模块彼此零 import**,胶水只在这。
+- **composition root = `src/app/`**:唯一耦合所有模块处 —— `router.rs`(Mount 枚举 + 中间件栈)、`runtime.rs`(`run`)、`app_state.rs`(`AppState::try_new` 装配 + `connect_for_schema` + 库服务的类型别名 `AppAuthService` / `AppContentService`)、`adapters/`(跨模块适配器)。`AppState` 是 `AppComponents` 的共享句柄,字段加在 `AppComponents`;中间件合成一次 `.layer((外, …, 内))`,别一层调一次 —— 每多一层,axum 就让每个请求把里面剩下的整条链多克隆一遍。**业务模块彼此零 import**,胶水只在这。
 - **多进程拓扑**:开发单体 `Both`(一个进程挂全);生产 app / idm 分进程 + nginx 按 `/api/v1/{public,frontend,admin}/auth/` 与 `/api/v1/admin/platform/`(平台组织管理)两类前缀分流到 idm,其余到 app(`nginx.conf` 与 stack 的 `deploy/nginx.conf` 由 stack 的 `scripts/check-nginx-drift.sh` 对齐)。`Mount` 枚举驱动挂哪些模块 + 连哪个库。
 - **多租户(单机共享实例,组织 = 租户)**:账号全局一份(idm),组织 / 成员关系 / 租户角色也在 idm;token 的 `roles` = 平台角色、`tenant_id` = 当前组织(平台上下文缺省)、`tenant_roles` = 当前组织角色。没有「关闭多租户」开关,单租户项目就是只有默认组织 `DEFAULT_TENANT_ID`(`…0001`)。
   - **租户只从 token 来**:handler 用 `CurrentTenant` 提取器(缺 → 403 `tenant_required`,绝不落默认组织),不收请求里的 `tenant_id`;核心用 `kernel::tenant_id::TenantId`(nil 构造即报错)。跨组织的资源 id → **404**。
