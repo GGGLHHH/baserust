@@ -18,6 +18,7 @@ mod pg_pool;
 mod phone_code_store_conformance;
 mod policy_repo_test;
 mod profile_repo_conformance;
+mod random_conformance;
 mod redis_conformance;
 mod rls_audit;
 mod s3_object_store_smoke;
