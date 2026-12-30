@@ -1,8 +1,8 @@
-//! 把查询的时间范围按汇总表的格子切开:中间的整格读汇总,两头不满一格的零头读原始行。登录日志(迁移 search/0009)和
+//! 把查询的时间范围按汇总表的格子切开:中间的整格读汇总,两头不满一格的零头读原始行。登录日志(迁移 search/0010)和
 //! 监控历史 / 日志(迁移 ops/0013、0014)共用。只算时间,不碰 SQL。格子按 UTC 对齐,和触发器里的
 //! `date_trunc(.., 'UTC')` 同口径。
 
-use time::{Duration, OffsetDateTime};
+use time::{Duration, OffsetDateTime, UtcOffset};
 
 use crate::kernel::time_range::TimeRange;
 
@@ -31,18 +31,23 @@ pub struct RollupRange {
     pub edges: Vec<TimeRange>,
 }
 
-/// `moment` 所在格子的起点(UTC 对齐)。
+/// `moment` 所在格子的起点(UTC 对齐,结果也是 UTC)。
 #[must_use]
 pub fn cell_start(moment: OffsetDateTime, cell: Duration) -> OffsetDateTime {
     let past_start = moment
         .unix_timestamp_nanos()
         .rem_euclid(cell.whole_nanoseconds());
-    moment - Duration::nanoseconds_i128(past_start)
+    (moment - Duration::nanoseconds_i128(past_start)).to_offset(UtcOffset::UTC)
 }
 
 impl RollupRange {
+    /// 请求里的时刻可能带着别的时区(`…-05:00`):一律先换成 UTC。格子按 UTC 对齐,取日期也得是 UTC 的那一天。
     #[must_use]
     pub fn new(bounds: TimeBounds, cell: Duration) -> Self {
+        let bounds = TimeBounds {
+            from: bounds.from.map(|from| from.to_offset(UtcOffset::UTC)),
+            to: bounds.to.map(|to| to.to_offset(UtcOffset::UTC)),
+        };
         let first_whole = bounds.from.map(|from| {
             let start = cell_start(from, cell);
             if start == from { from } else { start + cell }
@@ -141,6 +146,44 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// 时刻带着别的时区也按 UTC 切,出来的每个端点都是 UTC(调用方会取它的日期)。`==` 只比时刻不比时区,所以单独断言。
+    #[test]
+    fn other_offsets_are_cut_and_returned_in_utc() {
+        let new_york = UtcOffset::from_hms(-5, 0, 0).unwrap();
+        let kolkata = UtcOffset::from_hms(5, 30, 0).unwrap();
+        for offset in [new_york, kolkata] {
+            for (from, to) in [(0, 2_880), (90, 3_000), (10, 20)] {
+                let range = RollupRange::new(
+                    TimeBounds {
+                        from: Some(at(from).to_offset(offset)),
+                        to: Some(at(to).to_offset(offset)),
+                    },
+                    Duration::DAY,
+                );
+                assert_eq!(
+                    range,
+                    RollupRange::new(bounds(Some(from), Some(to)), Duration::DAY)
+                );
+                let whole = range
+                    .whole
+                    .into_iter()
+                    .flat_map(|whole| [whole.from, whole.to]);
+                let edges = range.edges.iter().flat_map(|edge| [edge.from, edge.to]);
+                assert!(
+                    whole
+                        .flatten()
+                        .chain(edges)
+                        .all(|end| end.offset() == UtcOffset::UTC),
+                    "{offset} {from}..{to}"
+                );
+            }
+        }
+        assert_eq!(
+            cell_start(at(90).to_offset(kolkata), HOUR).offset(),
+            UtcOffset::UTC
+        );
     }
 
     #[test]

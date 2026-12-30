@@ -34,6 +34,19 @@ pub struct PoolTuning {
     pub ping_idle_after: Duration,
     /// 池里常驻的最少连接数。
     pub min_connections: u32,
+    /// 预编译语句的执行计划怎么定。
+    pub plan_cache: PlanCache,
+}
+
+/// 预编译语句的执行计划怎么定(连接级 `plan_cache_mode`)。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlanCache {
+    /// Postgres 自己决定:同一条语句跑过 5 次之后,可能换成不看参数值的通用计划,省下每次规划的零点几毫秒。
+    /// 按主键、按索引等值查的语句(多数接口)用它。
+    Auto,
+    /// 每次都按参数值规划。条件里有数组重叠、子串、时间范围的列表和统计用它:一个角色是三个人有还是人人都有、一段时间是一天还是
+    /// 九十天,该走的索引完全不同,通用计划只能瞎猜 —— 实测同一条语句头几次 0.2 ms,换成通用计划之后 67 ms。
+    ByValue,
 }
 
 impl PoolTuning {
@@ -60,12 +73,14 @@ impl PoolTuning {
                 ping_idle_after: Self::PING_IDLE_AFTER,
                 // 留一条不回收:sqlx 默认空闲 10 分钟就关连接,之后的第一个请求要现建连接(握手 + 认证)。
                 min_connections: 1,
+                plan_cache: PlanCache::Auto,
             },
             PoolUsage::Background => Self {
                 acquire_timeout: Duration::from_secs(30),
                 statement_timeout: None,
                 ping_idle_after: Self::PING_IDLE_AFTER,
                 min_connections: 0,
+                plan_cache: PlanCache::Auto,
             },
         }
     }
@@ -85,9 +100,21 @@ pub async fn connect_pool(
     max_connections: u32,
     tuning: PoolTuning,
 ) -> Result<PgPool, sqlx::Error> {
+    connect_pool_with(PgConnectOptions::from_str(url)?, max_connections, tuning).await
+}
+
+/// 同 [`connect_pool`],连接参数已经是解析好的(测试要另设 search_path 时用)。
+pub async fn connect_pool_with(
+    options: PgConnectOptions,
+    max_connections: u32,
+    tuning: PoolTuning,
+) -> Result<PgPool, sqlx::Error> {
     // 关掉 JIT:它要先编译再执行,只有跑几秒以上的分析查询才划算。这里最重的是后台统计,几万行的聚合编译要花几百毫秒、
     // 执行只要几毫秒(监控历史 7 天:384 ms → 8 ms)。
-    let mut options = PgConnectOptions::from_str(url)?.options([("jit", "off")]);
+    let mut options = options.options([("jit", "off")]);
+    if tuning.plan_cache == PlanCache::ByValue {
+        options = options.options([("plan_cache_mode", "force_custom_plan")]);
+    }
     if let Some(limit) = tuning.statement_timeout {
         options = options.options([("statement_timeout", format!("{}ms", limit.as_millis()))]);
     }

@@ -76,7 +76,8 @@ begin
           and not exists (
             select from route_hour hourly
             where hourly.instance = rollup.instance and hourly.method = rollup.method and hourly.route = rollup.route
-              and hourly.bucket >= rollup.day at time zone 'UTC' and hourly.bucket < (rollup.day + 1) at time zone 'UTC');
+              and hourly.bucket >= rollup.day::timestamp at time zone 'UTC'
+              and hourly.bucket < (rollup.day + 1)::timestamp at time zone 'UTC');
     end if;
     return null;
 end $$;
@@ -112,7 +113,8 @@ begin
           and not exists (
             select from db_op_hour hourly
             where hourly.instance = rollup.instance and hourly.operation = rollup.operation
-              and hourly.bucket >= rollup.day at time zone 'UTC' and hourly.bucket < (rollup.day + 1) at time zone 'UTC');
+              and hourly.bucket >= rollup.day::timestamp at time zone 'UTC'
+              and hourly.bucket < (rollup.day + 1)::timestamp at time zone 'UTC');
     end if;
     return null;
 end $$;

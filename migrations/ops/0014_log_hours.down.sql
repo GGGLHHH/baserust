@@ -6,5 +6,3 @@ drop function log_record_hour_change();
 drop table log_record_hour;
 drop index log_record_ts_id_idx;
 create index log_record_ts_idx on log_record (ts desc);
-drop index log_record_grams_idx;
-drop function search_grams(text[]);

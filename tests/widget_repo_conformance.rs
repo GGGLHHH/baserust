@@ -1098,10 +1098,7 @@ mod pg {
             .unwrap();
         }
         // 可见性信息是新的,只查 id 的扫描才不用回表(生产上由 autovacuum 做)。
-        sqlx::query("vacuum analyze widgets")
-            .execute(pool)
-            .await
-            .unwrap();
+        support::vacuum(pool, "widgets").await;
     }
 
     /// 最朴素的一页:整个排好序再跳过。深翻页怎么省力都得和它逐行相同。

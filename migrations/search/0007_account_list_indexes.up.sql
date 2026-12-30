@@ -30,20 +30,4 @@ create index account_index_display_name_desc_idx on account_index (display_name 
 create index account_index_display_name_asc_idx on account_index (display_name collate "C", user_id)
     where username is not null and not deleted;
 
-drop index admin_user_index_tenant_created_idx;
-drop index admin_user_index_tenant_added_idx;
-create index admin_user_index_tenant_created_desc_idx on admin_user_index (tenant_id, created_at desc nulls last, user_id desc)
-    where username is not null and not deleted and not removed;
-create index admin_user_index_tenant_created_asc_idx on admin_user_index (tenant_id, created_at, user_id)
-    where username is not null and not deleted and not removed;
-create index admin_user_index_tenant_added_desc_idx on admin_user_index (tenant_id, added_at desc nulls last, user_id desc)
-    where username is not null and not deleted and not removed;
-create index admin_user_index_tenant_added_asc_idx on admin_user_index (tenant_id, added_at, user_id)
-    where username is not null and not deleted and not removed;
-
--- 没有查询用得上:成员索引开了 RLS,数组重叠 && 不是 leakproof,规划器不会拿它当索引条件;
--- 平台角色的过滤都在 account_index 上(account_index_roles_idx 留着)。
-drop index admin_user_index_roles_idx;
-
 analyze account_index;
-analyze admin_user_index;

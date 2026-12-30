@@ -60,16 +60,6 @@ impl OffsetWindow {
     }
 }
 
-/// 取一页时要不要顺手用窗口函数(`count(*) over ()`)带回总数。
-///
-/// 只在「命中的行反正要全部找出来」时划算,也就是有搜索词的时候:先圈出全部命中行、排序、再取一页,数一数不用再找一遍。
-/// 没有搜索词时排序走索引,取够一页就停,带上它反而要把所有行都过一遍。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MatchCount {
-    Skip,
-    Include,
-}
-
 /// 不带总数取回一页之后,能不能直接推出总数:没取满(且不是越界的空页)就是到底了。推不出来 → `None`,得去数。
 #[must_use]
 pub fn total_from_page(offset: u64, size: u64, returned: usize) -> Option<u64> {

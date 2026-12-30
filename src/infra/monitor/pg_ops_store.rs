@@ -13,12 +13,10 @@ use super::store::{
     MinuteRecord, OpsStore, PeriodTotals, PurgeCounts, Retention, RouteTotals, SeriesRow, Service,
     Severity, StoredLog, Tier, hour_start,
 };
-use crate::infra::offset_window::{MatchCount, OffsetWindow, ScanFrom, total_from_page};
+use crate::infra::offset_window::{OffsetWindow, ScanFrom, total_from_page};
+use crate::infra::page_gathering::{BEGIN_GATHERING, PageGathering, SAMPLE_ROWS, contains_pattern};
 use crate::infra::pg::{BEGIN_READ_SNAPSHOT, saturating_i64};
 use crate::infra::rollup_range::{RollupRange, TimeBounds};
-use crate::infra::substring_search::{
-    BEGIN_LOOKUP, SAMPLE_ROWS, TermLookup, contains_pattern, has_grams,
-};
 use crate::kernel::time_range::TimeRange;
 
 /// ops schema 上的 [`OpsStore`]。
@@ -214,16 +212,16 @@ fn push_log_time(sql: &mut QueryBuilder<Postgres>, column: &str, bounds: TimeBou
     }
 }
 
-/// 日志的查询条件,和其中的关键词怎么找。
+/// 日志的查询条件,和一页怎么取(`infra::page_gathering`)。
 #[derive(Clone, Copy)]
 struct LogSearch<'query> {
     query: &'query LogQuery,
-    lookup: TermLookup,
+    gathering: PageGathering,
 }
 
 /// 日志查询的全部条件(接在 `where true` 后面)。列表和 count 共用。
 fn push_log_filters(sql: &mut QueryBuilder<Postgres>, search: LogSearch<'_>) {
-    let LogSearch { query, lookup } = search;
+    let query = search.query;
     push_log_time(
         sql,
         "ts",
@@ -237,12 +235,6 @@ fn push_log_filters(sql: &mut QueryBuilder<Postgres>, search: LogSearch<'_>) {
         sql.push(" and request_id = ").push_bind(request_id.clone());
     }
     if let Some(term) = &query.query {
-        // 少见的词先用二字组索引(迁移 0014)圈候选行,再用 ILIKE 复核(怎么选见 infra::substring_search)。
-        if lookup == TermLookup::Index {
-            sql.push(" and search_grams(body, target, route) @> search_grams(")
-                .push_bind(term.clone())
-                .push(")");
-        }
         push_log_contains(sql, term);
     }
 }
@@ -289,7 +281,6 @@ impl PgOpsStore {
         connection: &mut PgConnection,
         search: LogSearch<'_>,
         window: OffsetWindow,
-        count: MatchCount,
     ) -> anyhow::Result<(Vec<StoredLog>, Option<u64>)> {
         if window.take == 0 {
             return Ok((Vec::new(), None));
@@ -302,11 +293,11 @@ impl PgOpsStore {
             "select id, ts, instance, service, severity, target, body, request_id, method, route, status, \
              duration_ms, attributes::text as attributes",
         );
-        sql.push(match count {
-            MatchCount::Include => {
+        sql.push(match search.gathering {
+            PageGathering::AllMatches => {
                 ", matched from (select id, count(*) over () as matched from log_record where true"
             }
-            MatchCount::Skip => " from (select id from log_record where true",
+            PageGathering::InOrder => " from (select id from log_record where true",
         });
         push_log_filters(&mut sql, search);
         sql.push(format!(" order by ts {direction}, id {direction} limit "))
@@ -318,20 +309,22 @@ impl PgOpsStore {
             ));
         let rows = sql.build().fetch_all(connection).await?;
         let total: Option<i64> = match rows.first() {
-            Some(row) if count == MatchCount::Include => Some(row.try_get("matched")?),
+            Some(row) if search.gathering == PageGathering::AllMatches => {
+                Some(row.try_get("matched")?)
+            }
             Some(_) | None => None,
         };
         let logs: anyhow::Result<Vec<StoredLog>> = rows.iter().map(stored_log).collect();
         Ok((window.restore(logs?), total.map(non_negative_u64)))
     }
 
-    /// 关键词怎么找:切不出二字组的只能扫;否则抽样看它常不常见。没有关键词时用不到,不查。
-    async fn log_term_lookup(
+    /// 一页怎么取。没有关键词时按时间顺序走;有关键词先看最新的一批日志里多不多。
+    async fn log_gathering(
         connection: &mut PgConnection,
         query: &LogQuery,
-    ) -> anyhow::Result<TermLookup> {
-        let Some(term) = query.query.as_deref().filter(|term| has_grams(term)) else {
-            return Ok(TermLookup::Scan);
+    ) -> anyhow::Result<PageGathering> {
+        let Some(term) = query.query.as_deref() else {
+            return Ok(PageGathering::InOrder);
         };
         let mut sql: QueryBuilder<Postgres> =
             QueryBuilder::new("select count(*) filter (where true");
@@ -343,7 +336,7 @@ impl PgOpsStore {
         .push_bind(SAMPLE_ROWS)
         .push(") newest");
         let row = sql.build().fetch_one(connection).await?;
-        Ok(TermLookup::from_sample(
+        Ok(PageGathering::from_sample(
             row.try_get("matched")?,
             row.try_get("sampled")?,
         ))
@@ -360,8 +353,7 @@ impl PgOpsStore {
             let window = OffsetWindow::new_with_total(offset, query.size, total);
             let (logs, total) = match window.from {
                 ScanFrom::Start => {
-                    let (logs, _) =
-                        Self::fetch_logs(connection, search, window, MatchCount::Skip).await?;
+                    let (logs, _) = Self::fetch_logs(connection, search, window).await?;
                     (logs, total)
                 }
                 // 从末尾数的位置取决于总数:两条语句之间有日志写入或清理就会错位,所以在同一份快照里重读总数再取。
@@ -369,23 +361,14 @@ impl PgOpsStore {
                     let mut snapshot = connection.begin_with(BEGIN_READ_SNAPSHOT).await?;
                     let total = Self::rolled_up_log_total(&mut snapshot, query).await?;
                     let window = OffsetWindow::new_with_total(offset, query.size, total);
-                    let (logs, _) =
-                        Self::fetch_logs(&mut snapshot, search, window, MatchCount::Skip).await?;
+                    let (logs, _) = Self::fetch_logs(&mut snapshot, search, window).await?;
                     (logs, total)
                 }
             };
             return Ok(LogPage { logs, total });
         }
-        let (logs, matched) = Self::fetch_logs(
-            connection,
-            search,
-            OffsetWindow::new(offset, query.size),
-            match search.lookup {
-                TermLookup::Index => MatchCount::Include,
-                TermLookup::Scan => MatchCount::Skip,
-            },
-        )
-        .await?;
+        let (logs, matched) =
+            Self::fetch_logs(connection, search, OffsetWindow::new(offset, query.size)).await?;
         let total = match matched.or_else(|| total_from_page(offset, query.size, logs.len())) {
             Some(total) => total,
             None => Self::counted_log_total(connection, search).await?,
@@ -673,14 +656,14 @@ impl OpsStore for PgOpsStore {
 
     async fn logs(&self, query: &LogQuery) -> anyhow::Result<LogPage> {
         let mut connection = self.pool.acquire().await?;
-        let lookup = Self::log_term_lookup(&mut connection, query).await?;
-        let search = LogSearch { query, lookup };
-        match lookup {
-            TermLookup::Index => {
-                let mut transaction = connection.begin_with(BEGIN_LOOKUP).await?;
+        let gathering = Self::log_gathering(&mut connection, query).await?;
+        let search = LogSearch { query, gathering };
+        match gathering {
+            PageGathering::AllMatches => {
+                let mut transaction = connection.begin_with(BEGIN_GATHERING).await?;
                 Self::log_page(&mut transaction, search).await
             }
-            TermLookup::Scan => Self::log_page(&mut connection, search).await,
+            PageGathering::InOrder => Self::log_page(&mut connection, search).await,
         }
     }
 

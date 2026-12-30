@@ -7,6 +7,8 @@
 //! 单跑:`cargo test --features pg-conformance --test conformance read_amplification::`(环境变量同 `just test-pg`)。
 #![cfg(feature = "pg-conformance")]
 
+use crate::support;
+use baserust::app::app_state::{Schema, pool_tuning};
 use baserust::features::auth_audit::PgAuthEventRepo;
 use baserust::features::auth_audit::auth_event_repo::AuthEventRepo;
 use baserust::features::auth_audit::model::{
@@ -15,6 +17,7 @@ use baserust::features::auth_audit::model::{
 use baserust::features::search::{IndexQuery, IndexSort, PgSearchIndexRepo, SearchIndexRepo};
 use baserust::infra::monitor::pg_ops_store::PgOpsStore;
 use baserust::infra::monitor::store::{LogQuery, OpsStore, Severity};
+use baserust::infra::pg::{self, PoolUsage};
 use baserust::kernel::pagination::PageParams;
 use baserust::kernel::sort_order::SortOrder;
 use baserust::kernel::tenant_id::TenantId;
@@ -23,17 +26,18 @@ use sqlx::migrate::Migrator;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{AssertSqlSafe, Executor, PgPool};
 use std::env;
-use std::future::Future;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 /// 灌多少行。下面的预算都和它无关。
 const ROWS: i64 = 20_000;
+/// 小组织有多少成员。
+const SMALL_TENANT: i64 = 300;
 /// 一页。
 const PAGE: u64 = 20;
-/// 搜索时读的行:抽样 1000 行 + 候选行一遍 + 取整行的一页。搜「123」命中 111 行(超过一页,总数不能从「没取满」推出来),二字组圈出的
-/// 候选比命中的略宽,约 150~190 行;候选读两遍(列表一遍、总数再一遍)就到 1300 以上。
-const SEARCH_BUDGET: i64 = 1_250;
+/// 走二字组索引的搜索读多少行:抽样 1000 行左右(账号目录按页随机抽,多几百行)+ 候选行一遍 + 取整行的一页。搜「123」命中 111 行
+/// (超过一页,总数不能从「没取满」推出来),二字组圈出的候选比命中的略宽,约 150~190 行。
+const SEARCH_BUDGET: i64 = 1_800;
 
 /// 临时库里建一个 schema、跑它的迁移,返回以 owner 身份、search_path 落在这个 schema 的池。
 async fn migrated(database: &PgPool, schema: &str, migrations: &Migrator) -> PgPool {
@@ -55,22 +59,27 @@ async fn migrated(database: &PgPool, schema: &str, migrations: &Migrator) -> PgP
     owner
 }
 
-/// 被测的仓储用的池:只有一条连接,读行数才能在它上面催着落账。`role` 给了就换成那个账号(只读授权)。
-async fn single_connection(owner: &PgPool, schema: &str, role: Option<&str>) -> PgPool {
+/// 被测的仓储用的池:连接参数和生产一样([`pool_tuning`]),但只有一条连接,读行数才能在它上面催着落账。`role` 给了就换成
+/// 那个账号(只读授权)。
+async fn single_connection(owner: &PgPool, schema: Schema, role: Option<&str>) -> PgPool {
+    // 两个 schema 在临时库里就叫这两个名字([`migrated`])。
+    let name = if schema == Schema::Search {
+        "search"
+    } else {
+        "ops"
+    };
     let mut options = owner.connect_options().as_ref().clone();
     if let Some(role) = role {
         owner
             .execute(AssertSqlSafe(format!(
-                "grant usage on schema {schema} to {role}; grant select on all tables in schema {schema} to {role}"
+                "grant usage on schema {name} to {role}; grant select on all tables in schema {name} to {role}"
             )))
             .await
             .unwrap();
         let password = env::var("SEARCH_DB_PASSWORD").unwrap_or_else(|_| "pwd".to_owned());
         options = options.username(role).password(&password);
     }
-    PgPoolOptions::new()
-        .max_connections(1)
-        .connect_with(options)
+    pg::connect_pool_with(options, 1, pool_tuning(schema, PoolUsage::Request))
         .await
         .unwrap()
 }
@@ -100,20 +109,29 @@ async fn total_reads(owner: &PgPool, table: &str) -> Reads {
     Reads { heap, index }
 }
 
-/// 跑 `action`,返回它从 `table` 读了多少。
-async fn reads_of<T>(
-    owner: &PgPool,
-    reader: &PgPool,
-    table: &str,
-    action: impl Future<Output = T>,
-) -> Reads {
-    let before = total_reads(owner, table).await;
-    action.await;
-    // 统计默认攒着、最多一秒落一次账;催它在这条语句结束时就落。
+/// 统计默认攒着、最多一秒落一次账;催它在这条语句结束时就落。
+async fn flush_reads(reader: &PgPool) {
     reader
         .execute("select pg_stat_force_next_flush()")
         .await
         .unwrap();
+}
+
+/// 跑 `action`,返回它从 `table` 读了多少。先跑 6 遍不算:预编译语句跑过 5 次之后 Postgres 可能换成不看参数值的通用计划,
+/// 量的要是换过之后的样子 —— 线上的连接绝大多数时候都处在这个状态。
+async fn reads_of<T>(
+    owner: &PgPool,
+    reader: &PgPool,
+    table: &str,
+    mut action: impl AsyncFnMut() -> T,
+) -> Reads {
+    for _ in 0..6 {
+        action().await;
+    }
+    flush_reads(reader).await;
+    let before = total_reads(owner, table).await;
+    action().await;
+    flush_reads(reader).await;
     let after = total_reads(owner, table).await;
     Reads {
         heap: after.heap - before.heap,
@@ -135,6 +153,7 @@ const LAST_PAGE: u64 = ROWS as u64 / PAGE;
 async fn account_and_member_lists_read_one_page(database: PgPool) {
     let owner = migrated(&database, "search", &sqlx::migrate!("migrations/search")).await;
     let tenant = TenantId::try_new(Uuid::now_v7()).expect("v7 非 nil");
+    let small_tenant = TenantId::try_new(Uuid::now_v7()).expect("v7 非 nil");
     owner
         .execute(AssertSqlSafe(format!(
             "insert into account_index (user_id, username, display_name, email, created_at, account_updated_at, roles)
@@ -142,19 +161,20 @@ async fn account_and_member_lists_read_one_page(database: PgPool) {
                     now() - number * interval '1 min', case when number <= 3 then '{{owner}}'::text[] else '{{}}' end
              from generate_series(1, {ROWS}) number;
              insert into admin_user_index (tenant_id, user_id, username, display_name, created_at, added_at, roles, status)
-             select '{}', user_id, username, display_name, created_at, created_at, '{{user}}', 'active' from account_index;",
-            tenant.as_uuid()
+             select '{0}', user_id, username, display_name, created_at, created_at, '{{user}}', 'active' from account_index;
+             insert into admin_user_index (tenant_id, user_id, username, display_name, created_at, added_at, roles, status)
+             select '{1}', user_id, username, display_name, created_at, created_at, '{{user}}', 'active'
+             from account_index limit {SMALL_TENANT};",
+            tenant.as_uuid(),
+            small_tenant.as_uuid(),
         )))
         .await
         .unwrap();
     for table in ["account_index", "admin_user_index"] {
-        owner
-            .execute(AssertSqlSafe(format!("vacuum analyze {table}")))
-            .await
-            .unwrap();
+        support::vacuum(&owner, table).await;
     }
     let role = env::var("SEARCH_DB_USER").unwrap_or_else(|_| "search".to_owned());
-    let reader = single_connection(&owner, "search", Some(&role)).await;
+    let reader = single_connection(&owner, Schema::Search, Some(&role)).await;
     let repo = PgSearchIndexRepo::new(reader.clone());
     let hidden = IndexQuery {
         exclude_platform_roles: vec!["owner".to_owned()],
@@ -179,7 +199,7 @@ async fn account_and_member_lists_read_one_page(database: PgPool) {
             // 中间的页要跳过前面的行,但只在索引里跳,不回表。
             ("四分之一处", LAST_PAGE / 4, ROWS / 4 + 200),
         ] {
-            let reads = reads_of(&owner, &reader, "account_index", async {
+            let reads = reads_of(&owner, &reader, "account_index", async || {
                 repo.query_accounts(&hidden, sort, order, &page(number))
                     .await
                     .unwrap()
@@ -198,7 +218,7 @@ async fn account_and_member_lists_read_one_page(database: PgPool) {
         (IndexSort::AddedAt, SortOrder::Asc),
     ] {
         for (label, number) in [("第一页", 1), ("最后一页", LAST_PAGE)] {
-            let reads = reads_of(&owner, &reader, "admin_user_index", async {
+            let reads = reads_of(&owner, &reader, "admin_user_index", async || {
                 repo.query(tenant, &hidden, sort, order, &page(number))
                     .await
                     .unwrap()
@@ -211,12 +231,40 @@ async fn account_and_member_lists_read_one_page(database: PgPool) {
         }
     }
 
+    // 过滤条件很稀疏、又不按它的列排序:先找全再排,不能顺着排序索引一行行回表去碰。
+    let recent = IndexQuery {
+        created_from: Some(OffsetDateTime::now_utc() - Duration::hours(1)),
+        ..hidden.clone()
+    };
+    let reads = reads_of(&owner, &reader, "account_index", async || {
+        repo.query_accounts(&recent, IndexSort::UpdatedAt, SortOrder::Asc, &page(1))
+            .await
+            .unwrap()
+    })
+    .await;
+    assert!(reads.heap <= 2_500, "最近一小时、按更新时间升序:{reads:?}");
+    let nowhere = IndexQuery {
+        query: Some("_".to_owned()),
+        ..hidden.clone()
+    };
+    let reads = reads_of(&owner, &reader, "account_index", async || {
+        repo.query_accounts(&nowhere, IndexSort::Username, SortOrder::Asc, &page(1))
+            .await
+            .unwrap()
+    })
+    .await;
+    // 没有索引可用的词只能把表扫一遍 —— 但只扫一遍,而且不经过排序索引。
+    assert!(
+        reads.heap <= ROWS + 2_500 && reads.index <= 200,
+        "搜一个哪都没有的符号:{reads:?}"
+    );
+
     // 时间 cursor 翻到后面也直接定位。
     let mut after = None;
     for step in 0..30 {
         let cursor = PageParams::Cursor { after, limit: 100 };
         let mut next = None;
-        let reads = reads_of(&owner, &reader, "admin_user_index", async {
+        let reads = reads_of(&owner, &reader, "admin_user_index", async || {
             next = repo
                 .query(
                     tenant,
@@ -241,26 +289,35 @@ async fn account_and_member_lists_read_one_page(database: PgPool) {
             query: Some(term.to_owned()),
             ..hidden.clone()
         };
-        let reads = reads_of(&owner, &reader, "account_index", async {
+        let reads = reads_of(&owner, &reader, "account_index", async || {
             repo.query_accounts(&filter, IndexSort::CreatedAt, SortOrder::Desc, &page(1))
                 .await
                 .unwrap()
         })
         .await;
         assert!(reads.heap <= SEARCH_BUDGET, "搜账号 {term}:{reads:?}");
-        let reads = reads_of(&owner, &reader, "admin_user_index", async {
-            repo.query(
-                tenant,
-                &filter,
-                IndexSort::CreatedAt,
-                SortOrder::Desc,
-                &page(1),
-            )
-            .await
-            .unwrap()
-        })
-        .await;
-        assert!(reads.heap <= 300, "搜成员 {term}:{reads:?}");
+        // 成员表开了 RLS,用不了二字组索引,只能把本组织走一遍:组织多大读多少,和全站有多少人无关;而且只走一遍。
+        for (searched, budget) in [
+            (tenant, ROWS + SMALL_TENANT + 100),
+            (small_tenant, SMALL_TENANT + 100),
+        ] {
+            let reads = reads_of(&owner, &reader, "admin_user_index", async || {
+                repo.query(
+                    searched,
+                    &filter,
+                    IndexSort::CreatedAt,
+                    SortOrder::Desc,
+                    &page(1),
+                )
+                .await
+                .unwrap()
+            })
+            .await;
+            assert!(
+                reads.heap <= budget && reads.index <= budget,
+                "搜成员 {term}(预算 {budget}):{reads:?}"
+            );
+        }
     }
     reader.close().await;
     owner.close().await;
@@ -293,9 +350,9 @@ async fn login_log_reads_one_page_and_stats_read_rollups(database: PgPool) {
     .execute(&owner)
     .await
     .unwrap();
-    owner.execute("vacuum analyze auth_event").await.unwrap();
+    support::vacuum(&owner, "auth_event").await;
     let role = env::var("SEARCH_DB_USER").unwrap_or_else(|_| "search".to_owned());
-    let reader = single_connection(&owner, "search", Some(&role)).await;
+    let reader = single_connection(&owner, Schema::Search, Some(&role)).await;
     let repo = PgAuthEventRepo::new(reader.clone());
     let exclude = || AuthEventExclusion::new(vec![hidden_user], ["owner".to_owned()]);
     let filter = || AuthEventQuery {
@@ -336,7 +393,7 @@ async fn login_log_reads_one_page_and_stats_read_rollups(database: PgPool) {
             1,
         ),
     ] {
-        let reads = reads_of(&owner, &reader, "auth_event", async {
+        let reads = reads_of(&owner, &reader, "auth_event", async || {
             repo.list(&filter, page(number)).await.unwrap()
         })
         .await;
@@ -348,7 +405,7 @@ async fn login_log_reads_one_page_and_stats_read_rollups(database: PgPool) {
             query: Some(term.to_owned()),
             ..filter()
         };
-        let reads = reads_of(&owner, &reader, "auth_event", async {
+        let reads = reads_of(&owner, &reader, "auth_event", async || {
             repo.list(&rare, page(1)).await.unwrap()
         })
         .await;
@@ -360,7 +417,7 @@ async fn login_log_reads_one_page_and_stats_read_rollups(database: PgPool) {
         from: log_start() + Duration::days(7),
         to: log_start() + Duration::days(13),
     };
-    let reads = reads_of(&owner, &reader, "auth_event", async {
+    let reads = reads_of(&owner, &reader, "auth_event", async || {
         repo.stats(range, &exclude()).await.unwrap()
     })
     .await;
@@ -370,7 +427,7 @@ async fn login_log_reads_one_page_and_stats_read_rollups(database: PgPool) {
         from: range.from + Duration::minutes(90),
         to: range.to - Duration::minutes(90),
     };
-    let reads = reads_of(&owner, &reader, "auth_event", async {
+    let reads = reads_of(&owner, &reader, "auth_event", async || {
         repo.stats(range, &exclude()).await.unwrap()
     })
     .await;
@@ -402,12 +459,9 @@ async fn monitoring_reads_rollups(database: PgPool) {
     .await
     .unwrap();
     for table in ["log_record", "route_hour", "route_day"] {
-        owner
-            .execute(AssertSqlSafe(format!("vacuum analyze {table}")))
-            .await
-            .unwrap();
+        support::vacuum(&owner, table).await;
     }
-    let reader = single_connection(&owner, "ops", None).await;
+    let reader = single_connection(&owner, Schema::Ops, None).await;
     let store = PgOpsStore::new(reader.clone());
 
     let query = |number: u64| LogQuery {
@@ -426,7 +480,7 @@ async fn monitoring_reads_rollups(database: PgPool) {
             },
         ),
     ] {
-        let reads = reads_of(&owner, &reader, "log_record", async {
+        let reads = reads_of(&owner, &reader, "log_record", async || {
             store.logs(&query).await.unwrap()
         })
         .await;
@@ -437,18 +491,19 @@ async fn monitoring_reads_rollups(database: PgPool) {
             query: Some(term.to_owned()),
             ..query(1)
         };
-        let reads = reads_of(&owner, &reader, "log_record", async {
+        let reads = reads_of(&owner, &reader, "log_record", async || {
             store.logs(&rare).await.unwrap()
         })
         .await;
-        assert!(reads.heap <= SEARCH_BUDGET, "搜日志 {term}:{reads:?}");
+        // 日志没建二字组索引(见迁移 ops/0014):顺着扫一遍,列表和总数一起出来,不扫第二遍。
+        assert!(reads.heap <= 1_000 + ROWS + 100, "搜日志 {term}:{reads:?}");
     }
 
     let range = TimeRange {
         from: log_start() + Duration::hours(5),
         to: log_start() + Duration::days(18) + Duration::hours(3),
     };
-    let reads = reads_of(&owner, &reader, "route_hour", async {
+    let reads = reads_of(&owner, &reader, "route_hour", async || {
         store.route_totals(range).await.unwrap()
     })
     .await;

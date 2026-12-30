@@ -1,36 +1,7 @@
--- 后台「系统监控 → 日志」:总数从小时汇总读,关键词搜索走二字组索引。
+-- 后台「系统监控 → 日志」的总数从小时汇总读。日志留 15 天,出过一次日志风暴就是几十万行,原来每翻一页都 count(*) 全表。
 --
--- 日志留 15 天,出过一次日志风暴就是几十万行。原来每翻一页都 count(*) 全表(50 万行约 30 毫秒,并发时更久),
--- 搜关键词时列表和 count 各把正文从头比一遍(约 1 秒)。
-
--- 和 search schema 的 search_grams(migrations/search/0006,做法和取舍见那里)同一个函数:各 schema 的账号互相看不见
--- 对方的对象,所以这里也建一份。
-create function search_grams(variadic fields text[]) returns text[]
-language plpgsql immutable parallel safe cost 500 as $$
-declare
-    field text;
-    chars text[];
-    grams text[] := '{}';
-    n int := 0;
-begin
-    foreach field in array fields loop
-        chars := string_to_array(lower(field), null);
-        for i in 1..coalesce(cardinality(chars), 0) loop
-            if i < cardinality(chars) then
-                n := n + 1;
-                grams[n] := chars[i] || chars[i + 1];
-            end if;
-            if octet_length(chars[i]) > 1 then
-                n := n + 1;
-                grams[n] := chars[i];
-            end if;
-        end loop;
-    end loop;
-    return grams;
-end $$;
-
--- 关键词搜的是 正文 / 来源模块 / 接口,查询仍用原来的 ILIKE 复核。
-create index log_record_grams_idx on log_record using gin (search_grams(body, target, route));
+-- 关键词搜索不建二字组索引(search schema 那边建了):日志正文长,500 行一批的写入会从几毫秒变成几百毫秒,日志最密的时候
+-- 反而最容易写不进去。几十万行顺着扫一遍也就零点几秒。
 
 -- 列表按 (ts, id) 倒序;带上 id,翻页只在索引里走。
 drop index log_record_ts_idx;
@@ -85,6 +56,5 @@ create trigger log_record_hour_delete after delete on log_record
 create trigger log_record_hour_truncate after truncate on log_record
     for each statement execute function log_record_hour_change();
 
--- 表达式的统计要等 analyze 才有;不等 autovacuum,建完就收集。
 analyze log_record;
 analyze log_record_hour;

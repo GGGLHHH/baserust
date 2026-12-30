@@ -1,4 +1,4 @@
--- 子串搜索(后台账号列表 / 成员列表 / 登录日志的 q)的索引。
+-- 子串搜索(平台账号列表、登录日志的 q)的索引。
 --
 -- 查询是大小写不敏感的「包含」:`列 ILIKE '%词%'`。btree 帮不上忙,每次搜索都要把整张表读一遍,而且列表一遍、count 又一遍:
 -- 100 万账号实测一次 0.6~1.7 秒,300 万条登录日志 3~4 秒。
@@ -37,8 +37,6 @@ begin
 end $$;
 
 -- 不做成部分索引(「看得见的行」):规划器不采用部分索引上的表达式统计,搜很常见的词时会把命中数估低,选错计划。
--- 成员索引(admin_user_index)开了 RLS,`@>` / ILIKE 不是 leakproof,在它上面建了也用不上:成员搜索先在这里找出候选账号,
--- 再按主键取成员行。
 create index account_index_grams_idx on account_index
     using gin (search_grams(username, display_name));
 

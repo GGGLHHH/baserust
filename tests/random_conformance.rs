@@ -6,9 +6,9 @@
 //! `RANDOM_FACTOR=20 just test-pg`(轮数放大 20 倍)。
 //! 库是共享的,数据都圈在本轮独有的租户 / 时间窗 / 进程名里,跑完删掉。
 //!
-//! **每组查询跑两遍**:搜索词怎么找由抽样定(`infra::substring_search`:最新的 1000 行里常见就逐行扫,少见才走索引)。库里没别的
-//! 数据时抽到的全是本轮自己造的行,什么词都「常见」,所以先垫 1000 行最新的、不含任何搜索词的填充行(逼它走索引),撤掉再跑一遍
-//! (逼它逐行扫)。填充行自己不会出现在被比较的结果里。
+//! **每组查询跑两遍**:一页怎么取由抽样定(`infra::page_gathering`:符合条件的行常见就按顺序走,少见就先找全再取)。库里没别的
+//! 数据时抽到的全是本轮自己造的行,什么条件都「常见」,所以先垫 1000 行不符合任何条件的填充行(逼它先找全),撤掉再跑一遍
+//! (逼它按顺序走)。填充行自己不会出现在被比较的结果里。
 #![cfg(feature = "pg-conformance")]
 
 use baserust::features::auth_audit::auth_event_repo::AuthEventRepo;
@@ -33,7 +33,7 @@ use baserust::kernel::time_range::TimeRange;
 use sqlx::{AssertSqlSafe, PgPool};
 use std::env;
 use std::net::{IpAddr, Ipv4Addr};
-use time::{Duration, OffsetDateTime};
+use time::{Duration, OffsetDateTime, UtcOffset};
 use uuid::{Builder, Uuid};
 
 /// 够用的小随机数发生器(splitmix64):可重放,不为测试引一个依赖。
@@ -567,7 +567,7 @@ fn random_event_log(random: &mut Random, size: usize) -> EventLog {
     }
 }
 
-/// 窗口里随便一段:常常正好落在整点 / 整天上,也常常落在同一个小时里。
+/// 窗口里随便一段:常常正好落在整点 / 整天上,也常常落在同一个小时里;时刻带着各种时区(请求里可以这么写)。
 fn random_range(random: &mut Random, window: TimeRange) -> TimeRange {
     let moment = |random: &mut Random| match random.below(4) {
         0 => window.from + Duration::days(random.below(5) as i64),
@@ -580,9 +580,10 @@ fn random_range(random: &mut Random, window: TimeRange) -> TimeRange {
     } else {
         moment(random)
     };
+    let offset = UtcOffset::from_hms(random.below(27) as i8 - 12, 0, 0).unwrap();
     TimeRange {
-        from: first.min(second),
-        to: first.max(second).min(window.to),
+        from: first.min(second).to_offset(offset),
+        to: first.max(second).min(window.to).to_offset(offset),
     }
 }
 
@@ -685,11 +686,19 @@ async fn login_log_matches_memory() {
     for _ in 0..Random::rounds(60) {
         let range = random_range(&mut random, log.window);
         let exclude = random_exclusion(&mut random, &log);
-        assert_eq!(
-            reader.stats(range, &exclude).await.unwrap(),
-            memory.stats(range, &exclude).await.unwrap(),
-            "统计 {range:?} {exclude:?}"
-        );
+        let actual = reader.stats(range, &exclude).await.unwrap();
+        let expected = memory.stats(range, &exclude).await.unwrap();
+        assert_eq!(actual, expected, "统计 {range:?} {exclude:?}");
+        // 时刻相等不代表写出来一样:响应里的每小时一格一律是 UTC。
+        for stats in [actual, expected] {
+            assert!(
+                stats
+                    .activity
+                    .iter()
+                    .all(|bucket| bucket.bucket_start.offset() == UtcOffset::UTC),
+                "统计的时间轴不是 UTC:{range:?}"
+            );
+        }
     }
 
     rollups_match_the_log(&system, "写入后").await;

@@ -11,6 +11,8 @@ use sqlx::migrate::Migrator;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{AssertSqlSafe, Executor, PgPool};
 use std::env;
+use std::time::Duration;
+use tokio::time::sleep;
 use uuid::Uuid;
 
 /// 编译期内嵌 migrations/app(相对 CARGO_MANIFEST_DIR)。唯一迁移真源,不复制 SQL。
@@ -113,4 +115,26 @@ impl IdmSchema {
             .expect("删测试 schema");
         self.pool.close().await;
     }
+}
+
+/// 收集统计、标好「整页可见」(只在索引里走的前提)。别的测试同时在建库、自动 vacuum 也在跑时,一遍不一定标得全,标全为止。
+pub async fn vacuum(owner: &PgPool, table: &str) {
+    for _ in 0..50 {
+        owner
+            .execute(AssertSqlSafe(format!("vacuum analyze {table}")))
+            .await
+            .unwrap();
+        let ready: bool = sqlx::query_scalar(
+            "select relallvisible >= relpages from pg_class where oid = $1::regclass",
+        )
+        .bind(table)
+        .fetch_one(owner)
+        .await
+        .unwrap();
+        if ready {
+            return;
+        }
+        sleep(Duration::from_millis(200)).await;
+    }
+    panic!("{table} 一直有页没标成整页可见");
 }

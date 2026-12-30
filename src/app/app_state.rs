@@ -47,7 +47,7 @@ use crate::infra::jet_stream_publisher::{DurableConsumer, JetStreamPublisher};
 use crate::infra::monitor::pg_ops_store::PgOpsStore;
 use crate::infra::monitor::store::{MemoryOpsStore, OpsStore};
 use crate::infra::outbox::{EventPublisher, OutboxRelay, OutboxSource};
-use crate::infra::pg::{self, PoolTuning, PoolUsage};
+use crate::infra::pg::{self, PlanCache, PoolTuning, PoolUsage};
 use crate::infra::redis_cache_store::RedisCacheStore;
 use crate::infra::redis_client::RedisClient;
 use crate::infra::s3_object_store::{PresignUrlStyle, S3ObjectStore, S3Settings};
@@ -78,7 +78,7 @@ use idm::{
 /// **走对方模块的 repo** 读 —— 严禁跨 schema join(idm/app 各自 role 的 search_path 物理上也挡着)。
 /// 富化接口时按此装配:在 `new` 里起对方 schema 的连接、建对方 repo、注入本模块 service
 /// (绝不在本模块的 SQL 里直接 `join 别的schema.表`)。
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Schema {
     App,
     Idm,
@@ -875,6 +875,20 @@ pub async fn connect_for_schema(config: &Config, schema: Schema) -> anyhow::Resu
     connect_for_schema_as(config, schema, usage).await
 }
 
+/// 某个 schema 的运行时池用什么参数:超时按用途,执行计划按 schema。search / ops 上跑的是带各种条件的列表、搜索和统计,
+/// 每次按参数值规划([`PlanCache::ByValue`]);其余多是按主键查,让 Postgres 自己决定。
+#[must_use]
+pub fn pool_tuning(schema: Schema, usage: PoolUsage) -> PoolTuning {
+    let plan_cache = match schema {
+        Schema::Search | Schema::Ops => PlanCache::ByValue,
+        Schema::App | Schema::Idm | Schema::Content => PlanCache::Auto,
+    };
+    PoolTuning {
+        plan_cache,
+        ..PoolTuning::for_usage(usage)
+    }
+}
+
 /// 同 [`connect_for_schema`],但由调用方指定用途。运维工具(`rebuild_search`)读运行时账号的库时用
 /// [`PoolUsage::Background`]:全量回填的语句不该被请求路径的时限取消。
 pub async fn connect_for_schema_as(
@@ -890,7 +904,10 @@ pub async fn connect_for_schema_as(
         Schema::Ops => config.ops_database_url(),
     };
     match url {
-        Some(url) => Ok(Some(connect_pool(&url, config.db_pool_max, usage).await?)),
+        Some(url) => {
+            let tuning = pool_tuning(schema, usage);
+            Ok(Some(connect_pool(&url, config.db_pool_max, tuning).await?))
+        }
         None => Ok(None),
     }
 }
@@ -911,14 +928,18 @@ pub async fn connect_system_for_schema(
     };
     match url {
         Some(url) => Ok(Some(
-            connect_pool(&url, config.db_system_pool_max, PoolUsage::Background)
-                .await
-                .with_context(|| {
-                    format!(
-                        "连接 {schema:?} 的 system 账号失败(老库先补账号:just db-ensure-roles,\
+            connect_pool(
+                &url,
+                config.db_system_pool_max,
+                PoolTuning::for_usage(PoolUsage::Background),
+            )
+            .await
+            .with_context(|| {
+                format!(
+                    "连接 {schema:?} 的 system 账号失败(老库先补账号:just db-ensure-roles,\
                      或部署脚本跑 scripts/initdb/10-tenancy-roles.sh)"
-                    )
-                })?,
+                )
+            })?,
         )),
         None => Ok(None),
     }
@@ -926,10 +947,14 @@ pub async fn connect_system_for_schema(
 
 /// 连接 Postgres 并建连接池。上限来自配置(`DB_POOL_MAX` / `DB_SYSTEM_POOL_MAX`),超时与保活策略按用途定
 /// (建法与取值见 [`pg::connect_pool`] / [`PoolTuning::for_usage`])。
-async fn connect_pool(url: &str, max_connections: u32, usage: PoolUsage) -> anyhow::Result<PgPool> {
+async fn connect_pool(
+    url: &str,
+    max_connections: u32,
+    tuning: PoolTuning,
+) -> anyhow::Result<PgPool> {
     // 不在 app 启动时跑迁移:schema 变更由 sqlx-cli 显式执行(just migrate),是受控部署步骤,
     // 而非 app 启动副作用 —— 避免多实例并发抢迁移、回滚困难、启动期改 schema 等风险。
-    pg::connect_pool(url, max_connections, PoolTuning::for_usage(usage))
+    pg::connect_pool(url, max_connections, tuning)
         .await
         .context("连接 Postgres 失败")
 }

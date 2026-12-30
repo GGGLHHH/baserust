@@ -5,7 +5,7 @@
 //! 投影器写、保留期删用 search 的 **system 池**;后台查询用运行时账号的请求池(只读)。行上记 `tenant_id` 备以后的
 //! 租户级登录日志用。
 //!
-//! 列表总数和统计不扫 `auth_event`,从触发器维护的汇总表算(迁移 0009):`auth_event_hour`(小时 × 类型 × 结果 × 原因)、
+//! 列表总数和统计不扫 `auth_event`,从触发器维护的汇总表算(迁移 0010):`auth_event_hour`(小时 × 类型 × 结果 × 原因)、
 //! `auth_event_ip_day`(天 × ip)。范围两头不满一格的零头读原始行,结果和直接数原始行逐个相等。
 
 use std::collections::BTreeMap;
@@ -20,12 +20,12 @@ use crate::features::auth_audit::model::{
     AuthEventExclusion, AuthEventQuery, AuthEventRow, AuthEventType, AuthKpi, AuthOutcome,
     AuthStats, FailureReason, IpStat, NewAuthEvent, ReasonCount, StatBucket, TypeCount,
 };
-use crate::infra::offset_window::{MatchCount, OffsetWindow, ScanFrom, total_from_page};
+use crate::infra::offset_window::{OffsetWindow, ScanFrom, total_from_page};
+use crate::infra::page_gathering::{
+    BEGIN_GATHERING, PageGathering, SAMPLE_ROWS, contains_pattern, has_grams,
+};
 use crate::infra::pg::{BEGIN_READ_SNAPSHOT, saturating_i64};
 use crate::infra::rollup_range::{RollupRange, TimeBounds, cell_start};
-use crate::infra::substring_search::{
-    BEGIN_LOOKUP, SAMPLE_ROWS, TermLookup, contains_pattern, has_grams,
-};
 use crate::kernel::app_error::AppError;
 use crate::kernel::pagination::{CursorAnchor, OffsetPosition, Page, PageParams};
 use crate::kernel::time_range::TimeRange;
@@ -158,7 +158,7 @@ fn push_visible(
 
 /// 接在 `where true` 后面的过滤条件(表别名 `event`)。列表和 count 共用,保证同口径。
 fn push_filters(query: &mut QueryBuilder<Postgres>, search: EventSearch<'_>, exclusion: Exclusion) {
-    let EventSearch { filter, lookup } = search;
+    let EventSearch { filter, gathering } = search;
     push_visible(query, &filter.exclude, exclusion);
     if let Some(user_id) = filter.user_id {
         query.push(" and event.user_id = ").push_bind(user_id);
@@ -166,8 +166,8 @@ fn push_filters(query: &mut QueryBuilder<Postgres>, search: EventSearch<'_>, exc
     push_kind(query, filter);
     // 联合模糊搜:actor + identifier_attempted + ip(文本),大小写不敏感子串。ip 是 inet,cast 成 text 再 ILIKE。
     if let Some(term) = search_term(filter) {
-        // 少见的词先用二字组索引(迁移 0006)圈候选行,结果仍由下面的 ILIKE 决定(怎么选见 infra::substring_search)。
-        if lookup == TermLookup::Index {
+        // 「先找全再取」时用二字组索引(迁移 0006)圈候选行,结果仍由下面的 ILIKE 决定。
+        if gathering == PageGathering::AllMatches && has_grams(term) {
             query
                 .push(" and search_grams(event.actor, event.identifier_attempted, event.ip::text) @> search_grams(")
                 .push_bind(term.to_owned())
@@ -350,11 +350,11 @@ fn delta(current: i64, previous: i64) -> f64 {
     }
 }
 
-/// 列表的过滤条件,和其中的搜索词怎么找。
+/// 列表的过滤条件,和一页怎么取(`infra::page_gathering`)。
 #[derive(Clone, Copy)]
 struct EventSearch<'query> {
     filter: &'query AuthEventQuery,
-    lookup: TermLookup,
+    gathering: PageGathering,
 }
 
 /// 最新的一批事件,其中多少含搜索词。
@@ -380,7 +380,6 @@ impl PgAuthEventRepo {
         search: EventSearch<'_>,
         after: Option<Uuid>,
         window: OffsetWindow,
-        count: MatchCount,
     ) -> Result<EventWindow, AppError> {
         if window.take == 0 {
             return Ok(EventWindow {
@@ -398,11 +397,11 @@ impl PgAuthEventRepo {
             Exclusion::ByColumns
         };
         let mut query: QueryBuilder<Postgres> = QueryBuilder::new("select ");
-        query.push(COLUMNS).push(match count {
-            MatchCount::Include => {
+        query.push(COLUMNS).push(match search.gathering {
+            PageGathering::AllMatches => {
                 ", page.matched from (select event.id, count(*) over () as matched from auth_event event where true"
             }
-            MatchCount::Skip => " from (select event.id from auth_event event where true",
+            PageGathering::InOrder => " from (select event.id from auth_event event where true",
         });
         push_filters(&mut query, search, exclusion);
         push_id_bounds(&mut query, search.filter);
@@ -424,7 +423,7 @@ impl PgAuthEventRepo {
             .await
             .map_err(internal)?;
         let total: Option<i64> = match rows.first() {
-            Some(row) if count == MatchCount::Include => {
+            Some(row) if search.gathering == PageGathering::AllMatches => {
                 Some(row.try_get("matched").map_err(internal)?)
             }
             Some(_) | None => None,
@@ -480,13 +479,14 @@ impl PgAuthEventRepo {
         Ok(total.unsigned_abs())
     }
 
-    /// 搜索词怎么找:切不出二字组的只能扫;否则抽样看它常不常见。没有搜索词时用不到,不查。
-    async fn term_lookup(
+    /// 一页怎么取。没有搜索词时按 id 顺序走(别的条件各有索引,或者由汇总表框住了 id 范围);有搜索词先看最新的一批事件里多不多
+    /// (列表本来就从最新的开始,这一批都在缓存里)。
+    async fn gathering(
         connection: &mut PgConnection,
         filter: &AuthEventQuery,
-    ) -> Result<TermLookup, AppError> {
-        let Some(term) = search_term(filter).filter(|term| has_grams(term)) else {
-            return Ok(TermLookup::Scan);
+    ) -> Result<PageGathering, AppError> {
+        let Some(term) = search_term(filter) else {
+            return Ok(PageGathering::InOrder);
         };
         let mut query: QueryBuilder<Postgres> =
             QueryBuilder::new("select count(*) filter (where true");
@@ -503,7 +503,7 @@ impl PgAuthEventRepo {
             .fetch_one(connection)
             .await
             .map_err(internal)?;
-        Ok(TermLookup::from_sample(matched, sampled))
+        Ok(PageGathering::from_sample(matched, sampled))
     }
 
     async fn list_page(
@@ -525,14 +525,7 @@ impl PgAuthEventRepo {
                     let window = OffsetWindow::new_with_total(offset, size, total);
                     let (page, total) = match window.from {
                         ScanFrom::Start => {
-                            let page = Self::fetch_window(
-                                connection,
-                                search,
-                                None,
-                                window,
-                                MatchCount::Skip,
-                            )
-                            .await?;
+                            let page = Self::fetch_window(connection, search, None, window).await?;
                             (page, total)
                         }
                         // 从末尾数的位置取决于总数:两条语句之间有新事件落库或清理就会错位,所以在同一份快照里
@@ -544,32 +537,16 @@ impl PgAuthEventRepo {
                                 .map_err(internal)?;
                             let total = Self::rolled_up_total(&mut snapshot, filter).await?;
                             let window = OffsetWindow::new_with_total(offset, size, total);
-                            let page = Self::fetch_window(
-                                &mut snapshot,
-                                search,
-                                None,
-                                window,
-                                MatchCount::Skip,
-                            )
-                            .await?;
+                            let page =
+                                Self::fetch_window(&mut snapshot, search, None, window).await?;
                             (page, total)
                         }
                     };
                     return Ok(Page::new_with_offset(page.rows, position, Some(total)));
                 }
-                let count = if with_total && search.lookup == TermLookup::Index {
-                    MatchCount::Include
-                } else {
-                    MatchCount::Skip
-                };
-                let EventWindow { rows, total } = Self::fetch_window(
-                    connection,
-                    search,
-                    None,
-                    OffsetWindow::new(offset, size),
-                    count,
-                )
-                .await?;
+                let EventWindow { rows, total } =
+                    Self::fetch_window(connection, search, None, OffsetWindow::new(offset, size))
+                        .await?;
                 let total = if with_total {
                     Some(
                         match total.or_else(|| total_from_page(offset, size, rows.len())) {
@@ -584,14 +561,9 @@ impl PgAuthEventRepo {
             }
             PageParams::Cursor { after, limit } => {
                 let after = after.map(|anchor| anchor.id);
-                let EventWindow { mut rows, .. } = Self::fetch_window(
-                    connection,
-                    search,
-                    after,
-                    OffsetWindow::new(0, limit + 1),
-                    MatchCount::Skip,
-                )
-                .await?;
+                let EventWindow { mut rows, .. } =
+                    Self::fetch_window(connection, search, after, OffsetWindow::new(0, limit + 1))
+                        .await?;
                 let has_more = rows.len() as u64 > limit;
                 let next = if has_more {
                     rows.truncate(limit as usize);
@@ -747,17 +719,17 @@ impl AuthEventRepo for PgAuthEventRepo {
         page: PageParams,
     ) -> Result<Page<AuthEventRow>, AppError> {
         let mut connection = self.pool.acquire().await.map_err(internal)?;
-        let lookup = Self::term_lookup(&mut connection, filter).await?;
-        let search = EventSearch { filter, lookup };
-        match lookup {
-            TermLookup::Index => {
+        let gathering = Self::gathering(&mut connection, filter).await?;
+        let search = EventSearch { filter, gathering };
+        match gathering {
+            PageGathering::AllMatches => {
                 let mut transaction = connection
-                    .begin_with(BEGIN_LOOKUP)
+                    .begin_with(BEGIN_GATHERING)
                     .await
                     .map_err(internal)?;
                 Self::list_page(&mut transaction, search, page).await
             }
-            TermLookup::Scan => Self::list_page(&mut connection, search, page).await,
+            PageGathering::InOrder => Self::list_page(&mut connection, search, page).await,
         }
     }
 
