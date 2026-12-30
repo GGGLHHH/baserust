@@ -54,7 +54,10 @@ pub trait WidgetRepo: Send + Sync {
         name: String,
         by: Option<String>,
     ) -> Result<Widget, AppError>;
-    /// 改名(**全量替换**语义,配 PUT)。updated_by 填 `by`,updated_at 由触发器自动盖。已软删 → NotFound。
+    /// 改名(**全量替换**语义,配 PUT)。updated_by 填 `by`,updated_at 由触发器自动盖。
+    /// 够不着的行 → NotFound:不存在、已软删、别的租户的,以及 `owner = Some(id)` 时不是 TA 创建的(写侧数据所有权,
+    /// 和 `list` 的 `owner` 同一口径)。**NotFound 先于 Conflict**:够不着的行,不管新名字撞没撞都是 NotFound。
+    /// 归属和写在一条语句里判,调用方不必先读一遍;判和写之间也没有空隙。
     /// **不防丢失更新**:两个并发全量写,后写静默覆盖先写。要并发安全 —— 加 `version` 列 +
     /// `WHERE id=? AND version=?`,命中 0 行即 `Conflict`(409),让客户端带最新版本重试。
     /// 脚手架按 YAGNI 不实现,留此提示:照抄全量 PUT 时别忘了这是它的经典脚枪。
@@ -62,16 +65,19 @@ pub trait WidgetRepo: Send + Sync {
         &self,
         tenant: TenantId,
         id: Uuid,
+        owner: Option<&str>,
         name: String,
         by: Option<String>,
     ) -> Result<Widget, AppError>;
-    /// 软删除(盖 deleted_at,非物理 DELETE);幂等(已删再删 → NotFound)。
+    /// 软删除(盖 deleted_at,非物理 DELETE),返回被删的那一行:删后读不到了,事件要的 `created_by` 只能从这里拿。
+    /// 够不着的行 → NotFound,口径同 `update`;幂等(已删再删 → NotFound)。
     async fn soft_delete(
         &self,
         tenant: TenantId,
         id: Uuid,
+        owner: Option<&str>,
         by: Option<String>,
-    ) -> Result<(), AppError>;
+    ) -> Result<Widget, AppError>;
 
     /// **父子双表事务范式**:一个原子单元里建 1 个 widget(父)+ N 个 tag(子)。
     /// **全有或全无** —— 任一 label 撞 `(widget_id, label)` 唯一(批内重复)→ 整笔回滚,widget 也不落库。

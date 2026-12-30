@@ -124,20 +124,34 @@ impl WidgetService {
         Ok(widget)
     }
 
-    /// 校验后全量替换(改名),成功后发布 `Updated` 事件。不存在 → `NotFound`,重名 → `Conflict`。
+    /// 校验后全量替换(改名),成功后发布 `Updated` 事件。`owner = Some(id)` → 只能改 TA 创建的(写侧数据所有权)。
+    ///
+    /// 错误的先后是契约:够不着的行(不存在 / 已删 / 别的租户 / 不是 owner 创建的)→ `NotFound`,够得着、内容不合法 →
+    /// `Validation`,都没问题、重名 → `Conflict`。内容合法时一条写语句就分得清;不合法的进不了写语句,为了不让
+    /// 「422 还是 404」泄露那一行在不在,才补读一次。
     pub async fn update(
         &self,
         tenant: TenantId,
         id: Uuid,
+        owner: Option<Uuid>,
         input: UpdateWidget,
         ctx: &AuditContext,
     ) -> Result<Widget, AppError> {
         use garde::Validate;
 
-        input.validate()?;
+        let owner = owner.map(|id| id.to_string());
+        if let Err(report) = input.validate() {
+            let widget = self.repo.get(tenant, id).await?;
+            let reachable = owner.is_none() || widget.created_by == owner;
+            return Err(if reachable {
+                report.into()
+            } else {
+                AppError::NotFound
+            });
+        }
         let widget = self
             .repo
-            .update(tenant, id, input.name, ctx.audit_id())
+            .update(tenant, id, owner.as_deref(), input.name, ctx.audit_id())
             .await?;
         self.events
             .publish(WidgetEvent::Updated {
@@ -148,23 +162,26 @@ impl WidgetService {
         Ok(widget)
     }
 
-    /// 软删除(非物理 DELETE)。
-    /// 删前先 `get`:软删后行不可读,**只有这里能拿到 `created_by`** —— 事件带上它,订阅侧才能按
-    /// ownership 逐帧过滤(见 `WidgetEvent::owner`)。多一次读换事件可过滤;`get` 的 NotFound 与
-    /// `soft_delete` 的幂等 NotFound 同语义,不改对外契约。
+    /// 软删除(非物理 DELETE),成功后发布 `Deleted` 事件。`owner` 同 [`Self::update`],够不着的行 → `NotFound`。
+    /// 软删后行不可读,`created_by` 由仓储随删除一起带回来 —— 事件带上它,订阅侧才能按 ownership 逐帧过滤
+    /// (见 `WidgetEvent::owner`)。
     pub async fn delete(
         &self,
         tenant: TenantId,
         id: Uuid,
+        owner: Option<Uuid>,
         ctx: &AuditContext,
     ) -> Result<(), AppError> {
-        let created_by = self.repo.get(tenant, id).await?.created_by;
-        self.repo.soft_delete(tenant, id, ctx.audit_id()).await?;
+        let owner = owner.map(|id| id.to_string());
+        let deleted = self
+            .repo
+            .soft_delete(tenant, id, owner.as_deref(), ctx.audit_id())
+            .await?;
         self.events
             .publish(WidgetEvent::Deleted {
                 tenant_id: tenant,
                 id,
-                created_by,
+                created_by: deleted.created_by,
             })
             .await;
         Ok(())
@@ -252,7 +269,7 @@ mod tests {
             .create(T, CreateWidget { name: "x".into() }, &ctx())
             .await
             .unwrap();
-        service.delete(T, widget.id, &ctx()).await.unwrap();
+        service.delete(T, widget.id, None, &ctx()).await.unwrap();
         // 软删后 get 404、list 不含、再删幂等 NotFound
         assert!(matches!(
             service.get(T, widget.id).await,
@@ -268,7 +285,7 @@ mod tests {
             0
         );
         assert!(matches!(
-            service.delete(T, widget.id, &ctx()).await,
+            service.delete(T, widget.id, None, &ctx()).await,
             Err(AppError::NotFound)
         ));
     }
@@ -357,7 +374,7 @@ mod tests {
             .await
             .unwrap();
         let mut subscription = bus.subscribe().await.unwrap();
-        service.delete(T, widget.id, &ctx).await.unwrap();
+        service.delete(T, widget.id, None, &ctx).await.unwrap();
         let got = time::timeout(Duration::from_secs(1), subscription.recv())
             .await
             .unwrap()
@@ -370,6 +387,53 @@ mod tests {
                 created_by: Some("u1".into()),
             }
         );
+    }
+
+    /// 改名的错误先后:够不着的行(不存在、已删、别的租户、不是 owner 创建的)→ `NotFound`,哪怕内容也不合法;
+    /// 够得着才轮到 `Validation`。
+    #[tokio::test]
+    async fn update_reports_unreachable_rows_before_invalid_input() {
+        let repo = Arc::new(InMemoryWidgetRepo::new());
+        let service = WidgetService::new(
+            repo.clone(),
+            Arc::new(StaticUserDirectory::new()),
+            Arc::new(MemoryEventBus::new()),
+        );
+        let (me, someone) = (Uuid::now_v7(), Uuid::now_v7());
+        let mine = repo
+            .create(T, "mine".into(), Some(me.to_string()))
+            .await
+            .unwrap();
+        let gone = repo
+            .create(T, "gone".into(), Some(me.to_string()))
+            .await
+            .unwrap();
+        repo.soft_delete(T, gone.id, None, None).await.unwrap();
+        let elsewhere = TenantId::try_new(Uuid::now_v7()).unwrap();
+
+        let rename = async |tenant, id, owner, name: &str| {
+            let input = UpdateWidget { name: name.into() };
+            service.update(tenant, id, owner, input, &ctx()).await
+        };
+        for (tenant, id, owner) in [
+            (T, Uuid::now_v7(), None),
+            (T, gone.id, Some(me)),
+            (T, mine.id, Some(someone)),
+            (elsewhere, mine.id, None),
+        ] {
+            for name in ["", "fine"] {
+                let refused = rename(tenant, id, owner, name).await;
+                assert!(matches!(refused, Err(AppError::NotFound)), "{refused:?}");
+            }
+        }
+        for owner in [None, Some(me)] {
+            let refused = rename(T, mine.id, owner, "").await;
+            assert!(
+                matches!(refused, Err(AppError::Validation(_))),
+                "{refused:?}"
+            );
+            assert!(rename(T, mine.id, owner, "fine").await.is_ok());
+        }
     }
 
     /// 计数只数本租户(别的租户的同名行不算)。

@@ -20,6 +20,8 @@ No `if role == "owner"` / `roles.contains(...)` in a handler. Effective auth = `
 | denial | **403** | filtered list / single-row **404** |
 | in OpenAPI | oauth2 scope on the op | **nothing** (prose + the 404 only) |
 
+Writes take the same filter: the handler passes `owner_filter()` down (`write_owner` in widget) and the repo puts it in the `WHERE` of the `UPDATE`, so "not yours" is simply 0 rows → 404. Don't read the row first just to compare owners — that is an extra transaction and a gap between check and write. Error order stays 404 before 422 before 409: invalid input never reaches the statement, so `WidgetService::update` reads the row once in that case only.
+
 Non-owner hitting a row that exists → **404, not 403** (404 hides existence; 403 leaks it). A *new* endpoint that wrongly 403s is caught by **no** test — your copied test asserts whatever you wrote. Judgment, not test-enforced.
 
 ## read:all *switches ownership mode*, it isn't a gate

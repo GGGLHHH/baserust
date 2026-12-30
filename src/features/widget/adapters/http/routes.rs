@@ -27,7 +27,6 @@ use crate::infra::telemetry::SseConnectionGuard;
 use crate::kernel::app_error::AppError;
 use crate::kernel::authorization::{Permission, PermissionCheck};
 use crate::kernel::pagination::PageParams;
-use crate::kernel::tenant_id::TenantId;
 
 /// 列表排序 query(**第二个 `Query` 提取器**,避免把 sort 塞进共享 `PageQuery`)。
 /// `#[serde(default)]`:两参都缺时回落默认(否则 serde_urlencoded 对必填字段缺失即 400)。
@@ -189,18 +188,16 @@ pub async fn update_widget(
     state
         .policy
         .require_scoped(&user.0, &scope.0, Permission::WidgetWrite)?;
-    ensure_may_write(&state, &user, &scope, tenant, id).await?;
-    Ok(Json(
-        state
-            .widgets
-            .update(tenant, id, input.into(), &ctx)
-            .await?
-            .into(),
-    ))
+    let owner = write_owner(&state, &user, &scope);
+    let widget = state
+        .widgets
+        .update(tenant, id, owner, input.into(), &ctx)
+        .await?;
+    Ok(Json(widget.into()))
 }
 
-/// 写侧 ownership 闸(update/delete 共用):无 `widgets:write:all` → 只能动**自己创建的**行,
-/// 否则 404(同 `get_widget`,不泄露存在)。
+/// 写侧 ownership(update/delete 共用):无 `widgets:write:all` → 只能动**自己创建的**行(`Some(自己)`),交给用例当条件,
+/// 随写语句一起判 —— 不是自己的就查不到,404(同 `get_widget`,不泄露存在)。
 ///
 /// 读侧一直有闸(`get_widget` + SSE 逐帧),写侧原本没有 —— 于是"读自己的、写所有人的":
 /// 一个既有 `widgets:read` 又有 `widgets:write` 的角色(即"用户管理自己的 widget"这种最自然的配法)
@@ -208,22 +205,11 @@ pub async fn update_widget(
 /// 是运行期可改的(`role_permissions` 表),且 widget 是 adding-a-feature 指定照抄的样板模块 ——
 /// 抄出去的每个 CRUD 模块都继承这个洞。content/profile 早有 `*:write:all` 并逐个 gate,
 /// 范式是 widget(read) → profile(write) → content(write) 传下去的,唯独没回填 widget 自己的写侧。
-async fn ensure_may_write(
-    state: &AppState,
-    user: &CurrentUser,
-    scope: &TokenScope,
-    tenant: TenantId,
-    id: Uuid,
-) -> Result<(), AppError> {
-    let access = state
+fn write_owner(state: &AppState, user: &CurrentUser, scope: &TokenScope) -> Option<Uuid> {
+    state
         .policy
-        .data_access(&user.0, &scope.0, Permission::WidgetWriteAll);
-    let widget = state.widgets.get(tenant, id).await?; // 不存在 / 别的租户 → 404(先于 ownership,口径同 get_widget)
-    if access.allows_created_by(widget.created_by.as_deref()) {
-        Ok(())
-    } else {
-        Err(AppError::NotFound)
-    }
+        .data_access(&user.0, &scope.0, Permission::WidgetWriteAll)
+        .owner_filter()
 }
 
 /// 软删除 widget(盖 deleted_at,需 `widgets:delete`)。
@@ -249,8 +235,8 @@ pub async fn delete_widget(
     state
         .policy
         .require_scoped(&user.0, &scope.0, Permission::WidgetDelete)?;
-    ensure_may_write(&state, &user, &scope, tenant, id).await?;
-    state.widgets.delete(tenant, id, &ctx).await?;
+    let owner = write_owner(&state, &user, &scope);
+    state.widgets.delete(tenant, id, owner, &ctx).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

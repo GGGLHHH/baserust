@@ -109,7 +109,7 @@ fn order_by(query: &mut SelectStatement, sort_by: WidgetSortField, order: SortOr
         .order_by(Widgets::Id, pg::order(order));
 }
 
-/// 「看得见的行」:本租户 + 没软删 + (`owner = Some(id)` 时)是 TA 创建的。列表、计数、取都从这里开始,口径才一致。
+/// 「看得见的行」:本租户 + 没软删 + (`owner = Some(id)` 时)是 TA 创建的。列表、计数、取、改、删都从这里开始,口径才一致。
 /// `deleted_at IS NULL` 是字面量、不是绑定参数,规划器才认得出那些 `where deleted_at is null` 的部分索引能用。
 fn visible(tenant: TenantId, owner: Option<&str>) -> Condition {
     Condition::all()
@@ -482,26 +482,27 @@ impl WidgetRepo for PgWidgetRepo {
         &self,
         tenant: TenantId,
         id: Uuid,
+        owner: Option<&str>,
         name: String,
         by: Option<String>,
     ) -> Result<Widget, AppError> {
         let mut transaction = self.begin(tenant).await?;
-        // updated_at 由触发器自动盖;只能改本租户的存活行
+        // updated_at 由触发器自动盖;够不着的行命中 0 行 —— 也就轮不到唯一约束说话,NotFound 先于 Conflict
         let (sql, values) = Query::update()
             .table(Widgets::Table)
             .value(Widgets::Name, name)
             .value(Widgets::UpdatedBy, by)
-            .and_where(Expr::col(Widgets::TenantId).eq(tenant.as_uuid()))
+            .cond_where(visible(tenant, owner))
             .and_where(Expr::col(Widgets::Id).eq(id))
-            .and_where(Expr::col(Widgets::DeletedAt).is_null())
             .returning(Query::returning().columns(COLUMNS))
             .build_sqlx(PostgresQueryBuilder);
         let row: Option<WidgetRow> = sqlx::query_as_with(AssertSqlSafe(sql), values)
             .fetch_optional(&mut *transaction)
             .await
             .map_err(map_db_err)?; // 改名撞本租户已有名 → 23505 → Conflict(409)
+        let row = row.ok_or(AppError::NotFound)?;
         transaction.commit().await.map_err(internal)?;
-        row.map(Widget::from).ok_or(AppError::NotFound)
+        Ok(Widget::from(row))
     }
 
     #[tracing::instrument(name = "pg.widgets.soft_delete", skip_all)]
@@ -509,27 +510,26 @@ impl WidgetRepo for PgWidgetRepo {
         &self,
         tenant: TenantId,
         id: Uuid,
+        owner: Option<&str>,
         by: Option<String>,
-    ) -> Result<(), AppError> {
+    ) -> Result<Widget, AppError> {
         let mut transaction = self.begin(tenant).await?;
         // 软删 = 盖 deleted_at(+ updated_by;updated_at 触发器自动);幂等:已删行不再命中
         let (sql, values) = Query::update()
             .table(Widgets::Table)
             .value(Widgets::DeletedAt, OffsetDateTime::now_utc())
             .value(Widgets::UpdatedBy, by)
-            .and_where(Expr::col(Widgets::TenantId).eq(tenant.as_uuid()))
+            .cond_where(visible(tenant, owner))
             .and_where(Expr::col(Widgets::Id).eq(id))
-            .and_where(Expr::col(Widgets::DeletedAt).is_null())
+            .returning(Query::returning().columns(COLUMNS))
             .build_sqlx(PostgresQueryBuilder);
-        let result = sqlx::query_with(AssertSqlSafe(sql), values)
-            .execute(&mut *transaction)
+        let row: Option<WidgetRow> = sqlx::query_as_with(AssertSqlSafe(sql), values)
+            .fetch_optional(&mut *transaction)
             .await
             .map_err(internal)?;
+        let row = row.ok_or(AppError::NotFound)?;
         transaction.commit().await.map_err(internal)?;
-        if result.rows_affected() == 0 {
-            return Err(AppError::NotFound);
-        }
-        Ok(())
+        Ok(Widget::from(row))
     }
 
     // ── 父子双表事务范式:整个原子操作 = 一个方法;`Transaction` 只活在方法体,不进 trait 签名。──

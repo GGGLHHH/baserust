@@ -56,12 +56,12 @@ async fn tenant_isolation(repo: &dyn WidgetRepo) {
         Err(AppError::NotFound)
     ));
     assert!(matches!(
-        repo.update(tenant_b, widget_a.id, "pwned".into(), None)
+        repo.update(tenant_b, widget_a.id, None, "pwned".into(), None)
             .await,
         Err(AppError::NotFound)
     ));
     assert!(matches!(
-        repo.soft_delete(tenant_b, widget_a.id, None).await,
+        repo.soft_delete(tenant_b, widget_a.id, None, None).await,
         Err(AppError::NotFound)
     ));
     let still = repo.get(tenant_a, widget_a.id).await.unwrap();
@@ -75,7 +75,7 @@ async fn tenant_isolation(repo: &dyn WidgetRepo) {
     // ── 改名撞名也只看本租户:B 里有 only-b,A 的行改叫 only-b 不冲突 ──
     repo.create(tenant_b, "only-b".into(), None).await.unwrap();
     assert_eq!(
-        repo.update(tenant_a, widget_a.id, "only-b".into(), None)
+        repo.update(tenant_a, widget_a.id, None, "only-b".into(), None)
             .await
             .expect("别的租户的名字不算撞名")
             .name,
@@ -323,7 +323,13 @@ async fn widget_repo_contract(repo: &dyn WidgetRepo, tenant: TenantId) {
 
     // ── update:改名 + updated_by + updated_at 推进;软删行不可改 ──
     let updated = repo
-        .update(tenant, alpha.id, "alpha2".into(), Some("editor".into()))
+        .update(
+            tenant,
+            alpha.id,
+            None,
+            "alpha2".into(),
+            Some("editor".into()),
+        )
         .await
         .unwrap();
     assert_eq!(updated.name, "alpha2");
@@ -331,17 +337,19 @@ async fn widget_repo_contract(repo: &dyn WidgetRepo, tenant: TenantId) {
     assert!(updated.updated_at >= updated.created_at); // 触发器 / now_utc() 都须满足
 
     // ── soft_delete 幂等 + 软删后不可见 ──
-    repo.soft_delete(tenant, alpha.id, None).await.unwrap();
+    repo.soft_delete(tenant, alpha.id, None, None)
+        .await
+        .unwrap();
     assert!(matches!(
         repo.get(tenant, alpha.id).await,
         Err(AppError::NotFound)
     ));
     assert!(matches!(
-        repo.soft_delete(tenant, alpha.id, None).await,
+        repo.soft_delete(tenant, alpha.id, None, None).await,
         Err(AppError::NotFound)
     )); // 二次删幂等
     assert!(matches!(
-        repo.update(tenant, alpha.id, "x".into(), None).await,
+        repo.update(tenant, alpha.id, None, "x".into(), None).await,
         Err(AppError::NotFound)
     )); // 改软删行
     let after = repo
@@ -375,7 +383,8 @@ async fn widget_repo_contract(repo: &dyn WidgetRepo, tenant: TenantId) {
     );
     assert!(
         matches!(
-            repo.update(tenant, charlie.id, "bravo".into(), None).await,
+            repo.update(tenant, charlie.id, None, "bravo".into(), None)
+                .await,
             Err(AppError::Conflict(_))
         ),
         "改名撞已有存活名应 Conflict"
@@ -389,14 +398,15 @@ async fn widget_repo_contract(repo: &dyn WidgetRepo, tenant: TenantId) {
     // (PG 靠 WHERE deleted_at IS NULL 不命中软删行;memory 须先判存活再判唯一 —— 此用例钉死该顺序。)
     assert!(
         matches!(
-            repo.update(tenant, alpha.id, "bravo".into(), None).await,
+            repo.update(tenant, alpha.id, None, "bravo".into(), None)
+                .await,
             Err(AppError::NotFound)
         ),
         "软删行 + 撞存活名应 NotFound(先判存活,再判唯一)"
     );
     // self-rename no-op:改成自己当前的名 → Ok 且名不变(唯一检查须排己 r.id != id,不误判 Conflict)。
     let same = repo
-        .update(tenant, charlie.id, "charlie".into(), None)
+        .update(tenant, charlie.id, None, "charlie".into(), None)
         .await
         .expect("改成自己当前的名应 Ok(no-op rename)");
     assert_eq!(same.name, "charlie");
@@ -607,7 +617,7 @@ async fn widget_repo_contract(repo: &dyn WidgetRepo, tenant: TenantId) {
         } => anchor,
         _ => panic!("首页之后应还有下一页"),
     };
-    repo.soft_delete(tenant, first.items[0].id, None)
+    repo.soft_delete(tenant, first.items[0].id, None, None)
         .await
         .unwrap();
     let next = repo
@@ -687,7 +697,9 @@ async fn every_page_matches_the_reference(repo: &dyn WidgetRepo) {
     // 三行软删(头、尾、中间各一):哪一页、哪个总数里都不该有。
     for i in [22, 9, 0] {
         let widget = alive.remove(i);
-        repo.soft_delete(tenant, widget.id, None).await.unwrap();
+        repo.soft_delete(tenant, widget.id, None, None)
+            .await
+            .unwrap();
     }
 
     for owner in [None, Some("u1"), Some("u2"), Some("没建过的人")] {
@@ -837,19 +849,95 @@ async fn totals_follow_every_write(repo: &dyn WidgetRepo) {
             .await
             .is_err()
     );
-    repo.update(tenant, a.id, "a2".into(), None).await.unwrap();
-    assert!(repo.update(tenant, b.id, "a2".into(), None).await.is_err());
-    assert!(repo.soft_delete(tenant, theirs.id, None).await.is_err());
+    repo.update(tenant, a.id, None, "a2".into(), None)
+        .await
+        .unwrap();
+    assert!(
+        repo.update(tenant, b.id, None, "a2".into(), None)
+            .await
+            .is_err()
+    );
+    assert!(
+        repo.soft_delete(tenant, theirs.id, None, None)
+            .await
+            .is_err()
+    );
     assert_eq!(totals().await, (3, 2));
 
-    repo.soft_delete(tenant, a.id, None).await.unwrap();
+    repo.soft_delete(tenant, a.id, None, None).await.unwrap();
     assert_eq!(totals().await, (2, 1));
-    assert!(repo.soft_delete(tenant, a.id, None).await.is_err());
+    assert!(repo.soft_delete(tenant, a.id, None, None).await.is_err());
     assert_eq!(totals().await, (2, 1), "删过的再删不能再减一次");
     repo.create(tenant, "a2".into(), Some("u1".into()))
         .await
         .expect("删掉的名字可以再用");
     assert_eq!(totals().await, (3, 2));
+}
+
+/// **写侧数据所有权在写语句里判**:`owner = Some(id)` 只动得了 TA 创建的行。别人的、没有创建人的一律 NotFound —— 先于撞名,
+/// 而且那一行一个字段都不变、总数不变。删除把被删的行带回来(删后读不到,事件要靠它知道是谁建的)。
+async fn writes_respect_the_owner(repo: &dyn WidgetRepo) {
+    let tenant = fresh_tenant();
+    let create = async |name: &str, by: Option<&str>| {
+        repo.create(tenant, name.into(), by.map(str::to_owned))
+            .await
+            .unwrap()
+    };
+    let mine = create("mine", Some("me")).await;
+    let theirs = create("theirs", Some("them")).await;
+    let nobodys = create("nobodys", None).await;
+
+    for widget in [&theirs, &nobodys] {
+        for name in ["free", "mine"] {
+            let refused = repo
+                .update(
+                    tenant,
+                    widget.id,
+                    Some("me"),
+                    name.into(),
+                    Some("me".into()),
+                )
+                .await;
+            assert!(matches!(refused, Err(AppError::NotFound)), "{refused:?}");
+        }
+        let refused = repo
+            .soft_delete(tenant, widget.id, Some("me"), Some("me".into()))
+            .await;
+        assert!(matches!(refused, Err(AppError::NotFound)), "{refused:?}");
+        assert_eq!(repo.get(tenant, widget.id).await.unwrap(), *widget);
+    }
+    assert_eq!(total_of(repo, tenant, None).await, 3);
+
+    // 自己的:照常改、照常撞名、照常删。
+    let taken = repo
+        .update(tenant, mine.id, Some("me"), "theirs".into(), None)
+        .await;
+    assert!(matches!(taken, Err(AppError::Conflict(_))), "{taken:?}");
+    let renamed = repo
+        .update(
+            tenant,
+            mine.id,
+            Some("me"),
+            "mine2".into(),
+            Some("me".into()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(renamed.name, "mine2");
+    let deleted = repo
+        .soft_delete(tenant, mine.id, Some("me"), Some("me too".into()))
+        .await
+        .unwrap();
+    assert_eq!((deleted.id, deleted.name.as_str()), (mine.id, "mine2"));
+    assert_eq!(deleted.created_by.as_deref(), Some("me"));
+    assert_eq!(deleted.updated_by.as_deref(), Some("me too"));
+    let again = repo.soft_delete(tenant, mine.id, Some("me"), None).await;
+    assert!(matches!(again, Err(AppError::NotFound)), "{again:?}");
+    // `None` = 不限创建人(有 write:all 的角色)。
+    repo.soft_delete(tenant, theirs.id, None, None)
+        .await
+        .unwrap();
+    assert_eq!(total_of(repo, tenant, None).await, 1);
 }
 
 /// **并发写之后总数是准的**:同一个组织里 8 个写入者交错地建、改、删,不丢不重;同一行只删得掉一次。
@@ -867,15 +955,19 @@ async fn totals_are_exact_after_concurrent_writes(repo: &dyn WidgetRepo) {
                 .await
                 .unwrap();
             if i % 4 == 0 {
-                repo.update(tenant, widget.id, format!("{name}-renamed"), None)
+                repo.update(tenant, widget.id, None, format!("{name}-renamed"), None)
                     .await
                     .unwrap();
             }
             if i % 3 == 0 {
-                repo.soft_delete(tenant, widget.id, None).await.unwrap();
+                repo.soft_delete(tenant, widget.id, None, None)
+                    .await
+                    .unwrap();
             }
         }
-        repo.soft_delete(tenant, contested.id, None).await.is_ok()
+        repo.soft_delete(tenant, contested.id, None, None)
+            .await
+            .is_ok()
     });
     let won = future::join_all(writers).await;
     assert_eq!(
@@ -922,6 +1014,12 @@ async fn memory_totals_follow_every_write() {
 }
 
 #[tokio::test]
+async fn memory_writes_respect_the_owner() {
+    use baserust::features::widget::InMemoryWidgetRepo;
+    writes_respect_the_owner(&InMemoryWidgetRepo::new()).await;
+}
+
+#[tokio::test]
 async fn memory_totals_are_exact_after_concurrent_writes() {
     use baserust::features::widget::InMemoryWidgetRepo;
     totals_are_exact_after_concurrent_writes(&InMemoryWidgetRepo::new()).await;
@@ -965,6 +1063,13 @@ mod pg {
     async fn pg_totals_follow_every_write(pool: PgPool) {
         let runtime_pool = bootstrap(&pool).await;
         totals_follow_every_write(&PgWidgetRepo::new(runtime_pool.clone())).await;
+        runtime_pool.close().await;
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn pg_writes_respect_the_owner(pool: PgPool) {
+        let runtime_pool = bootstrap(&pool).await;
+        writes_respect_the_owner(&PgWidgetRepo::new(runtime_pool.clone())).await;
         runtime_pool.close().await;
     }
 
@@ -1198,7 +1303,9 @@ mod pg {
                     let name = format!("~{writer}-{i}");
                     let widget = repo.create(tenant, name, Some("u1".into())).await.unwrap();
                     if i % 3 > 0 {
-                        repo.soft_delete(tenant, widget.id, None).await.unwrap();
+                        repo.soft_delete(tenant, widget.id, None, None)
+                            .await
+                            .unwrap();
                     }
                 }
                 writing.fetch_sub(1, Ordering::Relaxed);
@@ -1426,7 +1533,9 @@ mod pg {
             for i in 0..40 {
                 let widget = repo.create(tenant, format!("w-{i}"), None).await.unwrap();
                 if i % 2 == 0 {
-                    repo.soft_delete(tenant, widget.id, None).await.unwrap();
+                    repo.soft_delete(tenant, widget.id, None, None)
+                        .await
+                        .unwrap();
                 }
             }
         })
