@@ -320,10 +320,17 @@ impl AuthEventProjector {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
     use serde_json::json;
 
+    use super::*;
     use crate::features::auth_audit::InMemoryAuthEventRepo;
+    use crate::features::auth_audit::model::{AuthEventExclusion, AuthEventQuery, AuthStats};
+    use crate::infra::offline_jet_stream;
+    use crate::kernel::pagination::{Page, PageParams};
+    use crate::kernel::time_range::TimeRange;
 
     fn envelope(sequence: i64, event_type: &str, data: Value) -> Vec<u8> {
         serde_json::to_vec(&json!({
@@ -331,6 +338,64 @@ mod tests {
             "aggregate_id": "00000000-0000-0000-0000-000000000000", "seq": sequence, "data": data,
         }))
         .unwrap()
+    }
+
+    /// 只数投影器怎么落库:每次整批几条(逐条的记 `None`)。
+    #[derive(Default)]
+    struct WriteLog {
+        writes: Mutex<Vec<Option<usize>>>,
+    }
+
+    #[async_trait]
+    impl AuthEventRepo for WriteLog {
+        async fn insert(&self, _: &NewAuthEvent) -> Result<bool, AppError> {
+            self.writes.lock().unwrap().push(None);
+            Ok(true)
+        }
+
+        async fn insert_batch(&self, events: &[NewAuthEvent]) -> Result<Vec<bool>, AppError> {
+            self.writes.lock().unwrap().push(Some(events.len()));
+            Ok(vec![true; events.len()])
+        }
+
+        async fn list(
+            &self,
+            _: &AuthEventQuery,
+            _: PageParams,
+        ) -> Result<Page<AuthEventRow>, AppError> {
+            unreachable!("投影器用不到")
+        }
+        async fn delete_older_than(&self, _: OffsetDateTime) -> Result<u64, AppError> {
+            unreachable!("投影器用不到")
+        }
+        async fn stats(&self, _: TimeRange, _: &AuthEventExclusion) -> Result<AuthStats, AppError> {
+            unreachable!("投影器用不到")
+        }
+    }
+
+    /// 到手几条就一次落库,不是一条一次(结果一样,只是慢几十倍);只有一条时直接插。
+    #[tokio::test]
+    async fn messages_at_hand_are_written_at_once() {
+        let context = offline_jet_stream::context().await;
+        let repo = Arc::new(WriteLog::default());
+        let projector = AuthEventProjector {
+            name: "test".to_owned(),
+            consumer: offline_jet_stream::consumer(&context),
+            repo: repo.clone(),
+            bus: None,
+        };
+        let messages: Vec<Message> = (1..=128)
+            .map(|sequence| {
+                let data = json!({ "occurred_at": "2026-07-08T10:00:00Z", "channel": "public", "outcome": "success" });
+                let payload = envelope(sequence, "auth.login_succeeded", data);
+                offline_jet_stream::message(&context, payload)
+            })
+            .collect();
+        let (_sender, shutdown) = watch::channel(false);
+        for (count, writes) in [(128, Some(128)), (2, Some(2)), (1, None)] {
+            projector.process(&messages[..count], &shutdown).await;
+            assert_eq!(repo.writes.lock().unwrap().split_off(0), [writes]);
+        }
     }
 
     #[tokio::test]

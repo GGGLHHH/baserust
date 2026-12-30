@@ -520,10 +520,20 @@ fn event_time(message: &Message) -> OffsetDateTime {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
     use serde_json::json;
 
     use super::*;
     use crate::features::search::InMemorySearchIndexRepo;
+    use crate::features::search::model::{
+        AccountCreated, AccountIndexRow, AccountUpdated, AdminUserIndexRow, IndexQuery,
+        IndexQueryResult, IndexSort,
+    };
+    use crate::infra::offline_jet_stream;
+    use crate::kernel::pagination::PageParams;
+    use crate::kernel::sort_order::SortOrder;
 
     fn created_at_fixture() -> OffsetDateTime {
         OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("有效时间戳")
@@ -775,6 +785,77 @@ mod tests {
             matches!(result, Err(ApplyError::Poison(_))),
             "非 envelope 载荷应判毒消息"
         );
+    }
+
+    /// 只数投影器怎么落库:每次整批几条(逐条的记 `None`)。
+    #[derive(Default)]
+    struct WriteLog {
+        writes: Mutex<Vec<Option<usize>>>,
+    }
+
+    /// 投影器只用 `apply` / `apply_batch`,端口里的其余方法(列在后面)谁调谁 panic。
+    macro_rules! write_log {
+        ($(fn $unused:ident($($kind:ty),*) -> $output:ty;)*) => {
+            #[async_trait]
+            impl SearchIndexRepo for WriteLog {
+                async fn apply(&self, _: &SequencedIndexEvent) -> Result<(), AppError> {
+                    self.writes.lock().unwrap().push(None);
+                    Ok(())
+                }
+
+                async fn apply_batch(&self, events: &[SequencedIndexEvent]) -> Result<(), AppError> {
+                    self.writes.lock().unwrap().push(Some(events.len()));
+                    Ok(())
+                }
+
+                $(async fn $unused(&self, $(_: $kind),*) -> Result<$output, AppError> {
+                    unreachable!("投影器用不到")
+                })*
+            }
+        };
+    }
+
+    write_log! {
+        fn apply_user_created(AccountCreated<'_>, i64) -> ();
+        fn apply_user_updated(AccountUpdated<'_>, i64) -> ();
+        fn apply_roles_set(Uuid, &[String], i64) -> ();
+        fn apply_user_deleted(Uuid, i64) -> ();
+        fn apply_profile_updated(Uuid, Option<&str>, i64) -> ();
+        fn apply_member_added(TenantId, Uuid, &str, &[String], OffsetDateTime, i64) -> ();
+        fn apply_member_updated(TenantId, Uuid, &str, i64) -> ();
+        fn apply_member_roles_set(TenantId, Uuid, &[String], i64) -> ();
+        fn apply_member_removed(TenantId, Uuid, i64) -> ();
+        fn apply_tenant_deleted(TenantId, i64) -> ();
+        fn rebuild_accounts(&[AccountIndexRow]) -> ();
+        fn rebuild_members(&[AdminUserIndexRow]) -> ();
+        fn get_account(Uuid) -> Option<AccountIndexRow>;
+        fn get_member(TenantId, Uuid) -> Option<AdminUserIndexRow>;
+        fn query(TenantId, &IndexQuery, IndexSort, SortOrder, &PageParams) -> IndexQueryResult;
+        fn query_accounts(&IndexQuery, IndexSort, SortOrder, &PageParams) -> IndexQueryResult<AccountIndexRow>;
+    }
+
+    /// 到手几条就一次落库,不是一条一次(结果一样,只是慢几十倍);只有一条时不走整批,省一个事务。
+    #[tokio::test]
+    async fn messages_at_hand_are_written_at_once() {
+        let context = offline_jet_stream::context().await;
+        let repo = Arc::new(WriteLog::default());
+        let projector = Projector {
+            name: "test".to_owned(),
+            consumer: offline_jet_stream::consumer(&context),
+            repo: repo.clone(),
+        };
+        let messages: Vec<Message> = (1..=128)
+            .map(|sequence| {
+                let data = json!({ "user_id": Uuid::now_v7(), "display_name": "D" });
+                let payload = envelope_bytes(sequence, "app", "profile.updated", data);
+                offline_jet_stream::message(&context, payload)
+            })
+            .collect();
+        let (_sender, mut shutdown) = watch::channel(false);
+        for (count, writes) in [(128, Some(128)), (2, Some(2)), (1, None)] {
+            projector.process(&messages[..count], &mut shutdown).await;
+            assert_eq!(repo.writes.lock().unwrap().split_off(0), [writes]);
+        }
     }
 
     fn envelope_bytes(

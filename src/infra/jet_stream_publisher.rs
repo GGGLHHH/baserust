@@ -259,6 +259,8 @@ async fn publish_preferring_whole<P: AtomicBatches>(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use serde_json::json;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
@@ -274,6 +276,116 @@ mod tests {
             payload,
         };
         vec![event; count]
+    }
+
+    /// 服务端拒收整批时回的错误,按错误码造。
+    fn refusal(code: u64) -> anyhow::Error {
+        let error = json!({ "code": 400, "err_code": code, "description": "拒收" });
+        let error: jetstream::Error = serde_json::from_value(error).unwrap();
+        anyhow::Error::new(error).context("发布失败")
+    }
+
+    /// 流不支持(没开、服务端太老)才是「以后都别试了」。这一批里有重复的、缺了一条、别人正占着名额、等确认超时,下一批
+    /// 照样可能成。
+    #[test]
+    fn only_an_unsupported_stream_turns_batches_off() {
+        for code in [10_174, 10_177] {
+            assert!(atomic_batches_unsupported(&refusal(code)), "{code}");
+        }
+        for code in [10_176, 10_201, 10_210] {
+            assert!(!atomic_batches_unsupported(&refusal(code)), "{code}");
+        }
+        assert!(!atomic_batches_unsupported(&anyhow::anyhow!("等确认超时")));
+    }
+
+    /// 发布端怎么把一批交出去的。
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Sent {
+        /// 整批,几条。
+        Whole(usize),
+        /// 逐条,连着几条。
+        OneByOne(usize),
+    }
+
+    /// 假的发布端:记下每次怎么交的。
+    struct FakeStream {
+        takes_batches: AtomicBool,
+        /// 整批发布一律回这个错误码;没有 = 都成功。
+        refusal: Option<u64>,
+        sent: Mutex<Vec<Sent>>,
+    }
+
+    impl FakeStream {
+        fn new(takes_batches: bool, refusal: Option<u64>) -> Self {
+            Self {
+                takes_batches: AtomicBool::new(takes_batches),
+                refusal,
+                sent: Mutex::new(Vec::new()),
+            }
+        }
+
+        /// 交 `count` 条,返回发出去了几条、是怎么交的。
+        async fn publish(&self, count: usize) -> (usize, Vec<Sent>) {
+            let prefix = publish_preferring_whole(self, &events(count, b"{}")).await;
+            assert!(prefix.failure.is_none());
+            (prefix.count, self.sent.lock().unwrap().split_off(0))
+        }
+    }
+
+    #[async_trait]
+    impl EventPublisher for FakeStream {
+        async fn publish(&self, _: OutboundEvent<'_>) -> anyhow::Result<()> {
+            let mut sent = self.sent.lock().unwrap();
+            if let Some(Sent::OneByOne(count)) = sent.last_mut() {
+                *count += 1;
+            } else {
+                sent.push(Sent::OneByOne(1));
+            }
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl AtomicBatches for FakeStream {
+        fn takes_batches(&self) -> bool {
+            self.takes_batches.load(Ordering::Relaxed)
+        }
+
+        fn stop_batches(&self) {
+            self.takes_batches.store(false, Ordering::Relaxed);
+        }
+
+        async fn publish_atomically(&self, events: &[OutboundEvent<'_>]) -> anyhow::Result<()> {
+            self.sent.lock().unwrap().push(Sent::Whole(events.len()));
+            self.refusal.map_or(Ok(()), |code| Err(refusal(code)))
+        }
+    }
+
+    /// 有积压就整批发;条数少、断着线、流不支持时逐条,而且一次只发一截(好让调用方先标记)。
+    #[tokio::test]
+    async fn backlogs_go_out_whole() {
+        let stream = FakeStream::new(true, None);
+        assert_eq!(stream.publish(1000).await, (1000, vec![Sent::Whole(1000)]));
+        assert_eq!(stream.publish(256).await, (256, vec![Sent::Whole(256)]));
+        assert_eq!(stream.publish(255).await, (128, vec![Sent::OneByOne(128)]));
+        assert_eq!(stream.publish(3).await, (3, vec![Sent::OneByOne(3)]));
+
+        let stream = FakeStream::new(false, None);
+        assert_eq!(stream.publish(1000).await, (128, vec![Sent::OneByOne(128)]));
+    }
+
+    /// 这一批没成,只有这一批退回逐条;服务端说做不了,才不再试。
+    #[tokio::test]
+    async fn a_refused_batch_goes_out_one_by_one() {
+        let fallback = vec![Sent::Whole(300), Sent::OneByOne(128)];
+        let duplicates = FakeStream::new(true, Some(10_201));
+        assert_eq!(duplicates.publish(300).await, (128, fallback.clone()));
+        assert_eq!(duplicates.publish(300).await, (128, fallback.clone()));
+
+        let unsupported = FakeStream::new(true, Some(10_174));
+        assert_eq!(unsupported.publish(300).await, (128, fallback));
+        let one_by_one = vec![Sent::OneByOne(128)];
+        assert_eq!(unsupported.publish(300).await, (128, one_by_one));
     }
 
     fn publisher(context: jetstream::Context) -> JetStreamPublisher {
