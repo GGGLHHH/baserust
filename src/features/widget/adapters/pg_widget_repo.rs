@@ -3,9 +3,9 @@
 //! 数据库的形状只活在这个文件:表/列标识符、`WidgetRow`(`FromRow`)、排序字段到列的映射、
 //! 约束违例到领域错误的翻译。出这个文件的一律是领域模型 `Widget`。
 //!
-//! **租户(spec §4.4)**:每个方法都在自己的事务里跑 —— `infra::pg::tenant_transaction` 开事务并设事务级
-//! `app.tenant_id`(RLS 策略读它,第二道防线),业务 SQL 再**同时**写 `tenant_id = $1`(第一道,走
-//! `(tenant_id, …)` 索引)。读方法也一样。连的是运行时账号(非 owner、NOBYPASSRLS),漏写条件也串不了租户。
+//! **租户(spec §4.4)**:每个方法都在自己的事务里跑 —— `infra::pg::tenant_transaction`(读方法用
+//! `tenant_read_transaction`)开事务并设事务级 `app.tenant_id`(RLS 策略读它,第二道防线),业务 SQL 再**同时**写
+//! `tenant_id = $1`(第一道,走 `(tenant_id, …)` 索引)。连的是运行时账号(非 owner、NOBYPASSRLS),漏写条件也串不了租户。
 
 use async_trait::async_trait;
 use sea_query::{Expr, ExprTrait, Func, Iden, Order, PostgresQueryBuilder, Query, SelectStatement};
@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use crate::features::widget::model::{Widget, WidgetSortField};
 use crate::features::widget::ports::WidgetRepo;
-use crate::infra::pg;
+use crate::infra::pg::{self, ReadTransaction};
 use crate::kernel::app_error::AppError;
 use crate::kernel::pagination::{CursorAnchor, OffsetPosition, Page, PageParams};
 use crate::kernel::sort_order::SortOrder;
@@ -155,9 +155,16 @@ impl PgWidgetRepo {
         Self { pool }
     }
 
-    /// 本方法的租户事务(`set_config('app.tenant_id', …, true)`)。每个仓储方法一个,读也一样。
+    /// 写方法的租户事务(`set_config('app.tenant_id', …, true)`),写完要 commit。
     async fn begin(&self, tenant: TenantId) -> Result<Transaction<'static, Postgres>, AppError> {
         pg::tenant_transaction(&self.pool, tenant)
+            .await
+            .map_err(internal)
+    }
+
+    /// 读方法的租户事务:只读、几条语句看同一份快照,查完丢掉就行(为什么不 commit 见 `infra::pg`)。
+    async fn begin_read(&self, tenant: TenantId) -> Result<ReadTransaction, AppError> {
+        pg::tenant_read_transaction(&self.pool, tenant)
             .await
             .map_err(internal)
     }
@@ -329,8 +336,8 @@ impl WidgetRepo for PgWidgetRepo {
         sort_by: WidgetSortField,
         order: SortOrder,
     ) -> Result<Page<Widget>, AppError> {
-        let mut transaction = self.begin(tenant).await?;
-        let out = match page {
+        let mut transaction = self.begin_read(tenant).await?;
+        match page {
             PageParams::Offset {
                 page,
                 size,
@@ -341,7 +348,7 @@ impl WidgetRepo for PgWidgetRepo {
                     size: *size,
                     with_total: *with_total,
                 };
-                Self::list_offset(&mut transaction, tenant, window, owner, sort_by, order).await?
+                Self::list_offset(&mut transaction, tenant, window, owner, sort_by, order).await
             }
             PageParams::Cursor { after, limit } => {
                 // widget 的 keyset 锚点是 id(复合键的排序值回表取,见 `anchor()`)。
@@ -349,16 +356,14 @@ impl WidgetRepo for PgWidgetRepo {
                     after: after.map(|anchor| anchor.id),
                     limit: *limit,
                 };
-                Self::list_cursor(&mut transaction, tenant, window, owner, sort_by, order).await?
+                Self::list_cursor(&mut transaction, tenant, window, owner, sort_by, order).await
             }
-        };
-        transaction.commit().await.map_err(internal)?;
-        Ok(out)
+        }
     }
 
     #[tracing::instrument(name = "pg.widgets.get", skip_all)]
     async fn get(&self, tenant: TenantId, id: Uuid) -> Result<Widget, AppError> {
-        let mut transaction = self.begin(tenant).await?;
+        let mut transaction = self.begin_read(tenant).await?;
         let mut query = Self::base_select(tenant);
         query
             .columns(COLUMNS)
@@ -368,7 +373,6 @@ impl WidgetRepo for PgWidgetRepo {
             .fetch_optional(&mut *transaction)
             .await
             .map_err(internal)?;
-        transaction.commit().await.map_err(internal)?;
         row.map(Widget::from).ok_or(AppError::NotFound)
     }
 
@@ -531,7 +535,7 @@ impl WidgetRepo for PgWidgetRepo {
 
     #[tracing::instrument(name = "pg.widgets.tags_of", skip_all)]
     async fn tags_of(&self, tenant: TenantId, widget_id: Uuid) -> Result<Vec<String>, AppError> {
-        let mut transaction = self.begin(tenant).await?;
+        let mut transaction = self.begin_read(tenant).await?;
         let (sql, values) = Query::select()
             .column(WidgetTags::Label)
             .from(WidgetTags::Table)
@@ -539,12 +543,10 @@ impl WidgetRepo for PgWidgetRepo {
             .and_where(Expr::col(WidgetTags::WidgetId).eq(widget_id))
             .order_by(WidgetTags::Label, Order::Asc)
             .build_sqlx(PostgresQueryBuilder);
-        let labels: Vec<String> = sqlx::query_scalar_with(AssertSqlSafe(sql), values)
+        sqlx::query_scalar_with(AssertSqlSafe(sql), values)
             .fetch_all(&mut *transaction)
             .await
-            .map_err(internal)?;
-        transaction.commit().await.map_err(internal)?;
-        Ok(labels)
+            .map_err(internal)
     }
 }
 

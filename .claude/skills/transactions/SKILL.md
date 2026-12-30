@@ -29,6 +29,7 @@ Model the whole atomic operation as a single coarse-grained method on the repo t
 
 On tenant tables (FORCE RLS) the tenant is set **per transaction**: `infra::pg::tenant_transaction(&pool, tenant)` = `begin` + `select set_config('app.tenant_id', $1, true)` (third arg `true` = transaction-local; it vanishes at commit / rollback, so a pooled connection never carries a tenant into the next request). Consequences:
 - **every** PG repo method on tenant data opens its own `tenant_transaction` — even single-statement reads (a bare `pool.fetch` without it sees 0 rows and inserts fail the policy's WITH CHECK);
+- reads open `tenant_read_transaction` instead: read only, all its statements see one snapshot, and it **ends by being dropped** (there is no `commit` on the type) — the `ROLLBACK` rides along with the ping sqlx sends anyway when the connection goes back to the pool, so the request saves a round trip and nothing of the tenant stays on the connection;
 - the tenant is a plain `TenantId` parameter of the trait method (not a transaction / connection), so this doesn't break the "tx not in the signature" rule;
 - never `SET app.tenant_id` (session-level) — it leaks across pooled connections;
 - the SQL still says `tenant_id = $1` (index + defence in depth); RLS is the second line;

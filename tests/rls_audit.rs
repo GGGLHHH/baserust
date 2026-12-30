@@ -19,13 +19,15 @@
 use sqlx::FromRow;
 use std::collections::BTreeSet;
 use std::env;
+use std::time::Duration;
 
 use baserust::app::app_state::{Schema, connect_system_for_schema};
 use baserust::infra::config::Config;
-use baserust::infra::pg::tenant_transaction;
+use baserust::infra::pg::{tenant_read_transaction, tenant_transaction};
 use baserust::kernel::tenant_id::TenantId;
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use tokio::time::timeout;
 use uuid::Uuid;
 
 /// 受审计的 schema(= 拆了账号的三个 schema;idm、ops 不拆、不审)。
@@ -558,6 +560,78 @@ async fn tenant_transaction_sets_a_transaction_local_tenant() {
         after.as_deref().unwrap_or_default().is_empty(),
         "commit 后连接上不该残留租户(必须是事务级 set_config),实际 {after:?}"
     );
+}
+
+/// 一条连接此刻的样子:哪个后端、有没有租户、还在不在事务里。
+#[derive(Debug, FromRow)]
+struct ConnectionState {
+    pid: i32,
+    tenant: Option<String>,
+    /// `on` = 还在那个只读事务里;单独执行的语句是缺省的 `off`。
+    read_only: String,
+}
+
+async fn connection_state(pool: &PgPool) -> ConnectionState {
+    sqlx::query_as(
+        "select pg_backend_pid() as pid, current_setting('app.tenant_id', true) as tenant,
+                current_setting('transaction_read_only') as read_only",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("查连接状态")
+}
+
+/// `tenant_read_transaction`:事务里读得到租户、写不进去、几条语句看同一份快照;**不 commit 直接丢掉**之后,同一条连接
+/// 还回池里时事务已经结束、不残留租户 —— 正常查完、查询报错、查到一半被取消(请求超时、客户端断开)都一样。
+#[tokio::test]
+async fn read_transaction_leaves_nothing_on_the_connection() {
+    // 单连接池:下一次查询必然落在刚才那条连接上。
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&app_url())
+        .await
+        .expect("连 app 运行时账号");
+    let tenant = TenantId::try_new(Uuid::now_v7()).unwrap();
+    let before = connection_state(&pool).await;
+
+    for how in ["查完", "报错", "取消"] {
+        let mut transaction = tenant_read_transaction(&pool, tenant).await.unwrap();
+        let (inside, isolation): (String, String) = sqlx::query_as(
+            "select current_setting('app.tenant_id'), current_setting('transaction_isolation')",
+        )
+        .fetch_one(&mut *transaction)
+        .await
+        .unwrap();
+        assert_eq!(inside, tenant.to_string(), "事务内应能读到租户");
+        assert_eq!(isolation, "repeatable read");
+        match how {
+            "报错" => {
+                let error = sqlx::query("delete from widgets")
+                    .execute(&mut *transaction)
+                    .await
+                    .expect_err("只读事务不该写得进");
+                let code = error.as_database_error().and_then(|e| e.code());
+                assert_eq!(code.as_deref(), Some("25006"), "{error}");
+            }
+            "取消" => {
+                let slow = sqlx::query("select pg_sleep(0.5)").execute(&mut *transaction);
+                timeout(Duration::from_millis(50), slow)
+                    .await
+                    .expect_err("应在查询跑完之前放弃");
+            }
+            _ => {}
+        }
+        drop(transaction);
+
+        let after = connection_state(&pool).await;
+        assert_eq!(after.pid, before.pid, "{how}:应是同一条连接");
+        assert_eq!(
+            after.tenant.as_deref().unwrap_or_default(),
+            "",
+            "{how}:连接上不该残留租户"
+        );
+        assert_eq!(after.read_only, "off", "{how}:上一个事务应已结束");
+    }
 }
 
 /// AppState 的 system 池(`connect_system_for_schema`):按 Config 连上的是 `<schema>_system`,且确实 BYPASSRLS。

@@ -132,7 +132,7 @@ pub fn is_pool_timeout(error: &anyhow::Error) -> bool {
 
 /// 开一个**带租户上下文**的事务:`begin` 和 `set_config('app.tenant_id', <tenant>, true)` 作为同一条语句发出。
 ///
-/// 读写租户数据的 PG 仓储方法一律经它开事务(读方法也一样),再在业务 SQL 里**同时**写
+/// 写租户数据的 PG 仓储方法一律经它开事务(只读的方法用 [`tenant_read_transaction`]),再在业务 SQL 里**同时**写
 /// `where tenant_id = $1`(走索引;RLS 是第二道防线)。第三个参数 `true` = 事务级:
 /// commit / rollback 后连接上不留租户,连接还回池里不会串到下一个请求(以后加 PgBouncer 也安全)。
 /// **禁止**会话级 `SET app.tenant_id`。

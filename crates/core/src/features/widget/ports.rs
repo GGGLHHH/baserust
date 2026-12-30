@@ -24,8 +24,8 @@ use crate::kernel::tenant_id::TenantId;
 /// 读写都只落在这个租户里:别的租户的行一律当不存在(按 id 取 / 改 / 删 → `NotFound`,列表 / 计数不含,
 /// cursor 锚点 → `BadRequest`),名字唯一也只在租户内。
 /// - 内存实现没有 RLS,**这个参数是唯一防线**,每条路径都按它过滤;
-/// - PG 实现每个方法自己开 `infra::pg::tenant_transaction`(事务级 `app.tenant_id`,RLS 兜底)并在 SQL 里**同时**写
-///   `tenant_id = $1`(走 `(tenant_id, …)` 索引)。
+/// - PG 实现每个方法自己开 `infra::pg::tenant_transaction`(读方法用 `tenant_read_transaction`;事务级 `app.tenant_id`,
+///   RLS 兜底)并在 SQL 里**同时**写 `tenant_id = $1`(走 `(tenant_id, …)` 索引)。
 #[async_trait]
 pub trait WidgetRepo: Send + Sync {
     /// 列表分页(offset 跳页 / cursor keyset 双模式,由 `PageParams` 选)。只返回存活行。
