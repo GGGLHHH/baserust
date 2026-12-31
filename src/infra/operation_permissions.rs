@@ -81,6 +81,10 @@ pub const OPERATION_PERMISSIONS: &[OperationAuthorization] = &[
         permission: PermissionRequirement::All(&[Permission::OpsRead]),
     },
     OperationAuthorization {
+        operation_id: "get_monitoring_pages",
+        permission: PermissionRequirement::All(&[Permission::OpsRead]),
+    },
+    OperationAuthorization {
         operation_id: "get_monitoring_server",
         permission: PermissionRequirement::All(&[Permission::OpsRead]),
     },

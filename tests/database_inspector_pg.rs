@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use baserust::infra::monitor::database_report::DatabaseInspector;
 use sqlx::{Connection, Executor, PgConnection, PgPool};
-use tokio::time;
+use tokio::time as tokio_time;
 
 #[sqlx::test(migrations = false)]
 async fn a_blocked_statement_is_reported_with_its_blocker(database: PgPool) {
@@ -53,7 +53,7 @@ async fn a_blocked_statement_is_reported_with_its_blocker(database: PgPool) {
         if busy.lock_waiters > 0 {
             break;
         }
-        time::sleep(Duration::from_millis(100)).await;
+        tokio_time::sleep(Duration::from_millis(100)).await;
         busy = inspector.inspect().await.unwrap();
     }
     assert_eq!(busy.lock_waiters, 1);
@@ -74,13 +74,39 @@ async fn a_blocked_statement_is_reported_with_its_blocker(database: PgPool) {
     waiting.await.unwrap();
 }
 
+/// 整张表被锁住(正是要看监控的时候):照样很快给出结果,表的大小沿用上次的。
+#[sqlx::test(migrations = false)]
+async fn a_locked_table_does_not_hold_up_the_report(database: PgPool) {
+    database
+        .execute("create schema app; create table app.item (id int primary key)")
+        .await
+        .unwrap();
+    let inspector =
+        DatabaseInspector::new_with_details_every(database.clone(), time::Duration::ZERO);
+    let before = inspector.inspect().await.unwrap().largest_tables;
+    assert!(before.iter().any(|table| table.name == "app.item"));
+    let mut holder = PgConnection::connect_with(&database.connect_options())
+        .await
+        .unwrap();
+    holder
+        .execute("begin; lock table app.item in access exclusive mode")
+        .await
+        .unwrap();
+
+    let report = tokio_time::timeout(Duration::from_secs(5), inspector.inspect())
+        .await
+        .expect("不能跟着等锁")
+        .unwrap();
+    assert_eq!(report.largest_tables, before);
+}
+
 /// ops 账号:看得到别的账号的会话;语句按耗时排,占比加起来不超过 1。
 #[tokio::test]
 async fn statements_are_ranked() {
     let url = env::var("OPS_DATABASE_URL")
         .unwrap_or_else(|_| "postgres://ops:pwd@localhost:5821/baserust?sslmode=disable".into());
     let pool = PgPool::connect(&url).await.unwrap();
-    let inspector = DatabaseInspector::new(pool.clone());
+    let inspector = DatabaseInspector::new_with_details_every(pool.clone(), time::Duration::ZERO);
     let first = inspector.inspect().await.unwrap();
     assert!(
         first.sees_all_sessions,

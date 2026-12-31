@@ -12,6 +12,7 @@ use time::{Duration, OffsetDateTime};
 use utoipa::ToSchema;
 
 use super::database_report::DatabaseReport;
+use super::histogram::Histogram;
 use super::host_report::{BackupRun, BackupScope, ContainerState, HostRecords, HostReport};
 use super::report::{HistoryPoint, InstanceReport, InstanceRole};
 
@@ -22,10 +23,16 @@ const ERROR_RATE_CRITICAL: f64 = 0.05;
 const ERRORS_NEEDED: u64 = 3;
 /// 95% 的请求快于它才算正常(毫秒)。
 const SLOW_MS: f64 = 1000.0;
+/// 慢到这个程度,多数人已经不等了。
+const SLOW_CRITICAL_MS: f64 = 5000.0;
 /// 请求不到这么多,不判断快慢。
 const REQUESTS_NEEDED: u64 = 20;
 /// 出错(变慢)的时刻隔了这么久没再出现,就算另一回事。
 const SAME_INCIDENT: Duration = Duration::minutes(5);
+/// 页面打开:75% 的访问快于它才算正常(毫秒)。
+const PAGE_SLOW_MS: f64 = 2500.0;
+/// 最近一小时打开页面不到这么多次,不判断快慢。
+const VISITS_NEEDED: u64 = 20;
 /// 连接池用到几成要注意。
 const POOL_WARNING: f64 = 0.8;
 /// 事件积压多少条要注意。
@@ -74,6 +81,8 @@ pub enum HealthStatus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Part {
+    /// 用户在浏览器里看到的。
+    Web,
     /// 业务进程(单进程部署时就是整个后端)。
     App,
     /// 认证进程。
@@ -100,6 +109,8 @@ pub enum IssueCode {
     ErrorRateHigh,
     /// 响应慢。`subject` = 进程,`value` / `limit` = 毫秒。
     ResponseSlow,
+    /// 页面打开慢。`value` / `limit` = 毫秒。
+    PagesSlow,
     /// 连接池快满。`subject` = 库,`value` / `limit` = 连接数。
     PoolNearlyFull,
     /// 数据库连接数快到上限。`value` / `limit` = 连接数。
@@ -240,6 +251,8 @@ pub struct Evidence<'a> {
     pub host: Option<&'a HostRecords>,
     /// 空 = 没配 ops 数据库,或者还没查到。
     pub database: Option<&'a DatabaseReport>,
+    /// 最近一小时打开页面用的时间(全部页面合在一起)。空 = 没有人访问,或者前端没上报。
+    pub pages: Option<&'a Histogram>,
     /// 最近几份服务器报告里的 CPU 占用,新的在后。
     pub recent_cpu: &'a [f64],
     /// 照最近几天的速度,磁盘还有几天写满。空 = 没在涨,或者数据还不够。
@@ -255,6 +268,8 @@ pub struct Assessment {
     pub parts: Vec<PartStatus>,
     /// 离各自的提醒线最近的资源,近的在前,最多两个。
     pub tightest: Vec<ResourceUse>,
+    /// 最近几分钟请求太少:错误率、响应时间再难看也不据此下结论。
+    pub too_few_requests: bool,
 }
 
 impl Assessment {
@@ -263,6 +278,16 @@ impl Assessment {
         let mut issues = Vec::new();
         for instance in evidence.instances {
             push_instance_issues(&mut issues, instance, evidence.now);
+        }
+        if let Some(pages) = evidence.pages
+            && pages.total() >= VISITS_NEEDED
+            && let Some(p75) = pages.quantile(0.75)
+            && p75 > PAGE_SLOW_MS
+        {
+            issues.push(
+                Issue::new(IssueCode::PagesSlow, HealthStatus::Warning, Part::Web)
+                    .measured(p75, PAGE_SLOW_MS),
+            );
         }
         if let Some(database) = evidence.database {
             push_database_issues(&mut issues, database);
@@ -294,6 +319,10 @@ impl Assessment {
             issues,
             parts,
             tightest: tightest(evidence),
+            too_few_requests: evidence
+                .instances
+                .iter()
+                .all(|instance| instance.recent.traffic.requests < REQUESTS_NEEDED),
         }
     }
 }
@@ -324,6 +353,9 @@ fn parts_of(evidence: &Evidence<'_>) -> Vec<Part> {
             parts.push(part);
         }
     };
+    if evidence.pages.is_some() {
+        add(Part::Web);
+    }
     for instance in evidence.instances {
         add(part_of(instance.role));
     }
@@ -474,12 +506,20 @@ fn push_traffic_issues(issues: &mut Vec<Issue>, instance: &InstanceReport) {
     let p95 = traffic.p95_ms.unwrap_or_default();
     if traffic.requests >= REQUESTS_NEEDED && p95 > SLOW_MS {
         issues.push(
-            Issue::new(IssueCode::ResponseSlow, HealthStatus::Warning, part)
-                .about(role)
-                .measured(p95, SLOW_MS)
-                .since(since_when(&instance.history, |point| {
-                    point.p95_ms.unwrap_or_default() > SLOW_MS
-                })),
+            Issue::new(
+                IssueCode::ResponseSlow,
+                if p95 > SLOW_CRITICAL_MS {
+                    HealthStatus::Critical
+                } else {
+                    HealthStatus::Warning
+                },
+                part,
+            )
+            .about(role)
+            .measured(p95, SLOW_MS)
+            .since(since_when(&instance.history, |point| {
+                point.p95_ms.unwrap_or_default() > SLOW_MS
+            })),
         );
     }
 }

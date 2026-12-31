@@ -452,6 +452,10 @@ pub struct GaugesQuery {
 pub struct GaugesReport {
     pub range: HistoryRange,
     pub group: GaugeGroup,
+    #[serde(with = "time::serde::rfc3339")]
+    pub from: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub to: OffsetDateTime,
     /// 曲线上一个点代表的秒数。
     #[serde(rename = "step_secs")]
     pub step_seconds: u64,
@@ -467,6 +471,46 @@ pub struct GaugeSeries {
     pub points: Vec<GaugePoint>,
     /// 用来对比的上一段,时间已经挪到和 `points` 对齐。
     pub previous: Vec<GaugePoint>,
+}
+
+/// 页面打开时间和前端报错。
+#[derive(Clone, Debug, Serialize, ToSchema)]
+pub struct PagesReport {
+    pub range: HistoryRange,
+    #[serde(with = "time::serde::rfc3339")]
+    pub from: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub to: OffsetDateTime,
+    /// 曲线上一个点代表的秒数。
+    #[serde(rename = "step_secs")]
+    pub step_seconds: u64,
+    pub markers: Vec<Marker>,
+    /// 全部页面合在一起;时间升序,没有人访问的时间段不出点。
+    pub points: Vec<PagePoint>,
+    /// 用来对比的上一段,时间已经挪到和 `points` 对齐。
+    pub previous: Vec<PagePoint>,
+    /// 各页面,访问多的在前。
+    pub pages: Vec<PageStats>,
+}
+
+#[derive(Clone, Debug, Serialize, ToSchema)]
+pub struct PagePoint {
+    #[serde(with = "time::serde::rfc3339")]
+    pub at: OffsetDateTime,
+    pub visits: u64,
+    /// 75% 的访问快于它(毫秒)。
+    pub p75_ms: Option<f64>,
+    /// 前端报错的条数。
+    pub errors: u64,
+}
+
+#[derive(Clone, Debug, Serialize, ToSchema)]
+pub struct PageStats {
+    /// 路由模板;认不出来的都在 `other` 里。
+    pub page: String,
+    pub visits: u64,
+    pub p75_ms: Option<f64>,
+    pub errors: u64,
 }
 
 /// 这一格里的最大值。

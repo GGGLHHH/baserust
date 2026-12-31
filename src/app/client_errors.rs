@@ -12,11 +12,9 @@
 //!
 //! 直接写日志库、不走采集队列:量已被限流封顶,而且写完就能在日志页查到。
 
-use std::collections::HashMap;
-use std::mem;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::LazyLock;
 
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::StatusCode;
@@ -28,10 +26,11 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
 use crate::app::app_state::AppState;
+use crate::app::page_timings;
+use crate::app::report_limiter::{Admission, ReportLimiter};
 use crate::infra::client_context::ClientContext;
 use crate::infra::http::error::{ApiError, ErrorBody};
 use crate::infra::http::extract::Json;
-use crate::infra::monitor::lock_or_reset;
 use crate::infra::monitor::logs::{self, truncate};
 use crate::infra::monitor::store::{LogEntry, Service, Severity};
 use crate::infra::telemetry;
@@ -48,7 +47,6 @@ const MAX_SHORT_CHARS: usize = 300;
 pub const PER_IP_PER_MINUTE: u32 = 30;
 /// 全站每分钟最多收几条(防很多 IP 一起刷爆日志库)。
 pub const GLOBAL_PER_MINUTE: u32 = 600;
-const WINDOW: Duration = Duration::from_secs(60);
 
 /// 错误来源。
 #[derive(Clone, Copy, Debug, Deserialize, ToSchema)]
@@ -82,6 +80,8 @@ pub struct ClientErrorReport {
     pub stack: Option<String>,
     /// 出错时的页面路径(`location.pathname`;带了 query / hash 也会被去掉)。
     pub page: Option<String>,
+    /// 出错的页面是哪个路由(模板,如 `/admin/users/$userId`):按页面统计报错次数用。
+    pub route: Option<String>,
     /// 出错的脚本位置(`文件:行:列`)。
     pub source: Option<String>,
     /// 前端版本(构建号)。
@@ -118,6 +118,8 @@ pub async fn report_client_errors(
     client: ClientContext,
     Json(batch): Json<ClientErrorBatch>,
 ) -> Result<StatusCode, ApiError> {
+    static LIMITER: LazyLock<ReportLimiter> =
+        LazyLock::new(|| ReportLimiter::new(PER_IP_PER_MINUTE, GLOBAL_PER_MINUTE));
     if batch.errors.is_empty() || batch.errors.len() > MAX_BATCH {
         return Err(AppError::Validation(format!("一次上报 1~{MAX_BATCH} 条")).into());
     }
@@ -126,7 +128,7 @@ pub async fn report_client_errors(
     let Admission {
         admitted,
         first_drop,
-    } = admit_now(ip, want);
+    } = LIMITER.admit(ip, want);
     if admitted < want {
         telemetry::client_errors_dropped(want - admitted);
         if first_drop {
@@ -143,6 +145,18 @@ pub async fn report_client_errors(
     }
     let now = OffsetDateTime::now_utc();
     let instance = state.monitoring.role().as_str().to_owned();
+    let mut errors_by_route: BTreeMap<String, u64> = BTreeMap::new();
+    for route in batch
+        .errors
+        .iter()
+        .take(admitted)
+        .filter_map(|report| report.route.as_ref())
+    {
+        *errors_by_route.entry(route.clone()).or_default() += 1;
+    }
+    for (route, count) in &errors_by_route {
+        page_timings::record_errors(&state, route, *count).await;
+    }
     let entries: Vec<LogEntry> = batch
         .errors
         .into_iter()
@@ -259,143 +273,12 @@ fn strip_url_queries(text: &str) -> String {
     out
 }
 
-/// 限流按谁算:IPv4 按地址;IPv6 按 /64 网段(一个用户通常就拿到一整段,按单个地址算等于不限)。
-fn limit_key(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V4(_) => ip,
-        IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from(u128::from(v6) & !((1u128 << 64) - 1))),
-    }
-}
-
-static LIMITER: LazyLock<Mutex<Limiter>> =
-    LazyLock::new(|| Mutex::new(Limiter::new(PER_IP_PER_MINUTE, GLOBAL_PER_MINUTE)));
-
-/// 按全局限流器给 `ip` 现在收 `want` 条。
-///
-/// 限流器锁中毒(只可能来自 [`Limiter::admit`] 内部 panic,纯计数,实际不会发生)时按
-/// [`lock_or_reset`] 的锁中毒策略换一个新限流器:丢掉的只是本分钟的计数,最坏多收一个窗口的量。
-fn admit_now(ip: IpAddr, want: usize) -> Admission {
-    lock_or_reset(&LIMITER, || {
-        Limiter::new(PER_IP_PER_MINUTE, GLOBAL_PER_MINUTE)
-    })
-    .admit(limit_key(ip), Instant::now(), want)
-}
-
-/// 一次 [`Limiter::admit`] 的结果。
-#[derive(Debug, PartialEq, Eq)]
-struct Admission {
-    /// 这次能收几条。
-    admitted: usize,
-    /// 是不是本窗口第一次丢弃(只在第一次丢弃时打 WARN)。
-    first_drop: bool,
-}
-
-/// 固定窗口计数(一分钟一清)。表里只记本分钟真收过的 IP,最多 `global` 个,不会无限长。
-struct Limiter {
-    per_ip: u32,
-    global: u32,
-    window_start: Option<Instant>,
-    used_global: u32,
-    used_by_ip: HashMap<IpAddr, u32>,
-    /// 本窗口里已经丢弃过(只在第一次丢弃时打 WARN)。
-    dropped: bool,
-}
-
-impl Limiter {
-    fn new(per_ip: u32, global: u32) -> Self {
-        Self {
-            per_ip,
-            global,
-            window_start: None,
-            used_global: 0,
-            used_by_ip: HashMap::new(),
-            dropped: false,
-        }
-    }
-
-    /// 想收 `want` 条,返回这次能收几条、是不是本窗口第一次丢弃。
-    fn admit(&mut self, ip: IpAddr, now: Instant, want: usize) -> Admission {
-        if self
-            .window_start
-            .is_none_or(|start| now.duration_since(start) >= WINDOW)
-        {
-            self.window_start = Some(now);
-            self.used_global = 0;
-            self.used_by_ip.clear();
-            self.dropped = false;
-        }
-        let used_ip = self.used_by_ip.get(&ip).copied().unwrap_or(0);
-        let room = (self.per_ip - used_ip).min(self.global - self.used_global);
-        let granted = u32::try_from(want).unwrap_or(u32::MAX).min(room);
-        if granted > 0 {
-            self.used_global += granted;
-            self.used_by_ip.insert(ip, used_ip + granted);
-        }
-        let admitted = granted as usize;
-        let first_drop = admitted < want && !mem::replace(&mut self.dropped, true);
-        Admission {
-            admitted,
-            first_drop,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn ip(last_octet: u8) -> IpAddr {
         IpAddr::V4(Ipv4Addr::new(10, 0, 0, last_octet))
-    }
-
-    fn admission(admitted: usize, first_drop: bool) -> Admission {
-        Admission {
-            admitted,
-            first_drop,
-        }
-    }
-
-    #[test]
-    fn limiter_caps_per_ip_and_globally_then_resets() {
-        let mut limiter = Limiter::new(3, 5);
-        let start = Instant::now();
-        assert_eq!(limiter.admit(ip(1), start, 2), admission(2, false));
-        assert_eq!(
-            limiter.admit(ip(1), start, 2),
-            admission(1, true),
-            "同一 IP 本分钟只剩 1 条,第一次丢弃"
-        );
-        assert_eq!(
-            limiter.admit(ip(1), start, 1),
-            admission(0, false),
-            "本分钟已经报过丢弃"
-        );
-        assert_eq!(
-            limiter.admit(ip(2), start, 3),
-            admission(2, false),
-            "全站只剩 2 条"
-        );
-        assert_eq!(limiter.admit(ip(3), start, 1), admission(0, false));
-        assert_eq!(
-            limiter.admit(ip(1), start + WINDOW, 3),
-            admission(3, false),
-            "下一分钟清零"
-        );
-        assert_eq!(
-            limiter.admit(ip(1), start + WINDOW, 1),
-            admission(0, true),
-            "新窗口重新报"
-        );
-    }
-
-    #[test]
-    fn ipv6_is_limited_per_64() {
-        let first_address: IpAddr = "2001:db8:1:2:aaaa::1".parse().unwrap();
-        let second_address: IpAddr = "2001:db8:1:2:bbbb::9".parse().unwrap();
-        let other: IpAddr = "2001:db8:1:3::1".parse().unwrap();
-        assert_eq!(limit_key(first_address), limit_key(second_address));
-        assert_ne!(limit_key(first_address), limit_key(other));
-        assert_eq!(limit_key(ip(1)), ip(1));
     }
 
     #[test]
@@ -441,6 +324,7 @@ mod tests {
             message: "x".repeat(MAX_MESSAGE_CHARS + 50),
             stack: Some("at f (app.js:1:2)".to_owned()),
             page: Some("/admin/users?page=2".to_owned()),
+            route: None,
             source: None,
             release: Some(String::new()),
         };

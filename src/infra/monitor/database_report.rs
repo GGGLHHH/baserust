@@ -14,8 +14,8 @@ use utoipa::ToSchema;
 use super::gauge::{Gauge, GaugeReading};
 use super::lock_or_reset;
 
-/// 语句的累计数多久取一次。
-const STATEMENTS_EVERY: Duration = Duration::minutes(1);
+/// 语句统计、表大小多久查一次:要把几千条语句、所有表都过一遍,没必要跟着连接数一起 15 秒一次。
+const DETAILS_EVERY: Duration = Duration::minutes(1);
 /// 「最花时间的语句」统计最近多久。
 const STATEMENTS_WINDOW: Duration = Duration::hours(1);
 /// 列几条语句 / 几张表 / 几个等锁的。
@@ -164,13 +164,7 @@ impl StatementHistory {
             })
             .filter(|(_, used)| used.calls > 0)
             .collect();
-        if self
-            .samples
-            .back()
-            .is_none_or(|latest| sample.at - latest.at >= STATEMENTS_EVERY)
-        {
-            self.samples.push_back(sample);
-        }
+        self.samples.push_back(sample);
         (used, window)
     }
 }
@@ -179,16 +173,61 @@ impl StatementHistory {
 pub struct DatabaseInspector {
     pool: PgPool,
     statements: Mutex<StatementHistory>,
+    details: Mutex<Option<Details>>,
+    details_every: Duration,
+}
+
+/// 查起来重的那几样,和查它的时刻。
+#[derive(Clone)]
+struct Details {
+    at: OffsetDateTime,
+    largest_tables: Vec<TableSize>,
+    statements: Option<StatementReport>,
 }
 
 impl DatabaseInspector {
     /// `pool` 用 ops 账号。
     #[must_use]
     pub fn new(pool: PgPool) -> Self {
+        Self::new_with_details_every(pool, DETAILS_EVERY)
+    }
+
+    /// 语句统计和表大小隔 `details_every` 才重新查一次。
+    #[must_use]
+    pub fn new_with_details_every(pool: PgPool, details_every: Duration) -> Self {
         Self {
             pool,
             statements: Mutex::new(StatementHistory::default()),
+            details: Mutex::new(None),
+            details_every,
         }
+    }
+
+    /// 刚查过就用那次的。
+    async fn details(&self) -> anyhow::Result<Details> {
+        let now = OffsetDateTime::now_utc();
+        let known = lock_or_reset(&self.details, || None).clone();
+        if let Some(known) = known.filter(|known| now - known.at < self.details_every) {
+            return Ok(known);
+        }
+        let largest_tables = match self.largest_tables().await {
+            Ok(tables) => tables,
+            // 有人锁着表的时候量不了它:沿用上次的,别因此看不到「谁在等锁」。
+            Err(error) => {
+                tracing::debug!(%error, "监控:量表的大小失败,沿用上次的");
+                lock_or_reset(&self.details, || None)
+                    .as_ref()
+                    .map(|known| known.largest_tables.clone())
+                    .unwrap_or_default()
+            }
+        };
+        let details = Details {
+            at: now,
+            largest_tables,
+            statements: self.statements().await?,
+        };
+        *lock_or_reset(&self.details, || None) = Some(details.clone());
+        Ok(details)
     }
 
     /// 查一遍。
@@ -210,6 +249,11 @@ impl DatabaseInspector {
         .fetch_one(&self.pool)
         .await?;
         let lock_waiters = count(row.try_get("lock_waiters")?);
+        let Details {
+            largest_tables,
+            statements,
+            ..
+        } = self.details().await?;
         Ok(DatabaseReport {
             at: OffsetDateTime::now_utc(),
             sees_all_sessions: row.try_get("sees_all_sessions")?,
@@ -224,8 +268,8 @@ impl DatabaseInspector {
             } else {
                 self.waiting().await?
             },
-            largest_tables: self.largest_tables().await?,
-            statements: self.statements().await?,
+            largest_tables,
+            statements,
         })
     }
 
@@ -262,6 +306,11 @@ impl DatabaseInspector {
     }
 
     async fn largest_tables(&self) -> anyhow::Result<Vec<TableSize>> {
+        // 量一张表要拿它的锁。有人正锁着(改表结构、卡住的事务)就别等:等的话,出故障时整个监控跟着停住。
+        let mut transaction = self.pool.begin().await?;
+        sqlx::query("set local lock_timeout = '200ms'")
+            .execute(&mut *transaction)
+            .await?;
         let rows = sqlx::query(
             "select schema.nspname || '.' || relation.relname as name, relation.reltuples::bigint as rows, \
                     pg_total_relation_size(relation.oid) as bytes \
@@ -271,7 +320,7 @@ impl DatabaseInspector {
              order by bytes desc, name limit $1",
         )
         .bind(TABLES_SHOWN)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *transaction)
         .await?;
         let tables: sqlx::Result<Vec<TableSize>> = rows
             .iter()

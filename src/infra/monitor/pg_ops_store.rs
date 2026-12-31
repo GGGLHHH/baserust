@@ -12,8 +12,8 @@ use super::histogram::{Histogram, SLOTS};
 use super::marker::Marker;
 use super::store::{
     DbOperationTotals, InstanceDbOperationTotals, InstanceRouteTotals, LogEntry, LogPage, LogQuery,
-    MinuteRecord, OpsStore, PeriodTotals, PurgeCounts, Retention, RouteTotals, SeriesRow, Service,
-    Severity, StoredLog, Tier, hour_start, minute_start,
+    MinuteRecord, OpsStore, PageActivity, PageRow, PeriodTotals, PurgeCounts, Retention,
+    RouteTotals, SeriesRow, Service, Severity, StoredLog, Tier, hour_start, minute_start,
 };
 use crate::infra::offset_window::{OffsetWindow, ScanFrom, total_from_page};
 use crate::infra::page_gathering::{
@@ -139,6 +139,13 @@ async fn upsert_totals(
         .execute(connection)
         .await
         .map(|_| ())
+}
+
+fn page_table(tier: Tier) -> &'static str {
+    match tier {
+        Tier::Minute => "page_minute",
+        Tier::Hour => "page_hour",
+    }
 }
 
 /// `sum(列)`,别名就是列名。
@@ -836,6 +843,92 @@ impl OpsStore for PgOpsStore {
             .collect()
     }
 
+    async fn record_pages(&self, at: OffsetDateTime, pages: &[PageActivity]) -> anyhow::Result<()> {
+        let mut transaction = self.pool.begin().await?;
+        for (table, bucket) in [
+            ("page_minute", minute_start(at)),
+            ("page_hour", hour_start(at)),
+        ] {
+            // 表名只来自上面两个常量。
+            let sql = format!(
+                "insert into {table} (page, bucket, load_buckets, errors) values ($1, $2, $3, $4) \
+                 on conflict (page, bucket) do update set \
+                   load_buckets = add_buckets({table}.load_buckets, excluded.load_buckets), \
+                   errors = {table}.errors + excluded.errors"
+            );
+            for visited in pages {
+                sqlx::query(AssertSqlSafe(sql.clone()))
+                    .bind(&visited.page)
+                    .bind(bucket)
+                    .bind(visited.load.counts())
+                    .bind(saturating_i64(visited.errors))
+                    .execute(&mut *transaction)
+                    .await?;
+            }
+        }
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    async fn page_series(
+        &self,
+        tier: Tier,
+        range: TimeRange,
+        step: Duration,
+    ) -> anyhow::Result<Vec<PageRow>> {
+        // 表名来自 `page_table`(常量),其余是绑定参数。
+        let rows = sqlx::query(AssertSqlSafe(format!(
+            "select date_bin(make_interval(secs => $3), bucket, $1) as bucket, {}, {} from {} \
+             where bucket >= $1 and bucket < $2 group by 1 order by 1",
+            bucket_totals("load_buckets"),
+            total("errors"),
+            page_table(tier),
+        )))
+        .bind(range.from)
+        .bind(range.to)
+        .bind(step.as_seconds_f64())
+        .fetch_all(&self.pool)
+        .await?;
+        let series: sqlx::Result<Vec<PageRow>> = rows
+            .iter()
+            .map(|row| {
+                let load_buckets: Vec<i64> = row.try_get("load_buckets")?;
+                Ok(PageRow {
+                    bucket: row.try_get("bucket")?,
+                    load: Histogram::from_counts(&load_buckets),
+                    errors: non_negative_u64(row.try_get("errors")?),
+                })
+            })
+            .collect();
+        Ok(series?)
+    }
+
+    async fn page_totals(&self, tier: Tier, range: TimeRange) -> anyhow::Result<Vec<PageActivity>> {
+        let rows = sqlx::query(AssertSqlSafe(format!(
+            r#"select page, {}, {} from {} where bucket >= $1 and bucket < $2
+               group by page order by page collate "C""#,
+            bucket_totals("load_buckets"),
+            total("errors"),
+            page_table(tier),
+        )))
+        .bind(range.from)
+        .bind(range.to)
+        .fetch_all(&self.pool)
+        .await?;
+        let totals: sqlx::Result<Vec<PageActivity>> = rows
+            .iter()
+            .map(|row| {
+                let load_buckets: Vec<i64> = row.try_get("load_buckets")?;
+                Ok(PageActivity {
+                    page: row.try_get("page")?,
+                    load: Histogram::from_counts(&load_buckets),
+                    errors: non_negative_u64(row.try_get("errors")?),
+                })
+            })
+            .collect();
+        Ok(totals?)
+    }
+
     async fn logs(&self, query: &LogQuery) -> anyhow::Result<LogPage> {
         let mut connection = self.pool.acquire().await?;
         if query.query.is_none() {
@@ -883,7 +976,14 @@ impl OpsStore for PgOpsStore {
         let markers = self
             .delete_expired("marker", "at", now - Retention::HOUR)
             .await?;
+        let page_minutes = self
+            .delete_expired("page_minute", "bucket", now - Retention::MINUTE)
+            .await?;
+        let page_hours = self
+            .delete_expired("page_hour", "bucket", now - Retention::HOUR)
+            .await?;
         Ok(PurgeCounts {
+            pages: page_minutes + page_hours,
             gauges: gauge_minutes + gauge_hours,
             markers,
             minutes,

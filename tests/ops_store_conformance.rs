@@ -12,8 +12,8 @@ use baserust::infra::monitor::histogram::Histogram;
 use baserust::infra::monitor::marker::{Marker, MarkerKind};
 use baserust::infra::monitor::store::{
     DbOperationTotals, LogEntry, LogPage, LogQuery, MemoryOpsStore, MinuteRecord, OpsStore,
-    PeriodTotals, PurgeCounts, Retention, RouteTotals, SeriesRow, Service, Severity, Tier,
-    hour_start,
+    PageActivity, PeriodTotals, PurgeCounts, Retention, RouteTotals, SeriesRow, Service, Severity,
+    Tier, hour_start,
 };
 use baserust::kernel::time_range::TimeRange;
 use time::{Duration, OffsetDateTime};
@@ -378,6 +378,61 @@ async fn gauge_contract(store: &dyn OpsStore, fixture: &Fixture) {
     assert_eq!(store.markers(range).await.unwrap(), []);
 }
 
+/// 页面访问:同一格相加,全部页面合起来的曲线、各页面的合计都对;分钟和小时两层都有。
+async fn page_contract(store: &dyn OpsStore, fixture: &Fixture) {
+    let visited = |page: &str, visits, errors| PageActivity {
+        page: page.into(),
+        load: histogram_of(visits, 800.0),
+        errors,
+    };
+    for (minute, pages) in [
+        (0, vec![visited("/b", 2, 0), visited("/a", 1, 3)]),
+        (0, vec![visited("/b", 1, 1)]),
+        (2, vec![visited("/b", 5, 0)]),
+        (60, vec![visited("/c", 7, 0)]),
+    ] {
+        store
+            .record_pages(fixture.hour + Duration::minutes(minute), &pages)
+            .await
+            .unwrap();
+    }
+    let hour = TimeRange {
+        from: fixture.hour,
+        to: fixture.hour + Duration::HOUR,
+    };
+    let series = async |tier, step| -> Vec<(i64, u64, u64)> {
+        store
+            .page_series(tier, hour, step)
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| {
+                let minute = (row.bucket - fixture.hour).whole_minutes();
+                (minute, row.load.total(), row.errors)
+            })
+            .collect()
+    };
+    assert_eq!(
+        series(Tier::Minute, Duration::MINUTE).await,
+        [(0, 4, 4), (2, 5, 0)]
+    );
+    assert_eq!(
+        series(Tier::Minute, Duration::minutes(5)).await,
+        [(0, 9, 4)]
+    );
+    assert_eq!(series(Tier::Hour, Duration::HOUR).await, [(0, 9, 4)]);
+    for tier in [Tier::Minute, Tier::Hour] {
+        assert_eq!(
+            store.page_totals(tier, hour).await.unwrap(),
+            [visited("/a", 1, 3), visited("/b", 8, 1)],
+            "{tier:?}"
+        );
+    }
+    let purged = store.purge(OffsetDateTime::now_utc()).await.unwrap();
+    assert!(purged.pages >= 4, "{purged:?}");
+    assert_eq!(store.page_totals(Tier::Minute, hour).await.unwrap(), []);
+}
+
 /// 写进去的各分钟:距 `now` 多久、多少次请求。请求数是 2 的幂,从合计就看得出留下了哪几行。
 const AGES: [(Duration, u64); 6] = [
     (Retention::MINUTE, 1),
@@ -445,6 +500,7 @@ async fn memory_store_conforms() {
     let store = MemoryOpsStore::new();
     contract(&store, &fixture()).await;
     gauge_contract(&store, &fixture()).await;
+    page_contract(&store, &fixture()).await;
 }
 
 #[tokio::test]
@@ -503,6 +559,7 @@ mod pg {
         let store = PgOpsStore::new(pool.clone());
         contract(&store, &fixture).await;
         gauge_contract(&store, &fixture).await;
+        page_contract(&store, &fixture).await;
         // 和上面的契约放在同一个用例里先后跑:两处都数「这次清掉多少条」,并发跑会互相抢。
         large_backlog_is_purged_in_one_run(&store, &fixture).await;
         // 兜底清理(正常已被 purge 删掉;小时表 / 明细表的 1990 年数据也一并清)

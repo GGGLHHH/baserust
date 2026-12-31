@@ -76,6 +76,7 @@ fn assess(instances: &[InstanceReport], host: Option<&HostRecords>) -> Assessmen
         instances,
         host,
         database: None,
+        pages: None,
         recent_cpu: &[],
         disk_days_left: None,
     })
@@ -221,6 +222,16 @@ fn slow_responses_need_enough_requests() {
         of(20, 1000.1),
         [(IssueCode::ResponseSlow, HealthStatus::Warning)]
     );
+    assert_eq!(
+        of(20, 5000.1),
+        [(IssueCode::ResponseSlow, HealthStatus::Critical)]
+    );
+}
+
+#[test]
+fn says_when_there_are_too_few_requests_to_judge() {
+    assert!(assess(&[with_errors(19, 0)], None).too_few_requests);
+    assert!(!assess(&[with_errors(19, 0), with_errors(20, 0)], None).too_few_requests);
 }
 
 #[test]
@@ -348,6 +359,7 @@ fn disk_thresholds_and_forecast() {
             instances: &[],
             host: Some(&host),
             database: None,
+            pages: None,
             recent_cpu: &[],
             disk_days_left: days_left,
         }))
@@ -390,6 +402,7 @@ fn memory_and_cpu() {
             instances: &[],
             host: Some(&host),
             database: None,
+            pages: None,
             recent_cpu,
             disk_days_left: None,
         }))
@@ -528,6 +541,7 @@ fn the_database() {
             instances: &[],
             host: None,
             database: Some(&report),
+            pages: None,
             recent_cpu: &[],
             disk_days_left: None,
         })
@@ -546,4 +560,31 @@ fn the_database() {
     assert_eq!(stuck.issues[0].since, Some(NOW - Duration::seconds(48)));
     assert_eq!(stuck.issues[0].detail.as_deref(), Some("update b"));
     assert_eq!(stuck.issues[0].value, Some(14.0));
+}
+
+#[test]
+fn slow_pages_need_enough_visits() {
+    let of = |visits: u64, millis: f64| {
+        let mut load = Histogram::default();
+        for _ in 0..visits {
+            load.record(millis);
+        }
+        Assessment::new(&Evidence {
+            now: NOW,
+            instances: &[],
+            host: None,
+            database: None,
+            pages: Some(&load),
+            recent_cpu: &[],
+            disk_days_left: None,
+        })
+    };
+    assert_eq!(codes(&of(19, 9000.0)), []);
+    assert_eq!(codes(&of(20, 2500.0)), []);
+    let slow = of(20, 4000.0);
+    assert_eq!(
+        codes(&slow),
+        [(IssueCode::PagesSlow, HealthStatus::Warning)]
+    );
+    assert_eq!(slow.parts[0].part, Part::Web);
 }

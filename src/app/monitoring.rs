@@ -5,6 +5,7 @@
 //! `/api/v1/admin/monitoring` 转给 app),app 再经 `IDM_INTERNAL_URL` 拉 idm 的 `/internal/monitoring`
 //! 并进同一份响应。`/internal/*` 不在 nginx 的转发范围(只转 `/api/`、`/health`),外部到不了。
 
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,12 +34,12 @@ use crate::infra::monitor::marker::{self, Marker, MarkerKind};
 use crate::infra::monitor::report::{
     DbOperationStats, DependencyCheck, GaugeGroup, GaugePoint, GaugeSeries, GaugesQuery,
     GaugesReport, HistoryInstance, HistoryPoint, HistoryQuery, HistoryRange, HistoryReport,
-    InstanceReport, InstanceRole, LogRecordView, LogsQuery, MonitoringReport, RouteStats,
-    TrafficSummary,
+    InstanceReport, InstanceRole, LogRecordView, LogsQuery, MonitoringReport, PagePoint, PageStats,
+    PagesReport, RouteStats, TrafficSummary,
 };
 use crate::infra::monitor::store::{
     self, InstanceDbOperationTotals, InstanceRouteTotals, LogEntry, LogPage, LogQuery,
-    MemoryOpsStore, OpsStore, PeriodTotals, Retention, SeriesRow, Severity, StoredLog,
+    MemoryOpsStore, OpsStore, PageRow, PeriodTotals, Retention, SeriesRow, Severity, StoredLog,
 };
 use crate::infra::monitor::{self, SAMPLE_INTERVAL, logs};
 use crate::infra::telemetry::{self, MetricsSampler};
@@ -195,6 +196,7 @@ pub fn admin_router() -> OpenApiRouter<AppState> {
         .routes(routes!(get_monitoring))
         .routes(routes!(get_monitoring_history))
         .routes(routes!(get_monitoring_gauges))
+        .routes(routes!(get_monitoring_pages))
         .routes(routes!(get_monitoring_server))
         .routes(routes!(get_monitoring_dependencies))
         .routes(routes!(list_monitoring_logs))
@@ -368,6 +370,37 @@ pub async fn get_monitoring_gauges(
         tracing::error!(target: logs::STORE_TARGET, error = %error, "监控:读取读数失败");
         AppError::Internal(anyhow::anyhow!("读取监控读数失败"))
     })?;
+    Ok(Json(report))
+}
+
+/// 用户那边:各页面打开要多久、报了多少错。由浏览器上报。
+#[utoipa::path(
+    get,
+    path = "/monitoring/pages",
+    tag = "monitoring",
+    params(HistoryQuery),
+    responses(
+        (status = 200, description = "页面打开时间和前端报错", body = PagesReport),
+        (status = 401, description = "未认证", body = ErrorBody),
+        (status = 403, description = "无 ops:read 权限(系统所有者独占)", body = ErrorBody)
+    )
+)]
+pub async fn get_monitoring_pages(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    scope: TokenScope,
+    Query(query): Query<HistoryQuery>,
+) -> Result<Json<PagesReport>, ApiError> {
+    state
+        .policy
+        .require_scoped(&user.0, &scope.0, Permission::OpsRead)?;
+    let now = OffsetDateTime::now_utc();
+    let report = build_pages(&*state.monitoring.store, query.range, now)
+        .await
+        .map_err(|error| {
+            tracing::error!(target: logs::STORE_TARGET, error = %error, "监控:读取页面访问失败");
+            AppError::Internal(anyhow::anyhow!("读取页面访问失败"))
+        })?;
     Ok(Json(report))
 }
 
@@ -547,6 +580,60 @@ fn compared_range(range: HistoryRange, current: TimeRange) -> TimeRange {
     }
 }
 
+/// 「多数人感觉到的快慢」用 75 分位,和浏览器厂商的口径一致。
+const PAGE_QUANTILE: f64 = 0.75;
+
+/// 页面打开时间和前端报错。
+pub async fn build_pages(
+    store: &dyn OpsStore,
+    range: HistoryRange,
+    now: OffsetDateTime,
+) -> anyhow::Result<PagesReport> {
+    let current = curve_range(range, now)?;
+    let point = |row: PageRow, shift: TimeDuration| PagePoint {
+        at: row.bucket + shift,
+        visits: row.load.total(),
+        p75_ms: row.load.quantile(PAGE_QUANTILE),
+        errors: row.errors,
+    };
+    // 一条接一条查,原因见 `build_history`。
+    let points = store
+        .page_series(range.tier(), current, range.step())
+        .await?;
+    let before = store
+        .page_series(range.tier(), compared_range(range, current), range.step())
+        .await?;
+    let mut pages: Vec<PageStats> = store
+        .page_totals(range.tier(), current)
+        .await?
+        .into_iter()
+        .map(|page| PageStats {
+            visits: page.load.total(),
+            p75_ms: page.load.quantile(PAGE_QUANTILE),
+            errors: page.errors,
+            page: page.page,
+        })
+        .collect();
+    // 稳定排序:一样多的按名字。
+    pages.sort_by_key(|page| Reverse(page.visits));
+    Ok(PagesReport {
+        range,
+        from: current.from,
+        to: current.to,
+        step_seconds: range.step().whole_seconds().max(1) as u64,
+        markers: marker::without_consequences(store.markers(current).await?),
+        points: points
+            .into_iter()
+            .map(|row| point(row, TimeDuration::ZERO))
+            .collect(),
+        previous: before
+            .into_iter()
+            .map(|row| point(row, range.compared_with()))
+            .collect(),
+        pages,
+    })
+}
+
 /// 一组读数的曲线。
 pub async fn build_gauges(
     store: &dyn OpsStore,
@@ -594,6 +681,8 @@ pub async fn build_gauges(
     Ok(GaugesReport {
         range,
         group,
+        from: current.from,
+        to: current.to,
         step_seconds: range.step().whole_seconds().max(1) as u64,
         markers,
         series,

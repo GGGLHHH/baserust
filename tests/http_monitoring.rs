@@ -5,10 +5,12 @@
 //! covers: GET /api/v1/admin/monitoring
 //! covers: GET /api/v1/admin/monitoring/history
 //! covers: GET /api/v1/admin/monitoring/gauges
+//! covers: GET /api/v1/admin/monitoring/pages
 //! covers: GET /api/v1/admin/monitoring/server
 //! covers: GET /api/v1/admin/monitoring/dependencies
 //! covers: GET /api/v1/admin/monitoring/logs
 //! covers: POST /api/v1/public/client-errors
+//! covers: POST /api/v1/public/page-timings
 
 use crate::http_support;
 
@@ -54,6 +56,17 @@ fn routes(instance: &Value) -> Vec<RouteStat> {
             route: row["route"].as_str().unwrap().to_owned(),
             requests: row["requests"].as_u64().unwrap(),
         })
+        .collect()
+}
+
+/// 这几部分有哪些要处理的事。只看指定的部分:请求统计是整个测试进程共用的,别的测试造的 5xx 也在里面。
+fn issue_codes<'report>(report: &'report Value, parts: &[&str]) -> Vec<&'report str> {
+    report["assessment"]["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|issue| parts.contains(&issue["part"].as_str().unwrap()))
+        .map(|issue| issue["code"].as_str().unwrap())
         .collect()
 }
 
@@ -168,7 +181,10 @@ async fn app_aggregates_idm_instance() {
         .map(|i| i["role"].as_str().unwrap())
         .collect();
     assert_eq!(roles, ["app", "idm"], "{report}");
-    assert_eq!(report["assessment"]["issues"], serde_json::json!([]));
+    assert!(
+        !issue_codes(&report, &["app", "idm"]).contains(&"instance_unreachable"),
+        "{report}"
+    );
     assert_eq!(report["instances"][1]["reachable"], true, "{report}");
 }
 
@@ -196,13 +212,14 @@ async fn unreachable_idm_is_reported_not_fatal() {
     assert_eq!(report["instances"][0]["reachable"], true);
     let assessment = &report["assessment"];
     assert_eq!(assessment["status"], "critical", "{assessment}");
-    assert_eq!(assessment["issues"][0]["code"], "instance_unreachable");
-    assert_eq!(assessment["issues"][0]["subject"], "idm");
+    assert_eq!(issue_codes(&report, &["idm"]), ["instance_unreachable"]);
 }
 
 const HISTORY: &str = "/api/v1/admin/monitoring/history";
 const LOGS: &str = "/api/v1/admin/monitoring/logs";
 const GAUGES: &str = "/api/v1/admin/monitoring/gauges";
+const PAGES: &str = "/api/v1/admin/monitoring/pages";
+const PAGE_TIMINGS: &str = "/api/v1/public/page-timings";
 const SERVER: &str = "/api/v1/admin/monitoring/server";
 const DEPENDENCIES: &str = "/api/v1/admin/monitoring/dependencies";
 
@@ -266,7 +283,7 @@ async fn history_and_logs_require_ops_read() {
     let server = TestServer::start().await;
     let admin = server.login_admin(ADMIN, PASSWORD).await;
     let platform_admin_client = platform_admin(&server);
-    for path in [HISTORY, GAUGES, SERVER, DEPENDENCIES, LOGS] {
+    for path in [HISTORY, GAUGES, PAGES, SERVER, DEPENDENCIES, LOGS] {
         expect(server.anonymous().get(path).await, StatusCode::UNAUTHORIZED).await;
         expect(admin.get(path).await, StatusCode::FORBIDDEN).await;
         expect(platform_admin_client.get(path).await, StatusCode::FORBIDDEN).await;
@@ -442,12 +459,7 @@ async fn server_report_comes_from_the_host_directory() {
     assert_eq!(report["report"]["containers"][0]["state"], "stopped");
     assert_eq!(report["backups"][0]["error"], "no space");
     let monitoring = expect_json(owner.get(MONITORING).await, StatusCode::OK).await;
-    let codes: Vec<&str> = monitoring["assessment"]["issues"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|issue| issue["code"].as_str().unwrap())
-        .collect();
+    let codes = issue_codes(&monitoring, &["server", "containers", "backups"]);
     assert_eq!(
         codes,
         ["container_down", "disk_nearly_full", "backup_failed"],
@@ -625,4 +637,65 @@ async fn client_errors_land_in_logs_as_web() {
         StatusCode::BAD_REQUEST,
     )
     .await;
+}
+
+/// 页面打开时间:免登录可报,按页面汇总;报错按路由记在同一个页面下;不像路由模板的名字归「other」,越界的时间 422。
+#[tokio::test]
+async fn page_timings_and_errors_are_counted_by_page() {
+    let server = server_with(Arc::new(MemoryOpsStore::new())).await;
+    let visitor = server.anonymous();
+    for (page, load_ms) in [
+        ("/admin/users/$userId", 900.0),
+        ("/admin/users/$userId", 900.0),
+        ("/admin/users/<script>", 100.0),
+    ] {
+        let timing = serde_json::json!({ "page": page, "load_ms": load_ms });
+        expect(
+            visitor.post_json(PAGE_TIMINGS, &timing).await,
+            StatusCode::NO_CONTENT,
+        )
+        .await;
+    }
+    for load_ms in [-1.0, 120_001.0] {
+        let timing = serde_json::json!({ "page": "/", "load_ms": load_ms });
+        expect(
+            visitor.post_json(PAGE_TIMINGS, &timing).await,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        )
+        .await;
+    }
+    let errors = serde_json::json!({
+        "errors": [
+            { "kind": "render", "message": "a", "route": "/admin/users/$userId" },
+            { "kind": "error", "message": "b" }
+        ]
+    });
+    expect(
+        visitor.post_json(CLIENT_ERRORS, &errors).await,
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+
+    let owner = server.login_admin(OWNER, PASSWORD).await;
+    let report = expect_json(
+        owner.get(&format!("{PAGES}?range=1h")).await,
+        StatusCode::OK,
+    )
+    .await;
+    let pages: Vec<(&str, u64, u64)> = report["pages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|page| {
+            (
+                page["page"].as_str().unwrap(),
+                page["visits"].as_u64().unwrap(),
+                page["errors"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(pages, [("/admin/users/$userId", 2, 1), ("other", 1, 0)]);
+    let slowest = report["pages"][0]["p75_ms"].as_f64().unwrap();
+    assert!((500.0..=1000.0).contains(&slowest), "{slowest}");
+    assert_eq!(report["points"].as_array().unwrap().len(), 1, "{report}");
 }

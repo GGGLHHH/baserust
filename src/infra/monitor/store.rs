@@ -155,6 +155,16 @@ pub enum Tier {
     Hour,
 }
 
+impl Tier {
+    /// 某一刻落在这一层的哪一格。
+    fn bucket_of(self, time: OffsetDateTime) -> OffsetDateTime {
+        match self {
+            Tier::Minute => minute_start(time),
+            Tier::Hour => hour_start(time),
+        }
+    }
+}
+
 /// 标签串(存储 / 线格式里的 `WARN`、`app`…)不是任何已知取值:[`FromStr`] 的错误。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UnknownLabel {
@@ -398,6 +408,24 @@ impl LogQuery {
     }
 }
 
+/// 某个页面的访问情况:打开时间(毫秒)和前端报错的条数。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PageActivity {
+    /// 路由模板,如 `/admin/users/$userId`。
+    pub page: String,
+    pub load: Histogram,
+    pub errors: u64,
+}
+
+/// 全部页面在一格里的合计。
+#[derive(Clone, Debug, PartialEq)]
+pub struct PageRow {
+    /// 格子的起点。
+    pub bucket: OffsetDateTime,
+    pub load: Histogram,
+    pub errors: u64,
+}
+
 /// 一次保留期清理删掉的行数。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PurgeCounts {
@@ -407,13 +435,20 @@ pub struct PurgeCounts {
     pub logs: u64,
     pub gauges: u64,
     pub markers: u64,
+    pub pages: u64,
 }
 
 impl PurgeCounts {
     /// 一共删了多少行。
     #[must_use]
     pub fn total(&self) -> u64 {
-        self.minutes + self.hours + self.details + self.logs + self.gauges + self.markers
+        self.minutes
+            + self.hours
+            + self.details
+            + self.logs
+            + self.gauges
+            + self.markers
+            + self.pages
     }
 }
 
@@ -457,6 +492,17 @@ pub trait OpsStore: Send + Sync {
     async fn record_markers(&self, markers: &[Marker]) -> anyhow::Result<()>;
     /// `[from, to)` 内的标记,时间升序。
     async fn markers(&self, range: TimeRange) -> anyhow::Result<Vec<Marker>>;
+    /// 记几个页面的访问:落进 `at` 所在的分钟和小时,同一格里相加。`pages` 里页面不能重复。
+    async fn record_pages(&self, at: OffsetDateTime, pages: &[PageActivity]) -> anyhow::Result<()>;
+    /// `[from, to)` 内全部页面的合计,按 `step` 分格(格子同 [`Self::series`]),时间升序。
+    async fn page_series(
+        &self,
+        tier: Tier,
+        range: TimeRange,
+        step: Duration,
+    ) -> anyhow::Result<Vec<PageRow>>;
+    /// `[from, to)` 内各页面的合计,按页面名升序。
+    async fn page_totals(&self, tier: Tier, range: TimeRange) -> anyhow::Result<Vec<PageActivity>>;
     /// 分页查日志,返回本页与总数。
     async fn logs(&self, query: &LogQuery) -> anyhow::Result<LogPage>;
     /// 删掉超过保留期的数据。
@@ -496,6 +542,8 @@ struct MemoryInner {
     gauges: BTreeMap<(Gauge, OffsetDateTime), f64>,
     /// 键 = (时间, 种类的名字, 说明),和 PG 的主键一样。
     markers: BTreeMap<(OffsetDateTime, &'static str, String), Marker>,
+    /// 键 = (整分, 页面)。
+    pages: BTreeMap<(OffsetDateTime, String), PageActivity>,
 }
 
 impl MemoryInner {
@@ -735,6 +783,70 @@ impl OpsStore for MemoryOpsStore {
             .collect())
     }
 
+    async fn record_pages(&self, at: OffsetDateTime, pages: &[PageActivity]) -> anyhow::Result<()> {
+        let bucket = minute_start(at);
+        let mut inner = self.lock();
+        for visited in pages {
+            let known = inner
+                .pages
+                .entry((bucket, visited.page.clone()))
+                .or_insert_with(|| PageActivity {
+                    page: visited.page.clone(),
+                    ..Default::default()
+                });
+            known.load.add(&visited.load);
+            known.errors += visited.errors;
+        }
+        let oldest = bucket - Duration::minutes(Self::MINUTES as i64);
+        inner.pages.retain(|(minute, _), _| *minute > oldest);
+        Ok(())
+    }
+
+    async fn page_series(
+        &self,
+        tier: Tier,
+        range: TimeRange,
+        step: Duration,
+    ) -> anyhow::Result<Vec<PageRow>> {
+        let TimeRange { from, to } = range;
+        let inner = self.lock();
+        let mut out: BTreeMap<OffsetDateTime, PageRow> = BTreeMap::new();
+        for ((minute, _), visited) in &inner.pages {
+            let bucket = tier.bucket_of(*minute);
+            if bucket < from || bucket >= to {
+                continue;
+            }
+            let cells = (bucket - from).whole_nanoseconds() / step.whole_nanoseconds().max(1);
+            let cell = from + step * i32::try_from(cells)?;
+            let row = out.entry(cell).or_insert_with(|| PageRow {
+                bucket: cell,
+                load: Histogram::default(),
+                errors: 0,
+            });
+            row.load.add(&visited.load);
+            row.errors += visited.errors;
+        }
+        Ok(out.into_values().collect())
+    }
+
+    async fn page_totals(&self, tier: Tier, range: TimeRange) -> anyhow::Result<Vec<PageActivity>> {
+        let inner = self.lock();
+        let mut out: BTreeMap<String, PageActivity> = BTreeMap::new();
+        for ((minute, page), visited) in &inner.pages {
+            let bucket = tier.bucket_of(*minute);
+            if bucket < range.from || bucket >= range.to {
+                continue;
+            }
+            let total = out.entry(page.clone()).or_insert_with(|| PageActivity {
+                page: page.clone(),
+                ..Default::default()
+            });
+            total.load.add(&visited.load);
+            total.errors += visited.errors;
+        }
+        Ok(out.into_values().collect())
+    }
+
     async fn logs(&self, query: &LogQuery) -> anyhow::Result<LogPage> {
         let inner = self.lock();
         let mut hits: Vec<&StoredLog> = inner
@@ -777,7 +889,12 @@ impl OpsStore for MemoryOpsStore {
         inner
             .markers
             .retain(|(at, _, _), _| *at >= now - Retention::HOUR);
+        let pages_before = inner.pages.len();
+        inner
+            .pages
+            .retain(|(minute, _), _| *minute >= now - Retention::MINUTE);
         Ok(PurgeCounts {
+            pages: (pages_before - inner.pages.len()) as u64,
             gauges: (gauges_before - inner.gauges.len()) as u64,
             markers: (markers_before - inner.markers.len()) as u64,
             minutes: (minutes_before - inner.minutes.len()) as u64,

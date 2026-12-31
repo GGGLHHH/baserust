@@ -15,6 +15,7 @@ use crate::app::probes::{NatsUsage, Probes, RedisUsage};
 use crate::infra::monitor::assessment::{self, Assessment, CPU_REPORTS_NEEDED, Evidence};
 use crate::infra::monitor::database_report::{DatabaseInspector, DatabaseReport};
 use crate::infra::monitor::gauge::{Gauge, GaugeReading};
+use crate::infra::monitor::histogram::Histogram;
 use crate::infra::monitor::host_report::{BackupRun, DiskUsageKind, HostRecords, HostReport};
 use crate::infra::monitor::marker::{Marker, MarkerKind};
 use crate::infra::monitor::report::InstanceReport;
@@ -70,6 +71,8 @@ struct Latest {
     database: Option<DatabaseReport>,
     redis: Option<RedisUsage>,
     nats: Option<NatsUsage>,
+    /// 最近一小时打开页面用的时间;没有人访问时为空。
+    pages: Option<Histogram>,
 }
 
 /// 最近 7 天的涨幅。
@@ -113,6 +116,7 @@ impl MonitoringWatch {
             instances,
             host: latest.host.as_ref(),
             database: latest.database.as_ref(),
+            pages: latest.pages.as_ref(),
             recent_cpu: &recent_cpu,
             disk_days_left: latest.trend.disk_days_left,
         })
@@ -198,6 +202,22 @@ impl MonitoringWatch {
                     self.latest().database = None;
                     tracing::warn!(target: logs::STORE_TARGET, %error, "监控:查询数据库状况失败");
                 }
+            }
+        }
+        let last_hour = TimeRange {
+            from: now - Duration::HOUR,
+            to: now,
+        };
+        match store.page_totals(Tier::Minute, last_hour).await {
+            Ok(pages) => {
+                let mut load = Histogram::default();
+                for page in &pages {
+                    load.add(&page.load);
+                }
+                self.latest().pages = (load.total() > 0).then_some(load);
+            }
+            Err(error) => {
+                tracing::warn!(target: logs::STORE_TARGET, %error, "监控:读取页面访问失败");
             }
         }
         let mut stored = store.record_gauges(now, &readings).await;

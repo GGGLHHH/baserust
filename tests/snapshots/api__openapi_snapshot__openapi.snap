@@ -111,13 +111,18 @@ expression: spec
               "$ref": "#/components/schemas/ResourceUse"
             },
             "type": "array"
+          },
+          "too_few_requests": {
+            "description": "最近几分钟请求太少:错误率、响应时间再难看也不据此下结论。",
+            "type": "boolean"
           }
         },
         "required": [
           "status",
           "issues",
           "parts",
-          "tightest"
+          "tightest",
+          "too_few_requests"
         ],
         "type": "object"
       },
@@ -451,6 +456,13 @@ expression: spec
           },
           "release": {
             "description": "前端版本(构建号)。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "route": {
+            "description": "出错的页面是哪个路由(模板,如 `/admin/users/$userId`):按页面统计报错次数用。",
             "type": [
               "string",
               "null"
@@ -1222,6 +1234,10 @@ expression: spec
       "GaugesReport": {
         "description": "一组读数的曲线。",
         "properties": {
+          "from": {
+            "format": "date-time",
+            "type": "string"
+          },
           "group": {
             "$ref": "#/components/schemas/GaugeGroup"
           },
@@ -1246,11 +1262,17 @@ expression: spec
             "format": "int64",
             "minimum": 0,
             "type": "integer"
+          },
+          "to": {
+            "format": "date-time",
+            "type": "string"
           }
         },
         "required": [
           "range",
           "group",
+          "from",
+          "to",
           "step_secs",
           "markers",
           "series"
@@ -1823,6 +1845,7 @@ expression: spec
           "dependency_down",
           "error_rate_high",
           "response_slow",
+          "pages_slow",
           "pool_nearly_full",
           "connections_high",
           "lock_waiting",
@@ -2429,6 +2452,89 @@ expression: spec
           }
         ]
       },
+      "PagePoint": {
+        "properties": {
+          "at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "errors": {
+            "description": "前端报错的条数。",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "p75_ms": {
+            "description": "75% 的访问快于它(毫秒)。",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "visits": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "at",
+          "visits",
+          "errors"
+        ],
+        "type": "object"
+      },
+      "PageStats": {
+        "properties": {
+          "errors": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "p75_ms": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "page": {
+            "description": "路由模板;认不出来的都在 `other` 里。",
+            "type": "string"
+          },
+          "visits": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "page",
+          "visits",
+          "errors"
+        ],
+        "type": "object"
+      },
+      "PageTiming": {
+        "description": "打开了一次页面。",
+        "properties": {
+          "load_ms": {
+            "description": "从开始打开到主要内容出来(LCP),毫秒。",
+            "format": "double",
+            "type": "number"
+          },
+          "page": {
+            "description": "路由模板(如 `/admin/users/$userId`),不是实际地址。",
+            "type": "string"
+          }
+        },
+        "required": [
+          "page",
+          "load_ms"
+        ],
+        "type": "object"
+      },
       "Page_AdminUserView": {
         "description": "统一分页响应。utoipa 5 把 `Page<WidgetView>` 渲染成 schema `Page_WidgetView`(泛型自动命名),\npath 自动收集,无需 `#[aliases]`(v5 已移除)。由核心 `Page<T>` 经 [`Page::from_core`] 转来。",
         "properties": {
@@ -2973,9 +3079,70 @@ expression: spec
         ],
         "type": "object"
       },
+      "PagesReport": {
+        "description": "页面打开时间和前端报错。",
+        "properties": {
+          "from": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "markers": {
+            "items": {
+              "$ref": "#/components/schemas/Marker"
+            },
+            "type": "array"
+          },
+          "pages": {
+            "description": "各页面,访问多的在前。",
+            "items": {
+              "$ref": "#/components/schemas/PageStats"
+            },
+            "type": "array"
+          },
+          "points": {
+            "description": "全部页面合在一起;时间升序,没有人访问的时间段不出点。",
+            "items": {
+              "$ref": "#/components/schemas/PagePoint"
+            },
+            "type": "array"
+          },
+          "previous": {
+            "description": "用来对比的上一段,时间已经挪到和 `points` 对齐。",
+            "items": {
+              "$ref": "#/components/schemas/PagePoint"
+            },
+            "type": "array"
+          },
+          "range": {
+            "$ref": "#/components/schemas/HistoryRange"
+          },
+          "step_secs": {
+            "description": "曲线上一个点代表的秒数。",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "to": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "range",
+          "from",
+          "to",
+          "step_secs",
+          "markers",
+          "points",
+          "previous",
+          "pages"
+        ],
+        "type": "object"
+      },
       "Part": {
         "description": "系统的各个部分。",
         "enum": [
+          "web",
           "app",
           "idm",
           "database",
@@ -6881,6 +7048,65 @@ expression: spec
           }
         ],
         "summary": "日志:WARN 及以上的日志、失败请求(5xx)和慢请求(≥1 秒),按时间倒序分页。保留 15 天。",
+        "tags": [
+          "monitoring"
+        ]
+      }
+    },
+    "/api/v1/admin/monitoring/pages": {
+      "get": {
+        "operationId": "get_monitoring_pages",
+        "parameters": [
+          {
+            "description": "时间范围,默认 24h。",
+            "in": "query",
+            "name": "range",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/HistoryRange"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PagesReport"
+                }
+              }
+            },
+            "description": "页面打开时间和前端报错"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "未认证"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "无 ops:read 权限(系统所有者独占)"
+          }
+        },
+        "security": [
+          {
+            "oauth2": [
+              "ops:read"
+            ]
+          }
+        ],
+        "summary": "用户那边:各页面打开要多久、报了多少错。由浏览器上报。",
         "tags": [
           "monitoring"
         ]
@@ -10840,6 +11066,50 @@ expression: spec
           }
         },
         "summary": "前端错误上报(免登录)。进后台「系统监控 → 日志」,服务为「前端」。超出限流的部分静默丢弃,同样回 204。",
+        "tags": [
+          "monitoring"
+        ]
+      }
+    },
+    "/api/v1/public/page-timings": {
+      "post": {
+        "operationId": "report_page_timing",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PageTiming"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "已收下(超出限流的静默丢弃)"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "JSON 格式不对,或请求体太大"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "时间不是 0 ~ 120000 毫秒"
+          }
+        },
+        "summary": "上报一次页面打开用了多久(免登录)。超出限流的静默丢弃,同样回 204。",
         "tags": [
           "monitoring"
         ]
