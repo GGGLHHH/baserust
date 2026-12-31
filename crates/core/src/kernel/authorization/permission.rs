@@ -26,6 +26,8 @@ impl From<RoleScope> for PermissionScope {
 /// 权限词表的**唯一真相**(封闭集)。handler 用变体 `Permission::WidgetWrite`,拼错=编译错。
 /// wire 串(TOML / JWT scope)经 `rename` 映射;未知串 → 反序列化失败 → 启动期挡住(fail-fast)。
 /// 加权限 = 加一个变体 + `rename`,别处不动。
+/// 删权限 / 改 wire 串 = 还要配一条迁移,把旧串从 `role_permissions`、`permissions` 里删掉(照 `migrations/app/0012`):
+/// seed 只补不删,旧库里留着的串会让新版起不来。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 pub enum Permission {
     #[serde(rename = "widgets:read")]

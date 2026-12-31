@@ -368,3 +368,56 @@ async fn migration_0009_moves_ops_read_from_superadmin_to_owner(pool: PgPool) ->
     runtime_pool.close().await;
     Ok(())
 }
+
+/// 从带批量建站的版本升级(迁移 `app/0012`):旧版 seed 写进库的 `ops:manage` 新版不认识,留着就起不来;
+/// 迁移把它连同授权一起删掉,别的运维权限不动。
+#[sqlx::test(migrations = false)]
+async fn migration_0012_lets_a_database_with_ops_manage_start(pool: PgPool) -> sqlx::Result<()> {
+    support::bootstrap_app_schema(&pool)
+        .await
+        .expect("bootstrap app schema + 跑 migrations/app");
+    let runtime_pool = support::runtime_pool(&pool)
+        .await
+        .expect("运行时账号连临时库");
+    let seed = SeedData::try_new(None).unwrap();
+    policy_repo::seed_authorization(&runtime_pool, &seed)
+        .await
+        .unwrap();
+    // 模拟升级前的库:旧版的词表和默认映射里有 ops:manage
+    sqlx::raw_sql(
+        "INSERT INTO permissions (key, description) VALUES ('ops:manage', '批量建站');
+         INSERT INTO role_permissions (role_name, permission, granted_by)
+         VALUES ('owner', 'ops:manage', 'system')",
+    )
+    .execute(&runtime_pool)
+    .await?;
+    assert!(
+        policy_repo::load_policy(&runtime_pool).await.is_err(),
+        "不认识的权限要在启动时报错,而不是悄悄忽略"
+    );
+
+    // 迁移 + 重启 seed;迁移跑在表的 owner 上
+    sqlx::raw_sql(include_str!(
+        "../migrations/app/0012_drop_ops_manage.up.sql"
+    ))
+    .execute(&pool)
+    .await?;
+    policy_repo::seed_authorization(&runtime_pool, &seed)
+        .await
+        .unwrap();
+    let policy = policy_repo::load_policy(&runtime_pool).await.unwrap();
+    let owner = policy.permissions_for(RoleNames {
+        platform: &["owner".to_owned()],
+        tenant: &[],
+    });
+    assert!(owner.contains(&Permission::OpsRead), "系统监控的权限还在");
+    let leftover: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM role_permissions WHERE permission = 'ops:manage')
+              + (SELECT count(*) FROM permissions WHERE key = 'ops:manage')",
+    )
+    .fetch_one(&runtime_pool)
+    .await?;
+    assert_eq!(leftover, 0);
+    runtime_pool.close().await;
+    Ok(())
+}
