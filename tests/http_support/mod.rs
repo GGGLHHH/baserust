@@ -13,6 +13,8 @@
     reason = "各 http_* 测试文件按需取用,单个测试 crate 里总有用不到的帮手"
 )]
 
+pub mod faulty_contents;
+
 use baserust::app;
 use bytes::Bytes;
 use futures_util::Stream;
@@ -31,7 +33,7 @@ use baserust::app::{AppState, Mount};
 use baserust::features::auth::{AppTokenSigner, ScopedTenant};
 use baserust::features::auth_audit::{AuthAuditService, AuthEventBus, InMemoryAuthEventRepo};
 use baserust::features::search::InMemorySearchIndexRepo;
-use baserust::features::tenants::{StaticMemberProfiles, TenantAdminService};
+use baserust::features::tenants::{MemberEnrichment, TenantAdminService};
 use baserust::features::users::{StaticProfileDirectory, UserAdminService};
 use baserust::infra::config::Config;
 use baserust::kernel::authorization::Permission;
@@ -139,7 +141,7 @@ impl TestServer {
                 Arc::new(InMemoryUserRepo::new()),
                 Arc::new(InMemoryRoleRepo::new()),
                 Arc::new(InMemorySessionRepo::new()),
-                Arc::new(StaticMemberProfiles::new()),
+                MemberEnrichment::new_empty(),
                 Some(Arc::new(MemberSearchAdapter::new(index.clone()))),
             );
         })

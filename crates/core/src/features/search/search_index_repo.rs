@@ -8,10 +8,13 @@
 //! **system 池**(BYPASSRLS)装配写侧(投影器、rebuild);读方法 `query` / `get_member` 每次在租户事务里
 //! (`set_config('app.tenant_id', …, true)`)执行,请求路径用运行时池。
 
+use std::slice;
+
 use async_trait::async_trait;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use super::index_event::{IndexEvent, SequencedIndexEvent};
 use super::model::{
     AccountCreated, AccountIndexRow, AccountUpdated, AdminUserIndexRow, IndexQuery,
     IndexQueryResult, IndexSort,
@@ -103,11 +106,113 @@ pub trait SearchIndexRepo: Send + Sync {
     /// idm `tenant.deleted`:该租户全部成员行 `removed=true`(水位落后于 `sequence` 的行)。
     async fn apply_tenant_deleted(&self, tenant: TenantId, sequence: i64) -> Result<(), AppError>;
 
-    /// 重建 bin 用:**无守卫**全量覆写账号目录一行。
-    async fn rebuild_account(&self, row: AccountIndexRow) -> Result<(), AppError>;
+    /// 应用一条事件:按种类转到对应的 `apply_*`。
+    async fn apply(&self, event: &SequencedIndexEvent) -> Result<(), AppError> {
+        let sequence = event.sequence;
+        match &event.event {
+            IndexEvent::UserCreated {
+                user_id,
+                username,
+                email,
+                email_verified,
+                roles,
+                created_at,
+            } => {
+                let account = AccountCreated {
+                    user_id: *user_id,
+                    username,
+                    email: email.as_deref(),
+                    email_verified: *email_verified,
+                    roles,
+                    created_at: *created_at,
+                };
+                self.apply_user_created(account, sequence).await
+            }
+            IndexEvent::UserUpdated {
+                user_id,
+                username,
+                email,
+                email_verified,
+                updated_at,
+            } => {
+                let account = AccountUpdated {
+                    user_id: *user_id,
+                    username,
+                    email: email.as_deref(),
+                    email_verified: *email_verified,
+                    updated_at: *updated_at,
+                };
+                self.apply_user_updated(account, sequence).await
+            }
+            IndexEvent::RolesSet { user_id, roles } => {
+                self.apply_roles_set(*user_id, roles, sequence).await
+            }
+            IndexEvent::UserDeleted { user_id } => {
+                self.apply_user_deleted(*user_id, sequence).await
+            }
+            IndexEvent::ProfileUpdated {
+                user_id,
+                display_name,
+            } => {
+                self.apply_profile_updated(*user_id, display_name.as_deref(), sequence)
+                    .await
+            }
+            IndexEvent::MemberAdded {
+                tenant,
+                user_id,
+                status,
+                roles,
+                added_at,
+            } => {
+                self.apply_member_added(*tenant, *user_id, status, roles, *added_at, sequence)
+                    .await
+            }
+            IndexEvent::MemberUpdated {
+                tenant,
+                user_id,
+                status,
+            } => {
+                self.apply_member_updated(*tenant, *user_id, status, sequence)
+                    .await
+            }
+            IndexEvent::MemberRolesSet {
+                tenant,
+                user_id,
+                roles,
+            } => {
+                self.apply_member_roles_set(*tenant, *user_id, roles, sequence)
+                    .await
+            }
+            IndexEvent::MemberRemoved { tenant, user_id } => {
+                self.apply_member_removed(*tenant, *user_id, sequence).await
+            }
+            IndexEvent::TenantDeleted { tenant } => {
+                self.apply_tenant_deleted(*tenant, sequence).await
+            }
+        }
+    }
 
-    /// 重建 bin 用:**无守卫**全量覆写一条成员行。
-    async fn rebuild_member(&self, row: AdminUserIndexRow) -> Result<(), AppError>;
+    /// 一批事件按给定的先后应用,结果和逐条 [`Self::apply`] 一样:守卫逐行判,同一账号的事件照原来的先后生效。
+    /// **要么全部生效、要么一条不生效**:出错后投影器退回逐条,由它决定哪一条重试、哪一条跳过。空批什么也不做。
+    async fn apply_batch(&self, events: &[SequencedIndexEvent]) -> Result<(), AppError>;
+
+    /// 重建 bin 用:**无守卫**全量覆写账号目录的一批行(回填的一页),要么全写进去、要么一行不写。空批什么也不做。
+    /// 同一个 user_id 在一批里只许出现一次。
+    async fn rebuild_accounts(&self, rows: &[AccountIndexRow]) -> Result<(), AppError>;
+
+    /// 重建 bin 用:**无守卫**全量覆写一批成员行(可以跨租户),口径同 [`Self::rebuild_accounts`];
+    /// 同一个 (租户, user_id) 在一批里只许出现一次。
+    async fn rebuild_members(&self, rows: &[AdminUserIndexRow]) -> Result<(), AppError>;
+
+    /// [`Self::rebuild_accounts`] 只写一行。
+    async fn rebuild_account(&self, row: AccountIndexRow) -> Result<(), AppError> {
+        self.rebuild_accounts(slice::from_ref(&row)).await
+    }
+
+    /// [`Self::rebuild_members`] 只写一行。
+    async fn rebuild_member(&self, row: AdminUserIndexRow) -> Result<(), AppError> {
+        self.rebuild_members(slice::from_ref(&row)).await
+    }
 
     /// 测试 / 运维用:按 user_id 读账号目录一行;不存在 → `None`。
     async fn get_account(&self, user_id: Uuid) -> Result<Option<AccountIndexRow>, AppError>;

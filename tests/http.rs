@@ -15,6 +15,7 @@ mod http_hidden_accounts;
 mod http_monitoring;
 mod http_platform;
 mod http_platform_admin;
+mod http_pool_usage;
 mod http_profile;
 mod http_tenancy;
 mod http_tenants;

@@ -6,7 +6,7 @@
 use axum::body;
 use baserust::app::{AppAuthService, AppContentService};
 use baserust::features::profile::ProfileRepo;
-use baserust::features::tenants::{StaticMemberProfiles, TenantAdminService};
+use baserust::features::tenants::{MemberEnrichment, TenantAdminService};
 use baserust::infra::config::Config;
 use baserust::kernel::cache::Cache;
 use baserust::kernel::in_memory_cache_store::InMemoryCacheStore;
@@ -26,7 +26,7 @@ use axum::response::Response;
 use tower::ServiceExt; // oneshot
 
 use baserust::app::adapters::{InProcessProfileDirectory, RemoteAccountPlatformRoles};
-use baserust::app::{AppState, Mount, build_router};
+use baserust::app::{AppComponents, AppState, Mount, build_router};
 use baserust::features::auth::{AppTokenSigner, AppTokenVerifier};
 use baserust::features::phone_login::{CodeVerification, DevSmsSender, PhoneCodeService};
 use baserust::features::profile::{InMemoryProfileRepo, ProfileService, StaticAvatarProbe};
@@ -126,7 +126,7 @@ async fn tenancy_app(config: Config) -> Harness {
         ("ops".to_owned(), vec![Permission::UsersAdmin]),
     ]);
     let bus: Arc<dyn EventBus> = Arc::new(MemoryEventBus::new());
-    let state = AppState {
+    let state = AppState::new(AppComponents {
         widgets: WidgetService::new(
             Arc::new(InMemoryWidgetRepo::new()),
             Arc::new(StaticUserDirectory::new()),
@@ -143,7 +143,7 @@ async fn tenancy_app(config: Config) -> Harness {
             Arc::new(InMemoryUserRepo::new()),
             Arc::new(InMemoryRoleRepo::new()),
             Arc::new(InMemorySessionRepo::new()),
-            Arc::new(StaticMemberProfiles::new()),
+            MemberEnrichment::new_empty(),
             None,
         ),
         phone_codes: Arc::new(PhoneCodeService::new(
@@ -166,7 +166,7 @@ async fn tenancy_app(config: Config) -> Harness {
         app_system_pool: None,
         content_system_pool: None,
         search_system_pool: None,
-    };
+    });
     let app = build_router(state, &config, Mount::Both);
     Harness {
         app,

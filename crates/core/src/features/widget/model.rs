@@ -9,6 +9,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::ports::UserBrief;
+use crate::kernel::validation::no_nul;
 
 /// 一个 widget(示例资源)+ **基础审计字段**(供后续业务模型照抄)。
 /// 只含存活行看得到的字段:`deleted_at` 是持久化细节(软删除),不进领域模型。
@@ -26,14 +27,14 @@ pub struct Widget {
 /// 校验规则是**领域不变量**,写在这里、由 service 执行 —— 不管调用方是 HTTP、seed 还是测试都一样。
 #[derive(Debug, Clone, Validate)]
 pub struct CreateWidget {
-    #[garde(length(min = 1, max = 100))]
+    #[garde(length(min = 1, max = 100), custom(no_nul))]
     pub name: String,
 }
 
 /// 更新命令(当前只改名,全量替换语义)。
 #[derive(Debug, Clone, Validate)]
 pub struct UpdateWidget {
-    #[garde(length(min = 1, max = 100))]
+    #[garde(length(min = 1, max = 100), custom(no_nul))]
     pub name: String,
 }
 

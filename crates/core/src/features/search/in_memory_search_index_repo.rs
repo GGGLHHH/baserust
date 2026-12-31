@@ -14,6 +14,7 @@ use async_trait::async_trait;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::features::search::index_event::SequencedIndexEvent;
 use crate::features::search::model::{
     AccountCreated, AccountIndexRow, AccountUpdated, AdminUserIndexRow, IndexQuery,
     IndexQueryResult, IndexSort,
@@ -350,16 +351,26 @@ impl SearchIndexRepo for InMemorySearchIndexRepo {
         Ok(())
     }
 
-    async fn rebuild_account(&self, row: AccountIndexRow) -> Result<(), AppError> {
-        // 无守卫:直接整行替换/插入(重建 bin 的语义 —— 快照覆写,不比较水位)。
-        self.lock().accounts.insert(row.user_id, row);
+    /// 内存里的写不会失败,逐条应用就满足「要么全部生效、要么一条不生效」。
+    async fn apply_batch(&self, events: &[SequencedIndexEvent]) -> Result<(), AppError> {
+        for event in events {
+            self.apply(event).await?;
+        }
         Ok(())
     }
 
-    async fn rebuild_member(&self, row: AdminUserIndexRow) -> Result<(), AppError> {
-        self.lock()
-            .members
-            .insert((row.tenant_id, row.user_id), row);
+    async fn rebuild_accounts(&self, rows: &[AccountIndexRow]) -> Result<(), AppError> {
+        // 无守卫:直接整行替换/插入(重建 bin 的语义 —— 快照覆写,不比较水位)。
+        let rows = rows.iter().map(|row| (row.user_id, row.clone()));
+        self.lock().accounts.extend(rows);
+        Ok(())
+    }
+
+    async fn rebuild_members(&self, rows: &[AdminUserIndexRow]) -> Result<(), AppError> {
+        let rows = rows
+            .iter()
+            .map(|row| ((row.tenant_id, row.user_id), row.clone()));
+        self.lock().members.extend(rows);
         Ok(())
     }
 

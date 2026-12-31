@@ -159,6 +159,12 @@ fn spawn_background_tasks(
             projector.clone().run(shutdown)
         });
     }
+    // widget 事件:整个进程订阅一份,收进来分给各条 SSE 连接。
+    if let Some(bus) = tasks.widget_event_receiver {
+        supervisor.spawn("widget_event_receiver", move |shutdown| {
+            bus.clone().run(shutdown)
+        });
+    }
     // 保留期清理:登录日志,以及发件箱、会话这些只增不减的表。
     if let Some(job) = tasks.auth_retention.map(Arc::new) {
         supervisor.spawn("auth_event_retention", move |shutdown| {

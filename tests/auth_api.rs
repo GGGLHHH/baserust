@@ -8,7 +8,7 @@ use axum::body;
 use baserust::app::adapters::RemoteAccountPlatformRoles;
 use baserust::app::{AppAuthService, AppContentService};
 use baserust::features::profile::{InMemoryProfileRepo, ProfileService, StaticAvatarProbe};
-use baserust::features::tenants::{StaticMemberProfiles, TenantAdminService};
+use baserust::features::tenants::{MemberEnrichment, TenantAdminService};
 use baserust::features::users::{StaticProfileDirectory, UserAdminService};
 use baserust::features::widget::{EventBus, MemoryEventBus};
 use baserust::infra::config::Config;
@@ -25,7 +25,7 @@ use axum::http::{Request, StatusCode};
 use axum::response::Response;
 use tower::ServiceExt; // oneshot
 
-use baserust::app::{AppState, Mount, build_router};
+use baserust::app::{AppComponents, AppState, Mount, build_router};
 use baserust::features::auth::{AppTokenSigner, AppTokenVerifier};
 use baserust::features::phone_login::{CodeVerification, DevSmsSender, PhoneCodeService};
 use baserust::features::widget::{InMemoryWidgetRepo, StaticUserDirectory, WidgetService};
@@ -36,7 +36,7 @@ fn test_app() -> Router {
     let signer = Arc::new(AppTokenSigner::new_with_development_key());
     let verifier = Arc::new(AppTokenVerifier::new_with_development_key());
     let bus: Arc<dyn EventBus> = Arc::new(MemoryEventBus::new());
-    let state = AppState {
+    let state = AppState::new(AppComponents {
         widgets: WidgetService::new(
             Arc::new(InMemoryWidgetRepo::new()),
             Arc::new(StaticUserDirectory::new()),
@@ -68,7 +68,7 @@ fn test_app() -> Router {
             Arc::new(InMemoryUserRepo::new()),
             Arc::new(InMemoryRoleRepo::new()),
             Arc::new(InMemorySessionRepo::new()),
-            Arc::new(StaticMemberProfiles::new()),
+            MemberEnrichment::new_empty(),
             None,
         ),
         phone_codes: Arc::new(PhoneCodeService::new(
@@ -91,7 +91,7 @@ fn test_app() -> Router {
         app_system_pool: None,
         content_system_pool: None,
         search_system_pool: None,
-    };
+    });
     build_router(state, &Config::default(), Mount::Both)
 }
 

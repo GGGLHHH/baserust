@@ -32,22 +32,25 @@ Go→Rust 后端**脚手架**:提供可复用的**范式**(不是业务逻辑)�
   - **HTTP DTO 与领域模型分开**:DTO 保持原 Rust 类型名 → OpenAPI schema 名与生成的前端类型不变;领域模型可以自由演进。
   - **可拔插仓储**:service 持 `Arc<dyn Repo>` 端口;内存实现是默认(零 DB 跑测试、也是核心单测的假适配器),PG 实现按 `*_DB_HOST` 启动时二选一。
   - **核心业务 = 一次同步调用 + 一个本地事务**;事件只做请求外副作用(先进程内,需要可靠投递再 outbox + MQ,消费端幂等)。
-- **composition root = `src/app/`**:唯一耦合所有模块处 —— `router.rs`(Mount 枚举 + 中间件栈)、`runtime.rs`(`run`)、`app_state.rs`(`AppState::try_new` 装配 + `connect_for_schema` + 库服务的类型别名 `AppAuthService` / `AppContentService`)、`adapters/`(跨模块适配器)。**业务模块彼此零 import**,胶水只在这。
+- **composition root = `src/app/`**:唯一耦合所有模块处 —— `router.rs`(Mount 枚举 + 中间件栈)、`runtime.rs`(`run`)、`app_state.rs`(`AppState::try_new` 装配 + `connect_for_schema` + 库服务的类型别名 `AppAuthService` / `AppContentService`)、`adapters/`(跨模块适配器)。`AppState` 是 `AppComponents` 的共享句柄,字段加在 `AppComponents`;中间件合成一次 `.layer((外, …, 内))`,别一层调一次 —— 每多一层,axum 就让每个请求把里面剩下的整条链多克隆一遍。**业务模块彼此零 import**,胶水只在这。
 - **多进程拓扑**:开发单体 `Both`(一个进程挂全);生产 app / idm 分进程 + nginx 按 `/api/v1/{public,frontend,admin}/auth/` 与 `/api/v1/admin/platform/`(平台组织管理)两类前缀分流到 idm,其余到 app(`nginx.conf` 与 stack 的 `deploy/nginx.conf` 由 stack 的 `scripts/check-nginx-drift.sh` 对齐)。`Mount` 枚举驱动挂哪些模块 + 连哪个库。
 - **多租户(单机共享实例,组织 = 租户)**:账号全局一份(idm),组织 / 成员关系 / 租户角色也在 idm;token 的 `roles` = 平台角色、`tenant_id` = 当前组织(平台上下文缺省)、`tenant_roles` = 当前组织角色。没有「关闭多租户」开关,单租户项目就是只有默认组织 `DEFAULT_TENANT_ID`(`…0001`)。
   - **租户只从 token 来**:handler 用 `CurrentTenant` 提取器(缺 → 403 `tenant_required`,绝不落默认组织),不收请求里的 `tenant_id`;核心用 `kernel::tenant_id::TenantId`(nil 构造即报错)。跨组织的资源 id → **404**。
-  - **每张业务表**带 `tenant_id` + `CHECK <> nil` + `ENABLE`/`FORCE ROW LEVEL SECURITY` + `tenant_isolation` 策略;PG 仓储每个方法用 `infra::pg::tenant_transaction`(事务级 `set_config('app.tenant_id', …, true)`,**禁会话级 SET**)且 SQL 再写 `tenant_id = $1`。全局表(字典、账号目录、outbox、迁移台账…)登记在 `tests/rls_audit.rs` 的 `GLOBAL_TABLES`;`rls_audit`(`just test-pg`)守「每张表要么隔离、要么在白名单」+ 运行时账号非 owner、无 BYPASSRLS。
+  - **每张业务表**带 `tenant_id` + `CHECK <> nil` + `ENABLE`/`FORCE ROW LEVEL SECURITY` + `tenant_isolation` 策略;PG 仓储每个方法用 `infra::pg::tenant_transaction`(事务级 `set_config('app.tenant_id', …, true)`,**禁会话级 SET**;只读的方法用 `tenant_read_transaction`,查完丢掉、不 commit)且 SQL 再写 `tenant_id = $1`。全局表(字典、账号目录、outbox、迁移台账…)登记在 `tests/rls_audit.rs` 的 `GLOBAL_TABLES`;`rls_audit`(`just test-pg`)守「每张表要么隔离、要么在白名单」+ 运行时账号非 owner、无 BYPASSRLS。
   - **PG 账号三分**(app / content / search):`<schema>_owner` 跑迁移、拥有表;`<schema>` 运行时只有 DML、受 RLS;`<schema>_system` BYPASSRLS,只给后台任务 / 投影器 / 平台级读的单独连接池(`AppState` 的 `*_system_pool`)。建库 `scripts/initdb/10-tenancy-roles.sh`(幂等,老库 `just db-ensure-roles` 在迁移**之前**跑)。idm、ops 不拆。
   - **权限有作用域**:`Permission::scope()` / `RoleName::scope()` 穷尽 match,平台级权限只由平台角色给、租户级只由当前组织角色给(细节 → `authorization` skill)。
   - **角色 5 级**(2026-11-26,2026-12-17 加系统所有者):平台角色 `owner`(系统所有者,最多一个,只由 seed 声明,任何接口都授不出 / 撤不掉 / 注销不了)、`superadmin`(超管,可多个,由所有者任免)、`platform_admin`(平台管理员);组织角色 `admin` / `user`。owner 独占 `ops:read`(监控)/ `platform:superadmins`(任免超管、管持超管 / 所有者角色的账号)(`OWNER_ONLY`);超管另有 `audit:read`(登录日志)/ `platform:roles`(任命平台管理员、管持平台管理员角色的账号)(`SUPERADMIN_ONLY`);平台管理员 = 其余平台级权限。**防接管(分级)**:对持平台角色的账号做账号管理写操作、在组织里改角色 / 移出,按目标最高的平台角色要 `platform:superadmins`(owner / superadmin)或 `platform:roles`(其余,闭集外名字也算)(`Policy::require_platform_role_authority` / `platform_authority_required`,目标角色用未过滤原始名)—— 所以超管之间不能互相管。
   - **系统所有者是隐藏账号**(`kernel::authorization::HIDDEN_PLATFORM_ROLES` / `is_hidden_account`,目前只有 owner):它和 owner 这个角色不出现在任何列表 / 搜索 / 选择器 / 登录日志 / 统计里(账号列表、两个成员列表、search 投影查询、角色目录、登录日志的列表 / 统计 / 实时流;total 跟着对),对任何调用者都一样(包括它自己);后台按 id 动它的接口(账号、资料 / 头像、成员、认证记录)→ **404**,在任何闸和写之前判(`UserAdminService::reject_hidden` / `TenantAdminService::reject_hidden` / `AppState::reject_hidden_account`);按用户名加成员找到它 → `account_not_found`。它照常登录、用 `/me` 类本人接口(`/me` 的 roles 照常带 owner)。新加会列账号 / 按账号出数据的接口也要排除它:search 投影查询传 `exclude_platform_roles`、idm 列表把隐藏角色放进 `roles_none`,其余进程 / 派生模块用 `AppState.hidden_accounts`(`kernel::hidden_accounts::HiddenAccounts`,只给 id;idm 进程直读,分进程的 app 经 `IDM_INTERNAL_URL` 问 idm 的 `/internal/hidden-accounts`,60 秒缓存、失败即关 503;都没有 → 空 + 启动 WARN,见 `app/hidden_accounts.rs`)。
   - **app 进程里按账号 id 写东西的后台接口**(如 `/admin/users/{id}/profile`、`/avatar`:写 app 库,所以不放 idm 的 `/admin/auth` 下)照样用 `AppState::guard_platform_account` / `reject_hidden_account`:目标的平台角色经 `AppState.account_platform_roles`(app 经 `IDM_INTERNAL_URL` 现问 idm 的 `/internal/account-platform-roles/{id}`,不缓存;问不到或没配 → 503,不放行)。别直接用 `state.user_admin` 查:app 进程里它是空的内存占位。
-  - **领域事件带 `tenant_id`**,总线全实例广播,SSE handler 逐帧过滤当前组织;outbox 信封带 `tenant_id`(全局事件为 null)。content 的个人内容(头像)= `ContentScope::Personal`,不属于任何组织。
+  - **领域事件带 `tenant_id`**,外部频道不分组织、全实例广播;每个进程只订阅一份(后台任务收进来、解析一次),进程内按组织分给各条 SSE 连接,SSE handler 照样逐帧判当前组织和可见范围;outbox 信封带 `tenant_id`(全局事件为 null)。content 的个人内容(头像)= `ContentScope::Personal`,不属于任何组织。
+  - **列表的总数读计数表,不现数**:`visible_row_counts`(`migrations/app/0011`)由语句级触发器随写入维护「每个组织在每张表里看得见几行」,和 `count(*)` 一样准、和行数无关。新表在迁移里 `select track_visible_rows('<表>')` 接入,仓储用 `infra::pg::visible_row_count` 读;按别的条件过滤的数照常 `count`、走对应的索引。
   - 新模块的租户清单(TenantId 入参 / tenant_transaction / RLS 迁移 / 跨租户黑盒测试 / rls_audit)→ `adding-a-feature` skill。
 - **跨 schema 隔离**:app / idm 各自 role 的 search_path 物理隔离。**禁跨 schema join**;跨模块只读走 `connect_for_schema(对方)` + 对方 repo;引用用标识(字符串)非 FK。
 - **统一不泄露错误契约**:所有出错(含 panic / timeout)→ `ErrorBody` JSON `{code,error}`,原始细节只进日志。
 - **config 零环境变量静默启动**:全字段有默认,不设任何 env 也能跑(内存模式)。
 - **认证**:httponly cookie + Bearer 兜底;app 进程只 decode JWT(roles 在 claim 里),不查 idm 库。
+  验过的令牌按摘要记在校验器自己的进程内缓存里(`features/auth/adapters/verified_token_cache.rs`),有效期内不重复验签,过期每次重判;
+  以后要是能单独撤销 access token,撤销名单在命中之后查,别写进这份缓存(每个进程各有一份)。
   前台、后台**各一个会话**(`access_token` / `refresh_token` 与 `admin_access_token` / `admin_refresh_token`),同一个浏览器里两边各登各的账号、互不覆盖;
   一个请求用哪一对按 `x-auth-surface` 请求头 → `/api/v1/admin` 路径 → 来源页 Referer 认(`features/auth/adapters/http/auth_surface.rs`),
   读写 cookie 的 handler 收 `AuthSurface` 提取器,别再写死 cookie 名。测试里后台会话用 `TestServer::login_admin` / `admin_browser`(自动带头)。
@@ -59,10 +62,29 @@ Go→Rust 后端**脚手架**:提供可复用的**范式**(不是业务逻辑)�
   - **要自己用 Redis 数据结构**(计数、去重、待落库的数据)的适配器拿 `AppState.redis`:键一律经 `RedisClient::key`,多步操作写成 Lua 脚本;写明 Redis 不可用时怎么办;契约测试内存 / Redis 各跑一遍(`just test-redis`)。
   - 淘汰策略是 `volatile-lru`:**带有效期的键会被淘汰,没设有效期的不会** —— 还没写进数据库的数据不要设有效期,缓存必须设。不支持 Redis Cluster(脚本会同时动几个键)。
 - **后台任务**:都在 `app/runtime.rs` 的 `spawn_background_tasks` 里经 `app::supervisor::Supervisor` 起,不直接 `tokio::spawn`:任务写成「循环到 shutdown 置位为止」(`run(self: Arc<Self>, shutdown)`),panic 或提前返回由看管者记 error、退避重启,不带走整个进程。关停分两步:先停收请求、排空最多 10 秒,再停后台任务、等收尾最多 5 秒(加起来要小于 compose 的 `stop_grace_period`)。
-- **连接池按用途建**(`infra::pg::PoolUsage`):请求路径等连接 5 秒就放弃(→ 503 `unavailable`)、语句时限 35 秒;后台任务 / 运维工具不设语句时限。新的长任务用 system 池或 `connect_for_schema_as(.., PoolUsage::Background)`,别跑在请求路径的池上。
-- **只增不减的表要有保留期**:已发布的 outbox 7 天、失效会话 30 天(`infra::table_retention`,最新一行 outbox 永远留着当 `rebuild_search` 的水位)、登录日志 90 天、ops 各表见下。新加这类表时一起加清理。
+- **连接池按用途建**(`infra::pg::PoolUsage`):请求路径等连接 5 秒就放弃(→ 503 `unavailable`)、语句时限 35 秒;后台任务 / 运维工具不设语句时限。应用的连接一律关 JIT(几万行的聚合,编译比执行还久);search / ops 的池每次按参数值规划
+  (`PlanCache::ByValue`),其余让 Postgres 自己决定。同一个请求**别在同一个池里并行占几条连接**,池满时会成倍地更早 503;不同的池可以并行。新的长任务用 system 池或 `connect_for_schema_as(.., PoolUsage::Background)`,别跑在请求路径的池上。
+- **大表上的列表 / 搜索 / 统计**(账号目录、成员索引、登录日志、监控;百万行也是毫秒级):
+  - **总数和统计读汇总表,不现数**:search 的 `account_index_tally` / `admin_user_index_tally` / `auth_event_hour` / `auth_event_ip_day`,ops 的 `route_day` / `db_op_day` /
+    `log_record_hour`。时间范围两头不满一格的零头仍读原始行(`infra::rollup_range`),结果和直接数逐个相等。汇总由**语句级触发器**维护,哪条写入路径都不会漏;
+    新加汇总照抄 `migrations/search/0010`:函数带 `set search_path from current`、处理 TRUNCATE,迁移里先 `lock table … in share row exclusive mode` 再回填、再挂触发器,
+    收回运行时账号的写权限,再带一个重算的函数(`recount_…`:只导数据的恢复会让汇总翻倍,要靠它算回来)。**一个迁移文件只独占一张表**:一个事务先后锁两张,会和还在跑的旧版本互相等死。
+  - **每种排序、两个方向都有同形状的部分索引**(可空列的 `NULLS LAST` 正反各一个);谓词写字面量,绑成参数就认不出索引。里层只在索引里取这一页的主键,外层再取整行。
+  - **带搜索词、筛选条件的列表,取法交给 `infra::page_gathering::gather`**:随机抽几十个数据页估出占多少(索引用不用、总数怎么数由它定);再按列表顺序**试着取**,看的行数有上限,凑不满一页就先找全。
+    别靠规划器猜,也别凭「常见」就顺着列表走到底:符合条件的可能全挤在另一头(搜「zhang」又按用户名升序排)。新列表实现 `FilteredList` 的三条语句就行。
+  - **子串搜索**:`search_grams` 二字组 GIN 圈候选 + 原来的 ILIKE 复核(结果只由 ILIKE 定)。开了 RLS 的表用不上它(`@>` / ILIKE 不是 leakproof):把要搜的列 `include` 进列表索引,
+    在索引里走一遍本组织。
+  - **深翻页离哪头近从哪头扫**(`infra::offset_window`);「先读总数、再从末尾数」的两条语句必须在同一份快照里(`tenant_read_transaction` / `BEGIN_READ_SNAPSHOT`),否则并发写入时错行。
+  - **守卫**:`tests/random_conformance.rs` 随机条件下内存 ↔ PG 逐行对拍;`tests/read_amplification.rs` 看翻一页读了多少行,写法退回去就红。大数据量复测 → `scripts/bench/README.md`。
+- **中继和投影器有积压时成批处理,平时一条一条来**:
+  - 中继一轮最多 1000 条,满 256 条走 NATS 原子批(一起进流、编号先后不变);服务器不支持、没连上就逐条发,每 128 条标记一次。投递仍是**至少一次**,崩溃或确认丢失时
+    可能重复最多一轮的量,消费端必须幂等。
+  - 投影器一批最多 128 条一个事务,提交后才逐条 ack;整批失败退回逐条,重试、跳过的规则只写在逐条那条路。批量写和逐条写**结果必须一样**(`tests/random_conformance.rs`
+    随机对拍),新事件类型两边一起加;投影和 `rebuild_search` 用一把 advisory lock 轮流写。
+  - 同一个 durable 只该有一个投影器在消费:多实例、滚动升级新旧重叠时,同一账号的前后事件可能分给两个进程,小编号的会被水位守卫丢掉 —— 重叠过就跑一次 `rebuild_search`。
+- **只增不减的表要有保留期**:已发布的 outbox 7 天、失效会话 7 天(`infra::table_retention`,最新一行 outbox 永远留着当 `rebuild_search` 的水位;分批删,一批一个短事务)、登录日志 90 天、ops 各表见下。新加这类表时一起加清理。
 - **密码哈希**经 `infra::bounded_hasher` 限并发(核数),而且只在 `spawn_blocking` 里调。
-- **监控**:后台「系统监控」页(`/api/v1/admin/monitoring` 实时 + `/history` + `/logs`,需 `ops:read`,系统所有者独占)。实时数据在进程内存(`src/infra/monitor/`,15s 一个快照、留 1 小时);每分钟落盘到 **`ops` schema**(`OPS_DB_HOST`;分钟级 15 天 / 小时级 13 个月 / 明细 30 天),WARN 及以上日志 + 5xx + 慢请求经采集层进 `ops.log_record`(15 天、入库前脱敏);前端错误经 `POST /api/v1/public/client-errors`(`app/client_errors.rs`,免登录、进程内限流)直接写同一张表,service = `web`。不配 ops 库 = 内存里最近 24 小时。分进程时 app 经 `IDM_INTERNAL_URL` 汇总 idm 实时数据(`app/monitoring.rs`)。埋点函数在 `src/infra/telemetry.rs`(同时写给外部抓取用的 `/metrics`);`/readyz` 逐项检查依赖(`app/probes.rs`)。不引入外部监控套件。`migrations/ops` 的 0003、0004 是拆走的「批量建站」留下的(运维已是单独的项目 ops-stack),表没人用;**文件别删别改**,跑过它们的库会对不上。新的 ops 迁移从 **0013** 开始,0005–0012 被运维项目用掉了。
+- **监控**:后台「系统监控」页(`/api/v1/admin/monitoring` 实时 + `/history` + `/logs`,需 `ops:read`,系统所有者独占)。实时数据在进程内存(`src/infra/monitor/`,15s 一个快照、留 1 小时);每分钟落盘到 **`ops` schema**(`OPS_DB_HOST`;分钟级 15 天 / 小时级 13 个月 / 明细 30 天),WARN 及以上日志 + 5xx + 慢请求经采集层进 `ops.log_record`(15 天、入库前脱敏);前端错误经 `POST /api/v1/public/client-errors`(`app/client_errors.rs`,免登录、进程内限流)直接写同一张表,service = `web`。不配 ops 库 = 内存里最近 24 小时。分进程时 app 经 `IDM_INTERNAL_URL` 汇总 idm 实时数据(`app/monitoring.rs`)。埋点函数在 `src/infra/telemetry.rs`(同时写给外部抓取用的 `/metrics`);`/readyz` 逐项检查依赖(`app/probes.rs`)。不引入外部监控套件。`migrations/ops` 的 0003、0004 是拆走的「批量建站」留下的(运维已是单独的项目 ops-stack),表没人用;**文件别删别改**,跑过它们的库会对不上。新的 ops 迁移从 **0015** 开始,0005–0012 被运维项目用掉了。
 
 ## API 约定
 

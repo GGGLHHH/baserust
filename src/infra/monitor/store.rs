@@ -412,8 +412,14 @@ pub trait OpsStore: Send + Sync {
     async fn record_minute(&self, record: &MinuteRecord) -> anyhow::Result<()>;
     /// 批量写日志(写入任务攒一批调一次)。
     async fn insert_logs(&self, logs: &[LogEntry]) -> anyhow::Result<()>;
-    /// `[from, to)` 内的汇总行,按时间升序。
-    async fn series(&self, tier: Tier, range: TimeRange) -> anyhow::Result<Vec<SeriesRow>>;
+    /// `[from, to)` 内的汇总,按 `step` 分格(从 `from` 起每格 `step` 长,`SeriesRow::bucket` = 格子起点):同一格里计数相加、
+    /// 读数取大([`PeriodTotals::merge`])。没有数据的格子不出现;按时间升序。
+    async fn series(
+        &self,
+        tier: Tier,
+        range: TimeRange,
+        step: Duration,
+    ) -> anyhow::Result<Vec<SeriesRow>>;
     /// `[from, to)` 内各进程、各接口的合计。
     async fn route_totals(&self, range: TimeRange) -> anyhow::Result<Vec<InstanceRouteTotals>>;
     /// `[from, to)` 内各进程、各数据库操作的合计。
@@ -521,20 +527,26 @@ impl OpsStore for MemoryOpsStore {
         Ok(())
     }
 
-    async fn series(&self, tier: Tier, range: TimeRange) -> anyhow::Result<Vec<SeriesRow>> {
+    async fn series(
+        &self,
+        tier: Tier,
+        range: TimeRange,
+        step: Duration,
+    ) -> anyhow::Result<Vec<SeriesRow>> {
         let TimeRange { from, to } = range;
         let inner = self.lock();
         let mut out: BTreeMap<(OffsetDateTime, String), PeriodTotals> = BTreeMap::new();
-        let in_range = inner
-            .minutes
-            .iter()
-            .filter(|minute| minute.bucket >= from && minute.bucket < to);
-        for minute in in_range {
+        for minute in &inner.minutes {
             let bucket = match tier {
                 Tier::Minute => minute.bucket,
                 Tier::Hour => hour_start(minute.bucket),
             };
-            out.entry((bucket, minute.instance.clone()))
+            if bucket < from || bucket >= to {
+                continue;
+            }
+            let cells = (bucket - from).whole_nanoseconds() / step.whole_nanoseconds().max(1);
+            let cell = from + step * i32::try_from(cells)?;
+            out.entry((cell, minute.instance.clone()))
                 .or_default()
                 .merge(&minute.totals);
         }

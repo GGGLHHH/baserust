@@ -54,7 +54,8 @@ async fn connect_caps_the_disk_used_by_an_existing_stream() {
 
 /// publish 落地可回读:发一条唯一 payload 的事件到 idm 子 subject,用临时 pull consumer 读回,
 /// 断言拿到的正是刚发的这条(payload + Nats-Msg-Id 都对得上)。用唯一 id 而非绝对计数,
-/// 兼容本测试被反复跑(流是持久化的,历史消息会攒着)。
+/// 兼容本测试被反复跑(流是持久化的,历史消息会攒着)。subject 是本测试专用的:`projector_delivery` 并发发真实类型的
+/// 事件,共用 `user.created` 的话「该 subject 最新一条」会被它们抢走(同 `duplicate_event_id_is_deduped`)。
 #[tokio::test]
 async fn publish_lands_and_is_readable_back() {
     let publisher = JetStreamPublisher::try_new(&nats_url())
@@ -66,7 +67,7 @@ async fn publish_lands_and_is_readable_back() {
 
     publisher
         .publish(OutboundEvent {
-            subject: "events.idm.user.created",
+            subject: "events.idm.user.readback-smoke",
             event_id: &event_id,
             payload: payload.as_bytes(),
         })
@@ -89,7 +90,7 @@ async fn publish_lands_and_is_readable_back() {
     let consumer = stream
         .create_consumer(pull::Config {
             deliver_policy: DeliverPolicy::LastPerSubject,
-            filter_subject: "events.idm.user.created".to_owned(),
+            filter_subject: "events.idm.user.readback-smoke".to_owned(),
             ..Default::default()
         })
         .await
@@ -130,7 +131,7 @@ async fn publish_lands_and_is_readable_back() {
 ///
 /// subject 故意用跟 `publish_lands_and_is_readable_back` 不同的
 /// `events.idm.user.dedup-smoke`(仍匹配流的 `events.idm.>` 前缀,落同一个流):cargo test
-/// 默认并发跑各测试函数,若共用 `events.idm.user.created`,这条测试的发布会跟那条测试的
+/// 默认并发跑各测试函数,若共用同一个 subject,这条测试的发布会跟那条测试的
 /// `DeliverPolicy::LastPerSubject` 读回抢"该 subject 最新一条",两个测试互相污染导致偶发失败。
 /// 去重本身只认 stream 内的 `Nats-Msg-Id`,跟 subject 取什么值无关,换个专属 subject 零成本消除竞态。
 #[tokio::test]

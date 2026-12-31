@@ -38,6 +38,11 @@ impl Row {
         self.tenant_id == tenant && self.deleted_at.is_none()
     }
 
+    /// 本租户的存活行,`owner = Some(id)` 时还得是 TA 创建的(列表 / 计数 / 改 / 删的共同口径)。
+    fn visible_to(&self, tenant: TenantId, owner: Option<&str>) -> bool {
+        self.alive_in(tenant) && owner.is_none_or(|owner| self.created_by.as_deref() == Some(owner))
+    }
+
     fn to_widget(&self) -> Widget {
         Widget {
             id: self.id,
@@ -92,9 +97,7 @@ impl WidgetRepo for InMemoryWidgetRepo {
         let mut alive: Vec<Row> = store
             .widgets
             .values()
-            .filter(|r| r.alive_in(tenant))
-            // ownership 过滤:owner=Some 只留自己创建的(created_by == owner);None 不过滤。
-            .filter(|r| owner.is_none_or(|o| r.created_by.as_deref() == Some(o)))
+            .filter(|r| r.visible_to(tenant, owner))
             .cloned()
             .collect();
 
@@ -198,6 +201,12 @@ impl WidgetRepo for InMemoryWidgetRepo {
         }
     }
 
+    async fn count(&self, tenant: TenantId, owner: Option<&str>) -> Result<u64, AppError> {
+        let store = self.store.lock().expect("锁未中毒");
+        let rows = store.widgets.values();
+        Ok(rows.filter(|r| r.visible_to(tenant, owner)).count() as u64)
+    }
+
     async fn get(&self, tenant: TenantId, id: Uuid) -> Result<Widget, AppError> {
         let store = self.store.lock().expect("锁未中毒");
         store
@@ -243,6 +252,7 @@ impl WidgetRepo for InMemoryWidgetRepo {
         &self,
         tenant: TenantId,
         id: Uuid,
+        owner: Option<&str>,
         name: String,
         by: Option<String>,
     ) -> Result<Widget, AppError> {
@@ -252,9 +262,9 @@ impl WidgetRepo for InMemoryWidgetRepo {
             .widgets
             .values()
             .any(|r| r.id != id && r.alive_in(tenant) && r.name == name);
-        // 目标须是本租户的存活行(parity 于 PG 的 WHERE tenant_id=? AND id=? AND deleted_at IS NULL):
-        // 缺 / 已删 / 别的租户的 → NotFound。
-        let Some(row) = store.widgets.get_mut(&id).filter(|r| r.alive_in(tenant)) else {
+        // 目标须够得着(parity 于 PG 写语句的 WHERE):缺 / 已删 / 别的租户的 / 不是 owner 创建的 → NotFound。
+        let target = store.widgets.get_mut(&id);
+        let Some(row) = target.filter(|r| r.visible_to(tenant, owner)) else {
             return Err(AppError::NotFound);
         };
         // NotFound 先于 Conflict,同 PG 顺序。
@@ -271,19 +281,19 @@ impl WidgetRepo for InMemoryWidgetRepo {
         &self,
         tenant: TenantId,
         id: Uuid,
+        owner: Option<&str>,
         by: Option<String>,
-    ) -> Result<(), AppError> {
+    ) -> Result<Widget, AppError> {
         let mut store = self.store.lock().expect("锁未中毒");
-        match store.widgets.get_mut(&id) {
-            Some(row) if row.alive_in(tenant) => {
-                let now = OffsetDateTime::now_utc();
-                row.deleted_at = Some(now);
-                row.updated_by = by;
-                row.updated_at = now;
-                Ok(())
-            }
-            _ => Err(AppError::NotFound),
-        }
+        let target = store.widgets.get_mut(&id);
+        let Some(row) = target.filter(|r| r.visible_to(tenant, owner)) else {
+            return Err(AppError::NotFound);
+        };
+        let now = OffsetDateTime::now_utc();
+        row.deleted_at = Some(now);
+        row.updated_by = by;
+        row.updated_at = now;
+        Ok(row.to_widget())
     }
 
     // ── 父子双表事务范式:一次 lock() 内"先全量校验、再整体落盘"= PG begin..commit 的内存等价。──

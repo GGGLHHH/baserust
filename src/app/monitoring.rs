@@ -434,7 +434,9 @@ pub async fn build_history(
     let to = now;
     let details_from = from.max(now - Retention::DETAIL);
 
-    let rows = store.series(range.tier(), TimeRange { from, to }).await?;
+    let rows = store
+        .series(range.tier(), TimeRange { from, to }, step)
+        .await?;
     let mut per_instance: BTreeMap<String, BTreeMap<i64, PeriodTotals>> = BTreeMap::new();
     for row in rows {
         let bin = (row.bucket.unix_timestamp() - from_seconds).div_euclid(step_seconds);
@@ -445,6 +447,8 @@ pub async fn build_history(
             .or_default()
             .merge(&row.totals);
     }
+    // 两份明细(接口、数据库操作)和上面的汇总都走 ops 的池,一条接一条查,**不要合成 `tokio::join!`**:一个请求同时向一个池要两条
+    // 连接,池满时排队的就多一倍,原来排得到的请求也会等过 5 秒回 503。
     let mut routes: BTreeMap<String, Vec<RouteStats>> = BTreeMap::new();
     for InstanceRouteTotals {
         instance,

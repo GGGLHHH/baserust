@@ -706,3 +706,123 @@ impl UserSearchIndex for FilterLog {
         })
     }
 }
+
+/// 角色来源坏了。
+struct BrokenRoles;
+
+#[async_trait::async_trait]
+impl RoleRepo for BrokenRoles {
+    async fn upsert(&self, _: NewRole<'_>, _: Option<&str>) -> Result<Uuid, idm::IdmError> {
+        unreachable!("读接口用不到")
+    }
+    async fn grant(&self, _: idm::RoleGrant, _: Option<&str>) -> Result<(), idm::IdmError> {
+        unreachable!("读接口用不到")
+    }
+    async fn roles_for_user(&self, _: Uuid) -> Result<Vec<String>, idm::IdmError> {
+        Err(idm::IdmError::Conflict("roles".into()))
+    }
+    async fn roles_for_users(
+        &self,
+        _: &[Uuid],
+    ) -> Result<HashMap<Uuid, Vec<String>>, idm::IdmError> {
+        Err(idm::IdmError::Conflict("roles".into()))
+    }
+    async fn list(&self) -> Result<Vec<idm::Role>, idm::IdmError> {
+        Err(idm::IdmError::Conflict("roles".into()))
+    }
+    async fn set_roles(&self, _: Uuid, _: &[Uuid], _: Option<&str>) -> Result<(), idm::IdmError> {
+        unreachable!("读接口用不到")
+    }
+}
+
+/// 资料来源坏了。
+struct BrokenProfiles;
+
+#[async_trait::async_trait]
+impl ProfileDirectory for BrokenProfiles {
+    async fn batch(&self, _: &[Uuid]) -> Result<HashMap<Uuid, ProfileBrief>, AppError> {
+        Err(AppError::Conflict("profiles".into()))
+    }
+}
+
+/// 按 id 读账号,几处同时出问题时报哪一个:账号不存在(404)→ 角色读不到 → 隐藏账号(404)→ 资料读不到。
+#[tokio::test]
+async fn single_account_errors_surface_in_a_fixed_order() {
+    let users = Arc::new(InMemoryUserRepo::new());
+    let memory_roles = Arc::new(InMemoryRoleRepo::new_shared_with(&users));
+    let owner_role = memory_roles
+        .upsert(platform_role("owner", "Owner"), None)
+        .await
+        .unwrap();
+    let account = async |name: &str, roles: &[Uuid]| {
+        let fields = NewUser {
+            username: name,
+            email: None,
+            password_hash: "hash",
+            quick_signup: false,
+        };
+        users
+            .create_with_roles(fields, roles, None)
+            .await
+            .unwrap()
+            .id
+    };
+    let alice = account("alice", &[]).await;
+    let boss = account("boss", &[owner_role]).await;
+    let ghost = Uuid::now_v7();
+    let service = |roles_ok: bool, profiles_ok: bool| {
+        let roles: Arc<dyn RoleRepo> = if roles_ok {
+            memory_roles.clone()
+        } else {
+            Arc::new(BrokenRoles)
+        };
+        let profiles: Arc<dyn ProfileDirectory> = if profiles_ok {
+            Arc::new(StaticProfileDirectory::new())
+        } else {
+            Arc::new(BrokenProfiles)
+        };
+        UserAdminService::new(
+            users.clone(),
+            roles,
+            Arc::new(InMemorySessionRepo::new()),
+            Arc::new(FakeHasher),
+            profiles,
+            None,
+        )
+    };
+    let outcome = async |service: UserAdminService, id: Uuid| match service.get(id).await {
+        Ok(view) => view.username,
+        Err(AppError::NotFound) => "404".to_owned(),
+        Err(AppError::Conflict(source)) => source,
+        Err(other) => panic!("没料到的错误: {other:?}"),
+    };
+    for (roles_ok, profiles_ok, id, expected) in [
+        (true, true, alice, "alice"),
+        (true, false, alice, "profiles"),
+        (false, true, alice, "roles"),
+        (false, false, alice, "roles"),
+        (true, false, boss, "404"),
+        (false, false, boss, "roles"),
+        (true, false, ghost, "404"),
+        (false, false, ghost, "404"),
+    ] {
+        assert_eq!(
+            outcome(service(roles_ok, profiles_ok), id).await,
+            expected,
+            "角色{roles_ok} 资料{profiles_ok} {id}"
+        );
+    }
+    // 闸用的原始角色名:账号不存在先于角色读不到;不隐藏系统所有者
+    let healthy = service(true, true);
+    assert_eq!(healthy.raw_role_names(boss).await.unwrap(), ["owner"]);
+    assert!(healthy.raw_role_names(alice).await.unwrap().is_empty());
+    let broken = service(false, true);
+    assert!(matches!(
+        broken.raw_role_names(ghost).await,
+        Err(AppError::NotFound)
+    ));
+    assert!(matches!(
+        broken.raw_role_names(alice).await,
+        Err(AppError::Conflict(_))
+    ));
+}

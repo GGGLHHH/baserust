@@ -1,15 +1,19 @@
 //! conformance 测试的 PG 侧辅助:在 #[sqlx::test] 给的干净临时库里复刻 prod 的建库。
 //! (放 tests/support/ 子目录 → 不是独立 test target,由各 conformance `#[path]` 引入。)
-//! idm 的 conformance + bootstrap 已随 idm 抽成独立库迁出(在 rust-idm 仓库的 `tests/`),此处只剩 app 侧。
+//! idm 的 conformance + bootstrap 已随 idm 抽成独立库迁出(在 rust-idm 仓库的 `tests/`),此处是 app 侧的,外加一个给 idm 表
+//! 用的临时 schema([`IdmSchema`])。
 //!
 //! 账号拆分(spec §4.4)之后的形状:`#[sqlx::test]` 用 `DATABASE_URL` = **app_owner** 建临时库、跑迁移
 //! ([`bootstrap_app_schema`]);仓储用**运行时账号**(`APP_DB_USER`,非 owner、NOBYPASSRLS、只有 DML)
 //! 连同一个临时库([`runtime_pool`])—— 和生产一样,RLS 对它真的生效。
 
 use sqlx::migrate::Migrator;
-use sqlx::postgres::PgPoolOptions;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{AssertSqlSafe, Executor, PgPool};
 use std::env;
+use std::time::Duration;
+use tokio::time::sleep;
+use uuid::Uuid;
 
 /// 编译期内嵌 migrations/app(相对 CARGO_MANIFEST_DIR)。唯一迁移真源,不复制 SQL。
 static APP_MIGRATOR: Migrator = sqlx::migrate!("migrations/app");
@@ -70,4 +74,87 @@ pub async fn runtime_pool(owner: &PgPool) -> anyhow::Result<PgPool> {
         "运行时账号 {user} 不该拥有表 / 绕过 RLS(owner={is_owner} bypass={bypass})"
     );
     Ok(runtime_pool)
+}
+
+/// 测试库里一个跑过 idm 迁移的临时 schema,连接池的 search_path 指着它。给要真 PG 的 idm、又会动到全表的测试用:
+/// 各建各的,和共享的 idm schema 互不影响。用完调 [`Self::drop`] 整个删掉。
+pub struct IdmSchema {
+    name: String,
+    pub pool: PgPool,
+}
+
+impl IdmSchema {
+    /// 用 idm 账号(`IDM_DATABASE_URL`)建,schema 名是 `prefix` 加随机后缀。
+    pub async fn create(prefix: &str) -> Self {
+        let url = env_or(
+            "IDM_DATABASE_URL",
+            "postgres://idm:pwd@localhost:5821/baserust?sslmode=disable",
+        );
+        let name = format!("{prefix}_{}", Uuid::now_v7().simple());
+        let options: PgConnectOptions = url.parse().expect("IDM_DATABASE_URL");
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .connect_with(options.options([("search_path", name.as_str())]))
+            .await
+            .expect("连 idm 账号(先 just up + just migrate)");
+        sqlx::query(AssertSqlSafe(format!("create schema {name}")))
+            .execute(&pool)
+            .await
+            .expect("建测试 schema(要 just pg-test-grant 授的 CREATE)");
+        sqlx::migrate!("migrations/idm")
+            .run(&pool)
+            .await
+            .expect("在测试 schema 里跑 idm 迁移");
+        Self { name, pool }
+    }
+
+    pub async fn drop(self) {
+        sqlx::query(AssertSqlSafe(format!("drop schema {} cascade", self.name)))
+            .execute(&self.pool)
+            .await
+            .expect("删测试 schema");
+        self.pool.close().await;
+    }
+}
+
+/// 临时库里建一个 schema、跑它的迁移,返回以 owner 身份、search_path 落在这个 schema 的池。
+pub async fn migrated_schema(database: &PgPool, schema: &str, migrations: &Migrator) -> PgPool {
+    database
+        .execute(AssertSqlSafe(format!("create schema {schema}")))
+        .await
+        .unwrap();
+    let options = database
+        .connect_options()
+        .as_ref()
+        .clone()
+        .options([("search_path", schema)]);
+    let owner = PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(options)
+        .await
+        .unwrap();
+    migrations.run(&owner).await.unwrap();
+    owner
+}
+
+/// 收集统计、标好「整页可见」(只在索引里走的前提)。别的测试同时在建库、自动 vacuum 也在跑时,一遍不一定标得全,标全为止。
+pub async fn vacuum(owner: &PgPool, table: &str) {
+    for _ in 0..50 {
+        owner
+            .execute(AssertSqlSafe(format!("vacuum analyze {table}")))
+            .await
+            .unwrap();
+        let ready: bool = sqlx::query_scalar(
+            "select relallvisible >= relpages from pg_class where oid = $1::regclass",
+        )
+        .bind(table)
+        .fetch_one(owner)
+        .await
+        .unwrap();
+        if ready {
+            return;
+        }
+        sleep(Duration::from_millis(200)).await;
+    }
+    panic!("{table} 一直有页没标成整页可见");
 }

@@ -1,12 +1,13 @@
-//! Postgres 适配器共用的小件:连接池的建法([`connect_pool`])、核心类型 → sea-query 的映射、租户事务。只给组合根
+//! Postgres 适配器共用的小件:连接池的建法([`connect_pool`])、核心类型 → sea-query 的映射、租户事务、看得见的行数。只给组合根
 //! 和各模块 `adapters/pg_<m>_repo.rs` 这类适配器用,核心(`kernel` / 各模块的 model/service/端口)不碰 sea-query / sqlx。
 
+use std::ops::{Deref, DerefMut};
 use std::str::FromStr;
 use std::time::Duration;
 
 use sea_query::Order;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use sqlx::{AssertSqlSafe, Connection, PgPool, Postgres, Transaction};
+use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool, Postgres, Transaction};
 
 use crate::kernel::sort_order::SortOrder;
 use crate::kernel::tenant_id::TenantId;
@@ -17,7 +18,7 @@ pub enum PoolUsage {
     /// 请求路径(各 schema 的运行时账号):池满了等几秒就放弃,语句有时限。
     Request,
     /// 后台任务与运维工具(投影器、保留期清理、监控落盘、rebuild_search、seed):不设语句时限 —— 它们的批量
-    /// 语句本来就可能跑得久;取连接沿用 sqlx 默认的 30 秒(拿不到就下一轮再来,不急着报错)。
+    /// 语句本来就可能跑得久,只限等锁的时间;取连接沿用 sqlx 默认的 30 秒(拿不到就下一轮再来,不急着报错)。
     Background,
 }
 
@@ -29,10 +30,25 @@ pub struct PoolTuning {
     pub acquire_timeout: Duration,
     /// 单条语句的时限(连接级 `statement_timeout`);`None` = 不限。
     pub statement_timeout: Option<Duration>,
+    /// 等别人的锁最多等多久(连接级 `lock_timeout`,行锁、表锁、advisory lock 都算);`None` = 不单独限。
+    pub lock_timeout: Option<Duration>,
     /// 空闲超过这么久的连接,取出来用之前先 ping 一下(见 [`connect_pool`])。
     pub ping_idle_after: Duration,
     /// 池里常驻的最少连接数。
     pub min_connections: u32,
+    /// 预编译语句的执行计划怎么定。
+    pub plan_cache: PlanCache,
+}
+
+/// 预编译语句的执行计划怎么定(连接级 `plan_cache_mode`)。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlanCache {
+    /// Postgres 自己决定:同一条语句跑过 5 次之后,可能换成不看参数值的通用计划,省下每次规划的零点几毫秒。
+    /// 按主键、按索引等值查的语句(多数接口)用它。
+    Auto,
+    /// 每次都按参数值规划。条件里有数组重叠、子串、时间范围的列表和统计用它:一个角色是三个人有还是人人都有、一段时间是一天还是
+    /// 九十天,该走的索引完全不同,通用计划只能瞎猜 —— 实测同一条语句头几次 0.2 ms,换成通用计划之后 67 ms。
+    ByValue,
 }
 
 impl PoolTuning {
@@ -45,6 +61,10 @@ impl PoolTuning {
     /// 让 408 总是先到,语句被取消的错误不会抢在前面变成 500。
     pub const REQUEST_STATEMENT_TIMEOUT: Duration = Duration::from_secs(35);
 
+    /// 后台任务等锁最多等多久。正常的锁几十毫秒就放;等这么久,是拿着锁的那个挂住了(进程被挂起、连接半断)。不设的话后台任务会
+    /// 一直停在那条语句上,日志里一行都没有;报了错,任务自己记 WARN、过一会儿重试。
+    pub const BACKGROUND_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
+
     /// 连接空闲多久之后再用要先 ping。取 1 秒:忙的时候每条连接几十毫秒就被复用一次,全都免检;而数据库重启、
     /// 网络把空闲连接掐掉这些事不可能在 1 秒内发生完,所以重启后池里的死连接都会被检出来换掉,不会把错误抛给请求。
     pub const PING_IDLE_AFTER: Duration = Duration::from_secs(1);
@@ -56,15 +76,19 @@ impl PoolTuning {
             PoolUsage::Request => Self {
                 acquire_timeout: Self::REQUEST_ACQUIRE_TIMEOUT,
                 statement_timeout: Some(Self::REQUEST_STATEMENT_TIMEOUT),
+                lock_timeout: None, // 语句时限已经包住
                 ping_idle_after: Self::PING_IDLE_AFTER,
                 // 留一条不回收:sqlx 默认空闲 10 分钟就关连接,之后的第一个请求要现建连接(握手 + 认证)。
                 min_connections: 1,
+                plan_cache: PlanCache::Auto,
             },
             PoolUsage::Background => Self {
                 acquire_timeout: Duration::from_secs(30),
                 statement_timeout: None,
+                lock_timeout: Some(Self::BACKGROUND_LOCK_TIMEOUT),
                 ping_idle_after: Self::PING_IDLE_AFTER,
                 min_connections: 0,
+                plan_cache: PlanCache::Auto,
             },
         }
     }
@@ -77,16 +101,33 @@ impl PoolTuning {
 /// [`PoolTuning::ping_idle_after`] 的连接 ping —— 实测(`examples/loadgen.rs`,PG 模式,并发 32)列表读的吞吐在小表上高约 20%、几万行的表上高约 7%,
 /// 死连接照样在交给调用方之前被换掉。
 ///
-/// 语句时限经连接的启动参数 `options=-c statement_timeout=…` 设在会话上:只管语句执行,`LISTEN` 之后等通知的连接
-/// (`PgEventBus` 的订阅)不算在跑语句,不受影响。
+/// 语句时限、等锁时限经连接的启动参数 `options=-c statement_timeout=…` 设在会话上:只管语句执行,`LISTEN` 之后等通知的连接
+/// (widget 事件总线的后台任务)不算在跑语句,不受影响。
 pub async fn connect_pool(
     url: &str,
     max_connections: u32,
     tuning: PoolTuning,
 ) -> Result<PgPool, sqlx::Error> {
-    let mut options = PgConnectOptions::from_str(url)?;
+    connect_pool_with(PgConnectOptions::from_str(url)?, max_connections, tuning).await
+}
+
+/// 同 [`connect_pool`],连接参数已经是解析好的(测试要另设 search_path 时用)。
+pub async fn connect_pool_with(
+    options: PgConnectOptions,
+    max_connections: u32,
+    tuning: PoolTuning,
+) -> Result<PgPool, sqlx::Error> {
+    // 关掉 JIT:它要先编译再执行,只有跑几秒以上的分析查询才划算。这里最重的是后台统计,几万行的聚合编译要花几百毫秒、
+    // 执行只要几毫秒(监控历史 7 天:384 ms → 8 ms)。
+    let mut options = options.options([("jit", "off")]);
+    if tuning.plan_cache == PlanCache::ByValue {
+        options = options.options([("plan_cache_mode", "force_custom_plan")]);
+    }
     if let Some(limit) = tuning.statement_timeout {
         options = options.options([("statement_timeout", format!("{}ms", limit.as_millis()))]);
+    }
+    if let Some(limit) = tuning.lock_timeout {
+        options = options.options([("lock_timeout", format!("{}ms", limit.as_millis()))]);
     }
     let ping_idle_after = tuning.ping_idle_after;
     PgPoolOptions::new()
@@ -127,9 +168,14 @@ pub fn is_pool_timeout(error: &anyhow::Error) -> bool {
     })
 }
 
+/// 取出每一行的同一个字段,作为批量写入的一列(参数是「一列一个数组」,SQL 里用 `unnest` 拼回行)。
+pub fn column<'rows, R, T>(rows: &'rows [R], field: impl FnMut(&'rows R) -> T) -> Vec<T> {
+    rows.iter().map(field).collect()
+}
+
 /// 开一个**带租户上下文**的事务:`begin` 和 `set_config('app.tenant_id', <tenant>, true)` 作为同一条语句发出。
 ///
-/// 读写租户数据的 PG 仓储方法一律经它开事务(读方法也一样),再在业务 SQL 里**同时**写
+/// 写租户数据的 PG 仓储方法一律经它开事务(只读的方法用 [`tenant_read_transaction`]),再在业务 SQL 里**同时**写
 /// `where tenant_id = $1`(走索引;RLS 是第二道防线)。第三个参数 `true` = 事务级:
 /// commit / rollback 后连接上不留租户,连接还回池里不会串到下一个请求(以后加 PgBouncer 也安全)。
 /// **禁止**会话级 `SET app.tenant_id`。
@@ -151,6 +197,12 @@ pub async fn tenant_transaction(
     pool.begin_with(AssertSqlSafe(begin)).await
 }
 
+/// 计数 / LIMIT / OFFSET → PG bigint(超出范围饱和到 `i64::MAX`)。
+#[must_use]
+pub fn saturating_i64(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
 /// 核心排序方向 → sea-query 排序方向。
 #[must_use]
 pub fn order(sort_order: SortOrder) -> Order {
@@ -158,6 +210,77 @@ pub fn order(sort_order: SortOrder) -> Order {
         SortOrder::Asc => Order::Asc,
         SortOrder::Desc => Order::Desc,
     }
+}
+
+/// [`tenant_read_transaction`] 开的只读事务。`&mut *transaction` 就是连接;没有 commit,用完丢掉。
+#[derive(Debug)]
+pub struct ReadTransaction(Transaction<'static, Postgres>);
+
+impl Deref for ReadTransaction {
+    type Target = PgConnection;
+
+    fn deref(&self) -> &PgConnection {
+        &self.0
+    }
+}
+
+impl DerefMut for ReadTransaction {
+    fn deref_mut(&mut self) -> &mut PgConnection {
+        &mut self.0
+    }
+}
+
+/// 开一个**只读**的租户事务。租户上下文同 [`tenant_transaction`];查完让它离开作用域就行,不 commit(类型上就没有):
+///
+/// ```text
+/// let mut transaction = pg::tenant_read_transaction(&self.pool, tenant).await?;
+/// let row = query.fetch_optional(&mut *transaction).await?;
+/// // 到这里就完了
+/// ```
+///
+/// - **少等一次往返**。COMMIT 要等数据库回话,而只读事务没有东西要提交。丢掉时 sqlx 只把 `ROLLBACK` 放进发送缓冲;连接
+///   归还连接池时本来就要 ping 一次、等到应答才放回去,`ROLLBACK` 搭这一趟车。请求不等它,而连接被下一个人借走时,
+///   事务一定已经结束、`app.tenant_id` 已经清掉 —— 查到一半被取消的也一样(`tests/rls_audit.rs` 有测试)。
+/// - **同一份快照**(repeatable read)。事务里的几条语句看到的是同一时刻的数据:先读总数、再按总数从末尾倒着翻,中间别人
+///   写入也不会错位。只读的事务不会因为并发写而失败,序列化冲突只发生在写的时候。
+/// - **写不进去**(read only)。误写当场报错,而不是悄悄跟着回滚掉。
+///
+/// 看监控的人要知道:`pg_stat_database.xact_rollback` 会跟着读请求涨,它不再是出错的信号。
+pub async fn tenant_read_transaction(
+    pool: &PgPool,
+    tenant: TenantId,
+) -> Result<ReadTransaction, sqlx::Error> {
+    let begin = format!(
+        "begin isolation level repeatable read read only; \
+         select set_config('app.tenant_id', '{}', true)",
+        tenant.as_uuid()
+    );
+    let transaction = pool.begin_with(AssertSqlSafe(begin)).await?;
+    Ok(ReadTransaction(transaction))
+}
+
+/// 只读、同一份快照([`tenant_read_transaction`] 的后两条),给不分租户的全局表用。
+pub const BEGIN_READ_SNAPSHOT: &str = "begin isolation level repeatable read read only";
+
+/// 本租户在 `table` 里看得见(没软删)的行数。读触发器维护的计数表(`migrations/app/0011`),和现数一遍的 `count(*)`
+/// 一样准,代价和行数无关。跑在调用方的租户事务上,`connection` 的 search_path 要是那张表所在的 schema。
+///
+/// 表要先在迁移里 `select track_visible_rows('<table>')`;没接入的表这里恒为 0。计数被人手工改坏、加起来成了负的,也当 0:
+/// 直接转成无符号数会变成一个天文数字,页数跟着错得离谱(修的办法是重新接入一次,见那个迁移)。
+pub async fn visible_row_count(
+    connection: &mut PgConnection,
+    tenant: TenantId,
+    table: &str,
+) -> Result<u64, sqlx::Error> {
+    let count: i64 = sqlx::query_scalar(
+        "select coalesce(sum(row_count), 0)::bigint from visible_row_counts \
+          where tenant_id = $1 and table_name = $2",
+    )
+    .bind(tenant.as_uuid())
+    .bind(table)
+    .fetch_one(connection)
+    .await?;
+    Ok(u64::try_from(count).unwrap_or(0))
 }
 
 #[cfg(test)]
@@ -177,6 +300,7 @@ mod tests {
             background.statement_timeout, None,
             "后台的批量语句不能被时限误杀"
         );
+        assert_eq!(background.lock_timeout, Some(Duration::from_secs(30)));
         assert_eq!(background.acquire_timeout, Duration::from_secs(30));
     }
 

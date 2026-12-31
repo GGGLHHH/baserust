@@ -1,0 +1,11 @@
+drop index auth_event_identifier_idx;
+drop index auth_event_failure_id_idx;
+drop index auth_event_type_id_idx;
+drop trigger auth_event_rollup_truncate on auth_event;
+drop trigger auth_event_rollup_delete on auth_event;
+drop trigger auth_event_rollup_update on auth_event;
+drop trigger auth_event_rollup_insert on auth_event;
+drop function recount_auth_events();
+drop function auth_event_rollup_change();
+drop table auth_event_ip_day;
+drop table auth_event_hour;

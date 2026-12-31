@@ -1,0 +1,15 @@
+drop trigger db_op_day_truncate on db_op_hour;
+drop trigger db_op_day_delete on db_op_hour;
+drop trigger db_op_day_update on db_op_hour;
+drop trigger db_op_day_insert on db_op_hour;
+drop trigger route_day_truncate on route_hour;
+drop trigger route_day_delete on route_hour;
+drop trigger route_day_update on route_hour;
+drop trigger route_day_insert on route_hour;
+drop function recount_day_rollups();
+drop function db_op_day_change();
+drop function route_day_change();
+drop table db_op_day;
+drop table route_day;
+drop aggregate sum_buckets(bigint[]);
+drop function subtract_buckets(bigint[], bigint[]);

@@ -59,9 +59,9 @@ pg-test-grant:
 test-pg: pg-test-grant
     DATABASE_URL="{{app_owner_db_url}}" APP_DATABASE_URL="{{app_db_url}}" APP_OWNER_DATABASE_URL="{{app_owner_db_url}}" CONTENT_OWNER_DATABASE_URL="{{content_owner_db_url}}" SEARCH_DATABASE_URL="{{search_db_url}}" SEARCH_SYSTEM_DATABASE_URL="{{search_system_db_url}}" SEARCH_OWNER_DATABASE_URL="{{search_owner_db_url}}" OPS_DATABASE_URL="{{ops_db_url}}" IDM_DATABASE_URL="{{idm_db_url}}" cargo test --features pg-conformance --test conformance -- --nocapture
 
-# NATS conformance(事件总线契约打真 NATS;先 `just up` 起 nats)+ JetStream 发布端冒烟
+# NATS conformance(事件总线契约打真 NATS;先 `just up` 起 nats)+ JetStream 发布端冒烟 + 中继 / 投影器的投递语义
 test-nats:
-    NATS_URL="nats://localhost:{{env_var_or_default('NATS_PORT','2224')}}" cargo test --features nats-conformance --test conformance -- --nocapture event_bus_conformance:: jetstream_smoke::
+    NATS_URL="nats://localhost:{{env_var_or_default('NATS_PORT','2224')}}" cargo test --features nats-conformance --test conformance -- --nocapture event_bus_conformance:: jetstream_smoke:: projector_delivery:: relay_delivery::
 
 # Redis conformance(短信验证码契约、缓存存储、按 IP 限流、断线恢复,打真 Redis;先 `just up` 起 redis)。
 # 每次用随机的键前缀,不动已有的数据。
@@ -71,6 +71,14 @@ test-redis:
 # minio / S3 对象存储后端冒烟(S3ObjectStore 打真 minio;先 `just up` 起 minio 并建好桶)
 test-s3:
     S3_ENDPOINT="{{env_var_or_default('S3_ENDPOINT', 'http://localhost:' + env_var_or_default('MINIO_PORT', '9862'))}}" cargo test --features s3-conformance --test conformance -- --nocapture s3_object_store_smoke::
+
+# 往**专用的空库**里灌百万级的压测数据(用法和前置步骤见 scripts/bench/README.md)。库名必给:不许默认灌进开发库。
+bench-seed db users="1000000" events="3000000" logs="500000":
+    psql "postgres://{{env_var_or_default('POSTGRES_USER','baserust')}}:{{env_var_or_default('POSTGRES_PASSWORD','baserust')}}@{{pg_host}}:{{pg_port}}/{{db}}" -v users={{users}} -v events={{events}} -v logs={{logs}} -f scripts/bench/seed.sql
+
+# 后台各列表 / 搜索 / 统计在大数据量下的耗时,一行一个接口:just bench [服务地址] [并发] [每项秒数] [名字正则]
+bench *args:
+    bash scripts/bench/run.sh {{args}}
 
 # 黑盒 HTTP 验收(tests/http_*.rs):真实端口 + reqwest,测试体不认识 web 框架。也包含在 `just test` 里;单独跑用这个。
 test-http:

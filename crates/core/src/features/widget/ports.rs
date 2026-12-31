@@ -6,6 +6,7 @@
 //! 端口归**消费方**:widget 只声明"我要什么",窄接口、typed 到自己的领域类型,不做通用总线。
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use uuid::Uuid;
@@ -24,8 +25,8 @@ use crate::kernel::tenant_id::TenantId;
 /// 读写都只落在这个租户里:别的租户的行一律当不存在(按 id 取 / 改 / 删 → `NotFound`,列表 / 计数不含,
 /// cursor 锚点 → `BadRequest`),名字唯一也只在租户内。
 /// - 内存实现没有 RLS,**这个参数是唯一防线**,每条路径都按它过滤;
-/// - PG 实现每个方法自己开 `infra::pg::tenant_transaction`(事务级 `app.tenant_id`,RLS 兜底)并在 SQL 里**同时**写
-///   `tenant_id = $1`(走 `(tenant_id, …)` 索引)。
+/// - PG 实现每个方法自己开 `infra::pg::tenant_transaction`(读方法用 `tenant_read_transaction`;事务级 `app.tenant_id`,
+///   RLS 兜底)并在 SQL 里**同时**写 `tenant_id = $1`(走 `(tenant_id, …)` 索引)。
 #[async_trait]
 pub trait WidgetRepo: Send + Sync {
     /// 列表分页(offset 跳页 / cursor keyset 双模式,由 `PageParams` 选)。只返回存活行。
@@ -42,6 +43,9 @@ pub trait WidgetRepo: Send + Sync {
         sort_by: WidgetSortField,
         order: SortOrder,
     ) -> Result<Page<Widget>, AppError>;
+    /// 看得见几行:和 `list` 的 total 同一口径(本租户存活行;`owner = Some(id)` → 只数 TA 创建的)。
+    /// 数全租户的代价和行数无关(PG 读触发器维护的计数表),只数一个人的走索引、随 TA 的行数。
+    async fn count(&self, tenant: TenantId, owner: Option<&str>) -> Result<u64, AppError>;
     /// 按 id 取存活行;不存在/已软删 → NotFound。
     async fn get(&self, tenant: TenantId, id: Uuid) -> Result<Widget, AppError>;
     /// 创建;created_by/updated_by 都填 `by`,created_at/updated_at 由 DB default。
@@ -51,7 +55,10 @@ pub trait WidgetRepo: Send + Sync {
         name: String,
         by: Option<String>,
     ) -> Result<Widget, AppError>;
-    /// 改名(**全量替换**语义,配 PUT)。updated_by 填 `by`,updated_at 由触发器自动盖。已软删 → NotFound。
+    /// 改名(**全量替换**语义,配 PUT)。updated_by 填 `by`,updated_at 由触发器自动盖。
+    /// 够不着的行 → NotFound:不存在、已软删、别的租户的,以及 `owner = Some(id)` 时不是 TA 创建的(写侧数据所有权,
+    /// 和 `list` 的 `owner` 同一口径)。**NotFound 先于 Conflict**:够不着的行,不管新名字撞没撞都是 NotFound。
+    /// 归属和写在一条语句里判,调用方不必先读一遍;判和写之间也没有空隙。
     /// **不防丢失更新**:两个并发全量写,后写静默覆盖先写。要并发安全 —— 加 `version` 列 +
     /// `WHERE id=? AND version=?`,命中 0 行即 `Conflict`(409),让客户端带最新版本重试。
     /// 脚手架按 YAGNI 不实现,留此提示:照抄全量 PUT 时别忘了这是它的经典脚枪。
@@ -59,16 +66,19 @@ pub trait WidgetRepo: Send + Sync {
         &self,
         tenant: TenantId,
         id: Uuid,
+        owner: Option<&str>,
         name: String,
         by: Option<String>,
     ) -> Result<Widget, AppError>;
-    /// 软删除(盖 deleted_at,非物理 DELETE);幂等(已删再删 → NotFound)。
+    /// 软删除(盖 deleted_at,非物理 DELETE),返回被删的那一行:删后读不到了,事件要的 `created_by` 只能从这里拿。
+    /// 够不着的行 → NotFound,口径同 `update`;幂等(已删再删 → NotFound)。
     async fn soft_delete(
         &self,
         tenant: TenantId,
         id: Uuid,
+        owner: Option<&str>,
         by: Option<String>,
-    ) -> Result<(), AppError>;
+    ) -> Result<Widget, AppError>;
 
     /// **父子双表事务范式**:一个原子单元里建 1 个 widget(父)+ N 个 tag(子)。
     /// **全有或全无** —— 任一 label 撞 `(widget_id, label)` 唯一(批内重复)→ 整笔回滚,widget 也不落库。
@@ -106,17 +116,20 @@ pub trait UserDirectory: Send + Sync {
 /// 契约(各实现一致,`event_bus_conformance` 一份契约全实现跑):
 /// - **fire-and-forget**:publish 失败只落日志,绝不让写操作失败;
 /// - **best-effort、无回放**:订阅只收订阅之后的事件,断线丢事件(要回放 = 事件表 + 游标,另一个范式);
-/// - 慢消费者掉队(Lagged)跳过继续,不断流。
+/// - **按租户分发**:订阅时说好要哪个租户的,别的租户的事件不会送来、也不会唤醒订阅者。这是省事,不是授权 —— 能不能看
+///   仍由 SSE handler 逐帧判;
+/// - 慢消费者掉队:跳过最旧的继续,不断流。每条订阅各攒各的没读的事件,有人读得慢不影响别人。
 #[async_trait]
 pub trait EventBus: Send + Sync {
     /// fire-and-forget:失败只落日志(warn),**绝不让写操作失败**。
     async fn publish(&self, event: WidgetEvent);
-    /// 新订阅,从订阅时刻起收事件(无回放)。
-    async fn subscribe(&self) -> Result<Box<dyn EventSubscription>, AppError>;
+    /// 新订阅 `tenant` 的事件,从订阅时刻起收(无回放)。
+    async fn subscribe(&self, tenant: TenantId) -> Result<Box<dyn EventSubscription>, AppError>;
 }
 
 /// 一条订阅。`None` = 总线关闭(SSE 流随之正常结束,浏览器 EventSource 自动重连)。
 #[async_trait]
 pub trait EventSubscription: Send {
-    async fn recv(&mut self) -> Option<WidgetEvent>;
+    /// 下一条事件。同一个进程里的订阅者拿到的是同一份(`Arc`),不各拷一遍。
+    async fn recv(&mut self) -> Option<Arc<WidgetEvent>>;
 }

@@ -25,6 +25,8 @@ use std::slice;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
+use crate::index_events::{Random, World};
+
 /// 成员事件的加入时间(整秒:PG `timestamptz` 只到微秒,内存与 PG 两边存下来的值才一致)。
 fn joined_at() -> OffsetDateTime {
     OffsetDateTime::from_unix_timestamp(1_767_225_600).expect("有效时间戳")
@@ -1603,6 +1605,92 @@ async fn accounts_sort_by_updated_at(repo: &dyn SearchIndexRepo, reader: &dyn Se
     ));
 }
 
+/// 要找的人排在列表很后面(前面有一千多个不相干的),后面还跟着没有更新时间的:翻页要先给有时间的。PG 不带总数时先只看最前面
+/// 一千行,那里凑不满一页,不等于有时间的已经取完了。
+async fn matches_far_down_the_list_come_before_nulls(
+    repo: &dyn SearchIndexRepo,
+    reader: &dyn SearchIndexRepo,
+) {
+    const IN_FRONT: i64 = 1_100;
+    let tag = Uuid::now_v7().simple().to_string();
+    let base = OffsetDateTime::from_unix_timestamp(1_767_225_600).expect("有效时间戳");
+    let account = |username: String, updated_at: Option<OffsetDateTime>| AccountIndexRow {
+        user_id: Uuid::now_v7(),
+        username: Some(username),
+        email: None,
+        email_verified: false,
+        display_name: None,
+        roles: Vec::new(),
+        created_at: Some(base),
+        account_updated_at: updated_at,
+        deleted: false,
+        idm_sequence: Some(1),
+        profile_sequence: None,
+    };
+    let wanted: Vec<AccountIndexRow> = (0..25)
+        .map(|number| {
+            let updated_at = (number < 5).then(|| base + Duration::hours(number));
+            account(format!("far-{number}-{tag}"), updated_at)
+        })
+        .collect();
+    repo.rebuild_accounts(&wanted).await.unwrap();
+    // 升序、降序各有一批挡在前面。
+    for from in [base - Duration::days(20_000), base + Duration::days(20_000)] {
+        let in_front: Vec<AccountIndexRow> = (0..IN_FRONT)
+            .map(|number| {
+                account(
+                    format!("in-front-{number}-{}", Uuid::now_v7().simple()),
+                    Some(from + Duration::seconds(number)),
+                )
+            })
+            .collect();
+        repo.rebuild_accounts(&in_front).await.unwrap();
+    }
+    let filter = IndexQuery {
+        query: Some(tag),
+        ..Default::default()
+    };
+    for order in [SortOrder::Asc, SortOrder::Desc] {
+        let expected = expected_order(
+            wanted
+                .iter()
+                .map(|row| (row.account_updated_at, row.user_id))
+                .collect(),
+            order,
+        );
+        let first_page = PageParams::Offset {
+            page: 1,
+            size: 10,
+            with_total: false,
+        };
+        let result = reader
+            .query_accounts(&filter, IndexSort::UpdatedAt, order, &first_page)
+            .await
+            .unwrap();
+        assert_eq!(result.total, None, "没要总数就不给");
+        assert_eq!(
+            page_ids(&result.rows, |row| row.user_id),
+            expected[..10],
+            "offset 第一页({order:?})"
+        );
+        let mut walked = Vec::new();
+        let mut after = None;
+        loop {
+            let cursor = PageParams::Cursor { after, limit: 10 };
+            let result = reader
+                .query_accounts(&filter, IndexSort::UpdatedAt, order, &cursor)
+                .await
+                .unwrap();
+            walked.extend(page_ids(&result.rows, |row| row.user_id));
+            after = result.next_after;
+            if after.is_none() {
+                break;
+            }
+        }
+        assert_eq!(walked, expected, "cursor 逐页走完({order:?})");
+    }
+}
+
 /// 成员列表按加入时间(`IndexSort::AddedAt`):口径同 [`accounts_sort_by_updated_at`];没来过 `member_added` 的行
 /// (只来过别的成员事件)加入时间为空,排最后。重新加入(移出后再加回)刷新加入时间。
 async fn members_sort_by_added_at(repo: &dyn SearchIndexRepo, reader: &dyn SearchIndexRepo) {
@@ -1863,6 +1951,52 @@ async fn exclude_platform_roles_hides_holders(
 }
 
 // ── 入口 1:内存(零 DB,默认 cargo test 就编译+跑)──
+/// 随机事件序列(同一账号连着几条、重投、乱序、整个组织删除):逐条应用、随机切成几批应用、全部放进一批应用,两张表都和标准答案
+/// (内存仓储逐条应用)逐行一致。
+async fn random_events_converge(repo: &dyn SearchIndexRepo, reader: &dyn SearchIndexRepo) {
+    repo.apply_batch(&[]).await.unwrap();
+    for seed in 1..=6 {
+        for split in [Split::OneByOne, Split::Random, Split::AllAtOnce] {
+            let mut random = Random::new(seed);
+            let world = World::new(8, 3);
+            let events = world.random_events(&mut random, 250);
+            let mut rest = events.as_slice();
+            while !rest.is_empty() {
+                let batch;
+                (batch, rest) = match split {
+                    Split::OneByOne => rest.split_at(1),
+                    Split::Random => rest.split_at((random.below(40) + 1).min(rest.len())),
+                    Split::AllAtOnce => rest.split_at(rest.len()),
+                };
+                match (split, batch) {
+                    (Split::OneByOne, [event]) => repo.apply(event).await.unwrap(),
+                    _ => repo.apply_batch(batch).await.unwrap(),
+                }
+            }
+            assert_eq!(
+                world.rows(reader).await,
+                world.expected(&events).await,
+                "seed={seed} {split:?}"
+            );
+        }
+    }
+}
+
+/// 一串事件怎么交给仓储。
+#[derive(Clone, Copy, Debug)]
+enum Split {
+    OneByOne,
+    Random,
+    AllAtOnce,
+}
+
+#[tokio::test]
+async fn memory_random_events_converge() {
+    use baserust::features::search::InMemorySearchIndexRepo;
+    let repo = InMemorySearchIndexRepo::new();
+    random_events_converge(&repo, &repo).await;
+}
+
 #[tokio::test]
 async fn memory_exclude_platform_roles_hides_holders() {
     use baserust::features::search::InMemorySearchIndexRepo;
@@ -1875,6 +2009,13 @@ async fn memory_accounts_sort_by_updated_at() {
     use baserust::features::search::InMemorySearchIndexRepo;
     let repo = InMemorySearchIndexRepo::new();
     accounts_sort_by_updated_at(&repo, &repo).await;
+}
+
+#[tokio::test]
+async fn memory_matches_far_down_the_list_come_before_nulls() {
+    use baserust::features::search::InMemorySearchIndexRepo;
+    let repo = InMemorySearchIndexRepo::new();
+    matches_far_down_the_list_come_before_nulls(&repo, &repo).await;
 }
 
 #[tokio::test]
@@ -1927,11 +2068,14 @@ async fn memory_profile_update_refreshes_all_tenant_rows() {
 mod pg {
     use super::{
         accounts_list_is_global, accounts_sort_by_updated_at, exclude_platform_roles_hides_holders,
-        member_index_scoped_by_tenant, members_sort_by_added_at,
-        profile_update_refreshes_all_tenant_rows, search_index_contract,
-        search_index_query_contract,
+        matches_far_down_the_list_come_before_nulls, member_index_scoped_by_tenant,
+        members_sort_by_added_at, profile_update_refreshes_all_tenant_rows, random_events_converge,
+        search_index_contract, search_index_query_contract,
     };
-    use baserust::features::search::PgSearchIndexRepo;
+    use crate::index_events::World;
+    use baserust::features::search::{
+        IndexEvent, PgSearchIndexRepo, SearchIndexRepo, SequencedIndexEvent,
+    };
     use sqlx::PgPool;
     use std::env;
     use uuid::Uuid;
@@ -1979,6 +2123,44 @@ mod pg {
         .await;
     }
 
+    /// 一批里有一条写不进去(PG 的 text 不收 NUL)→ 报错,**整批一条都不生效**:投影器据此退回逐条。
+    #[tokio::test]
+    async fn pg_failed_batch_changes_nothing() {
+        let (system, _) = connect().await;
+        let repo = PgSearchIndexRepo::new(system);
+        let world = World::new(3, 1);
+        let display_name = |user_id: Uuid, display_name: &str| SequencedIndexEvent {
+            sequence: 1,
+            event: IndexEvent::ProfileUpdated {
+                user_id,
+                display_name: Some(display_name.to_owned()),
+            },
+        };
+        let events = [
+            display_name(world.users[0], "写得进去"),
+            // 同一账号的第二条在后一条语句里,失败时前一条语句已经执行过
+            display_name(world.users[1], "写得进去"),
+            display_name(world.users[1], "写不\0进去"),
+            display_name(world.users[2], "写得进去"),
+        ];
+        assert!(repo.apply_batch(&events).await.is_err());
+        assert_eq!(world.rows(&repo).await, world.expected(&[]).await);
+        // 去掉那一条就能写
+        let good = [events[0].clone(), events[1].clone(), events[3].clone()];
+        repo.apply_batch(&good).await.unwrap();
+        assert_eq!(world.rows(&repo).await, world.expected(&good).await);
+    }
+
+    #[tokio::test]
+    async fn pg_random_events_converge() {
+        let (system, runtime) = connect().await;
+        random_events_converge(
+            &PgSearchIndexRepo::new(system),
+            &PgSearchIndexRepo::new(runtime),
+        )
+        .await;
+    }
+
     /// 平台账号列表:system 写、**运行时账号**读(账号目录不开 RLS,运行时账号只有 SELECT)。
     #[tokio::test]
     async fn pg_accounts_list_is_global() {
@@ -2006,6 +2188,16 @@ mod pg {
     async fn pg_accounts_sort_by_updated_at() {
         let (system, runtime) = connect().await;
         accounts_sort_by_updated_at(
+            &PgSearchIndexRepo::new(system),
+            &PgSearchIndexRepo::new(runtime),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn pg_matches_far_down_the_list_come_before_nulls() {
+        let (system, runtime) = connect().await;
+        matches_far_down_the_list_come_before_nulls(
             &PgSearchIndexRepo::new(system),
             &PgSearchIndexRepo::new(runtime),
         )
@@ -2062,7 +2254,6 @@ mod pg {
         let repo = PgSearchIndexRepo::new(system.clone());
         let tenant = super::fresh_tenant();
         let user_id = Uuid::now_v7();
-        use baserust::features::search::SearchIndexRepo;
         repo.apply_member_added(tenant, user_id, "active", &[], super::joined_at(), 1)
             .await
             .unwrap();

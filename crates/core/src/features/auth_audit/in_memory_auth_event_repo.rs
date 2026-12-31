@@ -89,6 +89,17 @@ fn hidden(event: &NewAuthEvent, exclude: &AuthEventExclusion) -> bool {
     exclude.hides(event.user_id, event.identifier_attempted.as_deref())
 }
 
+/// 编号没见过才追加,返回是否真追加了(幂等:重投不重复、不再发布)。
+fn push_if_new(rows: &mut Vec<NewAuthEvent>, event: &NewAuthEvent) -> bool {
+    let is_new = rows
+        .iter()
+        .all(|row| row.event_sequence != event.event_sequence);
+    if is_new {
+        rows.push(event.clone());
+    }
+    is_new
+}
+
 /// 单个 IP 的计数累加器(`stats` 的 top_ips 用)。
 #[derive(Default)]
 struct IpTally {
@@ -99,15 +110,15 @@ struct IpTally {
 #[async_trait]
 impl AuthEventRepo for InMemoryAuthEventRepo {
     async fn insert(&self, event: &NewAuthEvent) -> Result<bool, AppError> {
+        Ok(push_if_new(&mut self.rows.lock().expect("锁未中毒"), event))
+    }
+
+    async fn insert_batch(&self, events: &[NewAuthEvent]) -> Result<Vec<bool>, AppError> {
         let mut rows = self.rows.lock().expect("锁未中毒");
-        if rows
+        Ok(events
             .iter()
-            .any(|r| r.event_sequence == event.event_sequence)
-        {
-            return Ok(false); // 幂等:重投不重复、不再发布
-        }
-        rows.push(event.clone());
-        Ok(true)
+            .map(|event| push_if_new(&mut rows, event))
+            .collect())
     }
 
     async fn list(
@@ -231,7 +242,8 @@ impl AuthEventRepo for InMemoryAuthEventRepo {
             .into_iter()
             .map(|(key, count)| ReasonCount { key, count })
             .collect();
-        reasons.sort_by_key(|reason| Reverse(reason.count));
+        // 次数相同按键名排:顺序确定,和 PG 实现一致(否则每次刷新并列的几项会换位置)。
+        reasons.sort_by_key(|reason| (Reverse(reason.count), reason.key.as_str()));
 
         let mut type_counts: HashMap<AuthEventType, i64> = HashMap::new();
         for event in in_range.iter() {
@@ -245,7 +257,7 @@ impl AuthEventRepo for InMemoryAuthEventRepo {
             .into_iter()
             .map(|(key, count)| TypeCount { key, count })
             .collect();
-        types.sort_by_key(|entry| Reverse(entry.count));
+        types.sort_by_key(|entry| (Reverse(entry.count), entry.key.as_str()));
 
         let mut ip_stats: HashMap<String, IpTally> = HashMap::new();
         for event in in_range.iter() {
@@ -265,7 +277,12 @@ impl AuthEventRepo for InMemoryAuthEventRepo {
                 total: tally.total,
             })
             .collect();
-        top_ips.sort_by(|a, b| b.failures.cmp(&a.failures).then(b.total.cmp(&a.total)));
+        top_ips.sort_by(|a, b| {
+            b.failures
+                .cmp(&a.failures)
+                .then(b.total.cmp(&a.total))
+                .then_with(|| a.ip.cmp(&b.ip))
+        });
         top_ips.truncate(6);
 
         let total = in_range.len() as i64;

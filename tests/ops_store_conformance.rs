@@ -10,7 +10,8 @@
 use baserust::infra::monitor::histogram::Histogram;
 use baserust::infra::monitor::store::{
     DbOperationTotals, LogEntry, LogPage, LogQuery, MemoryOpsStore, MinuteRecord, OpsStore,
-    PeriodTotals, RouteTotals, SeriesRow, Service, Severity, Tier, hour_start,
+    PeriodTotals, PurgeCounts, Retention, RouteTotals, SeriesRow, Service, Severity, Tier,
+    hour_start,
 };
 use baserust::kernel::time_range::TimeRange;
 use time::{Duration, OffsetDateTime};
@@ -125,7 +126,12 @@ async fn contract(store: &dyn OpsStore, fixture: &Fixture) {
             .collect::<Vec<_>>()
     };
 
-    let minutes = mine(store.series(Tier::Minute, range).await.unwrap());
+    let minutes = mine(
+        store
+            .series(Tier::Minute, range, Duration::MINUTE)
+            .await
+            .unwrap(),
+    );
     assert_eq!(minutes.len(), 3);
     assert_eq!(minutes[1].totals.requests, 6);
     assert_eq!(
@@ -135,7 +141,12 @@ async fn contract(store: &dyn OpsStore, fixture: &Fixture) {
     );
     assert_eq!(minutes[0].totals.rss_bytes_max, Some(1003));
 
-    let hours = mine(store.series(Tier::Hour, range).await.unwrap());
+    let hours = mine(
+        store
+            .series(Tier::Hour, range, Duration::HOUR)
+            .await
+            .unwrap(),
+    );
     assert_eq!(hours.len(), 2, "两个小时");
     let first_hour = &hours[0].totals;
     assert_eq!(first_hour.requests, 10, "小时 = 分钟相加");
@@ -272,8 +283,78 @@ async fn contract(store: &dyn OpsStore, fixture: &Fixture) {
     // 保留期:1990 年代的数据全都过期
     let purged = store.purge(OffsetDateTime::now_utc()).await.unwrap();
     assert!(purged.minutes >= 3 && purged.logs >= 3, "{purged:?}");
-    assert!(mine(store.series(Tier::Minute, range).await.unwrap()).is_empty());
+    assert!(
+        mine(
+            store
+                .series(Tier::Minute, range, Duration::MINUTE)
+                .await
+                .unwrap()
+        )
+        .is_empty()
+    );
     assert_eq!(store.logs(&base).await.unwrap().total, 0);
+}
+
+/// 写进去的各分钟:距 `now` 多久、多少次请求。请求数是 2 的幂,从合计就看得出留下了哪几行。
+const AGES: [(Duration, u64); 6] = [
+    (Retention::MINUTE, 1),
+    (Retention::MINUTE.saturating_add(Duration::MINUTE), 2),
+    (Retention::DETAIL, 4),
+    (Retention::DETAIL.saturating_add(Duration::HOUR), 8),
+    (Retention::HOUR, 16),
+    (Retention::HOUR.saturating_add(Duration::HOUR), 32),
+];
+
+/// 保留期的边界:刚满期的留着,再早一格的才删。库里不能有别的数据。
+async fn purge_contract(store: &dyn OpsStore, now: OffsetDateTime) -> PurgeCounts {
+    let fixture = Fixture {
+        instance: "retention".into(),
+        hour: now,
+        tag: "retention".into(),
+    };
+    for (age, requests) in AGES {
+        let record = minute_record(&fixture, -age.whole_minutes(), requests, 1);
+        store.record_minute(&record).await.unwrap();
+    }
+    let expiring = -Retention::LOGS.whole_minutes();
+    store
+        .insert_logs(&[
+            log(&fixture, expiring, Severity::Warn, "kept", None),
+            log(&fixture, expiring - 1, Severity::Warn, "expired", None),
+        ])
+        .await
+        .unwrap();
+
+    let purged = store.purge(now).await.unwrap();
+
+    let minutes = store
+        .series(Tier::Minute, since_the_oldest(now), Duration::MINUTE)
+        .await
+        .unwrap();
+    assert_eq!(requests_of(&minutes), [1]);
+    assert_eq!(purged.minutes, 5);
+    let LogPage { logs, total } = store
+        .logs(&LogQuery {
+            page: 1,
+            size: 10,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!((logs[0].entry.body.as_str(), total), ("retention kept", 1));
+    assert_eq!(purged.logs, 1);
+    purged
+}
+
+fn since_the_oldest(now: OffsetDateTime) -> TimeRange {
+    TimeRange {
+        from: now - Retention::HOUR - Duration::DAY,
+        to: now,
+    }
+}
+
+fn requests_of(series: &[SeriesRow]) -> Vec<u64> {
+    series.iter().map(|row| row.totals.requests).collect()
 }
 
 #[tokio::test]
@@ -282,12 +363,45 @@ async fn memory_store_conforms() {
     contract(&store, &fixture()).await;
 }
 
+#[tokio::test]
+async fn memory_store_keeps_rows_until_they_expire() {
+    let store = MemoryOpsStore::new();
+    purge_contract(&store, hour_start(OffsetDateTime::now_utc())).await;
+}
+
 #[cfg(feature = "pg-conformance")]
 mod pg {
     use super::*;
+    use crate::support;
     use baserust::infra::monitor::pg_ops_store::PgOpsStore;
+    use baserust::infra::monitor::store::Retention;
     use sqlx::PgPool;
     use std::env;
+
+    /// 小时数据和接口 / 数据库明细在 PG 里单独存,各有各的期限;明细按天的汇总跟着一起减。
+    #[sqlx::test(migrations = false)]
+    async fn pg_store_keeps_rows_until_they_expire(database: PgPool) {
+        let pool =
+            support::migrated_schema(&database, "ops", &sqlx::migrate!("migrations/ops")).await;
+        let store = PgOpsStore::new(pool.clone());
+        let now = hour_start(OffsetDateTime::now_utc());
+
+        let purged = purge_contract(&store, now).await;
+
+        let range = since_the_oldest(now);
+        let hours = store
+            .series(Tier::Hour, range, Duration::HOUR)
+            .await
+            .unwrap();
+        assert_eq!(requests_of(&hours), [16, 8, 4, 2, 1]);
+        assert_eq!(purged.hours, 1);
+        let routes = store.route_totals(range).await.unwrap();
+        assert_eq!(routes[0].totals.requests, 1 + 2 + 4);
+        let operations = store.db_operation_totals(range).await.unwrap();
+        assert_eq!(operations[0].totals.latency.total(), 3 * 2);
+        assert_eq!(purged.details, 3 + 3);
+        pool.close().await;
+    }
 
     #[tokio::test]
     async fn pg_store_conforms() {
@@ -302,7 +416,10 @@ mod pg {
             .await
             .expect("跑 migrations/ops 失败(幂等,应可重复跑)");
         let fixture = fixture();
-        contract(&PgOpsStore::new(pool.clone()), &fixture).await;
+        let store = PgOpsStore::new(pool.clone());
+        contract(&store, &fixture).await;
+        // 和上面的契约放在同一个用例里先后跑:两处都数「这次清掉多少条」,并发跑会互相抢。
+        large_backlog_is_purged_in_one_run(&store, &fixture).await;
         // 兜底清理(正常已被 purge 删掉;小时表 / 明细表的 1990 年数据也一并清)
         for sql in [
             "delete from metric_minute where instance = $1",
@@ -317,5 +434,43 @@ mod pg {
                 .await
                 .unwrap();
         }
+    }
+
+    /// 日志风暴之后 / 停了很多天再启动:过期的一次清完、条数算对,没过期的一条不少。
+    /// (内存实现只留最近 2000 条,没有这种积压。)
+    async fn large_backlog_is_purged_in_one_run(store: &PgOpsStore, fixture: &Fixture) {
+        const EXPIRED: usize = 12_001;
+        let now = OffsetDateTime::now_utc();
+        let expired: Vec<LogEntry> = (0..EXPIRED)
+            .map(|nth| log(fixture, nth as i64 % 60, Severity::Warn, "expired", None))
+            .collect();
+        for chunk in expired.chunks(3000) {
+            store.insert_logs(chunk).await.unwrap();
+        }
+        let fresh = |age: Duration| LogEntry {
+            timestamp: now - age,
+            ..log(fixture, 0, Severity::Warn, "fresh", None)
+        };
+        // 差一分钟到期 / 刚过期一分钟
+        let kept = [
+            fresh(Duration::minutes(1)),
+            fresh(Retention::LOGS - Duration::minutes(1)),
+        ];
+        store.insert_logs(&kept).await.unwrap();
+        store
+            .insert_logs(&[fresh(Retention::LOGS + Duration::minutes(1))])
+            .await
+            .unwrap();
+
+        let purged = store.purge(now).await.unwrap();
+        assert!(purged.logs > EXPIRED as u64, "{purged:?}");
+        let mine = LogQuery {
+            instance: Some(fixture.instance.clone()),
+            page: 1,
+            size: 10,
+            ..Default::default()
+        };
+        assert_eq!(store.logs(&mine).await.unwrap().total, kept.len() as u64);
+        assert_eq!(store.purge(now).await.unwrap().logs, 0, "没有过期的了");
     }
 }

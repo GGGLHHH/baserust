@@ -1,9 +1,10 @@
 //! tenants 的**端口**(端口归消费方;实现在组合根 `app/adapters/`):
 //! - [`MemberSearchIndex`] 只读检索:成员列表走 search 模块的**租户成员索引**投影(tenants 不 import search)
 //! - [`MemberProfiles`] 跨模块富化:按 user_id 批量取资料瘦快照(tenants 不 import profile)
+//! - [`MemberPlatformRoles`] 按 user_id 批量取平台角色名(判「管这个成员要什么权限」)
 //!
 //! 租户 / 成员 / 会话 / 账号的写侧端口是 idm 领域库自己的 trait(`idm::TenantRepo` / `MemberRepo` /
-//! `SessionRepo` / `UserRepo` / `RoleRepo`)。测试替身 `StaticMemberProfiles` 在 `static_member_profiles`。
+//! `SessionRepo` / `UserRepo` / `RoleRepo`)。测试替身在 `static_member_profiles` / `static_member_platform_roles`。
 
 use std::collections::HashMap;
 
@@ -27,6 +28,15 @@ pub struct MemberProfile {
 #[async_trait]
 pub trait MemberProfiles: Send + Sync {
     async fn batch(&self, user_ids: &[Uuid]) -> Result<HashMap<Uuid, MemberProfile>, AppError>;
+}
+
+/// 一批账号各自持有的**平台角色**。成员列表据此标出「管他另外要什么权限」,所以每次现读账号库、不走检索投影:
+/// 刚任命的平台角色要立刻看得见。
+#[async_trait]
+pub trait MemberPlatformRoles: Send + Sync {
+    /// 角色名是**未过滤的原始名**(闭集外的脏数据也在,由调用方按 fail-closed 判);不持有平台角色、不存在或已删的账号
+    /// **不在** map 里。组织角色不算。批量防 N+1:查询次数不许随 `user_ids` 的个数涨。
+    async fn batch(&self, user_ids: &[Uuid]) -> Result<HashMap<Uuid, Vec<String>>, AppError>;
 }
 
 /// 成员索引的一行(只含成员列表要的列)。`roles` = 该租户里的租户角色名;`status` = 成员状态的线上串。

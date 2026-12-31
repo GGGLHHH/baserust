@@ -16,7 +16,7 @@ use uuid::Uuid;
 use super::model::{
     AdminUserView, CreateUser, ListUsers, ResetPassword, Role, SetRoles, UpdateUser, UserSortField,
 };
-use super::ports::{ProfileDirectory, UserSearchFilter, UserSearchIndex};
+use super::ports::{ProfileBrief, ProfileDirectory, UserSearchFilter, UserSearchIndex};
 use crate::kernel::app_error::AppError;
 use crate::kernel::authorization::{
     HIDDEN_PLATFORM_ROLES, RoleName, hidden_role_names, is_hidden_account,
@@ -74,6 +74,26 @@ fn empty_page<T>(page: PageParams) -> Page<T> {
             with_total.then_some(0),
         ),
         PageParams::Cursor { limit, .. } => Page::new_with_cursor(Vec::new(), limit, None),
+    }
+}
+
+/// 单个账号的读模型:账号 + 角色名 + 资料(`briefs` 里没有他的 → 显示名、头像为空)。
+fn account_view(
+    user: User,
+    roles: Vec<String>,
+    briefs: &HashMap<Uuid, ProfileBrief>,
+) -> AdminUserView {
+    let brief = briefs.get(&user.id);
+    AdminUserView {
+        id: user.id,
+        username: user.username,
+        email: user.email,
+        email_verified: user.email_verified,
+        created_at: user.created_at,
+        updated_at: Some(user.updated_at),
+        roles: RoleName::parse_lossy(roles),
+        display_name: brief.and_then(|b| b.display_name.clone()),
+        avatar_url: brief.and_then(|b| b.avatar_url.clone()),
     }
 }
 
@@ -320,12 +340,18 @@ impl UserAdminService {
 
     /// 详情。不存在/软删/隐藏账号 → 404。
     pub async fn get(&self, id: Uuid) -> Result<AdminUserView, AppError> {
-        let user = self.users.find_by_id(id).await?;
-        let roles = self.roles.roles_for_user(id).await?;
-        if is_hidden_account(&roles) {
+        // 账号和角色在 idm,一条查询;资料在 app。两个连接池,所以同时查。同一个池的**不要**这样并行:一个请求同时向一个池要两条
+        // 连接,池满时排队的就多一倍,原来排得到的请求也会等过 5 秒回 503(`tests/http_pool_usage.rs` 守着 idm 的池)。
+        let ids = [id];
+        let (account, briefs) = tokio::join!(
+            self.users.find_with_roles(id, self.roles.as_ref()),
+            self.profiles.batch(&ids)
+        );
+        let account = account?;
+        if is_hidden_account(&account.roles) {
             return Err(AppError::NotFound);
         }
-        self.enrich_view(user, roles).await
+        Ok(account_view(account.user, account.roles, &briefs?))
     }
 
     /// 目标是隐藏账号(持 [`HIDDEN_PLATFORM_ROLES`])→ 404(`NotFound`,和不存在一样);其余(含不存在的 id)放行。
@@ -491,8 +517,11 @@ impl UserAdminService {
     /// **不**隐藏系统所有者:这是给闸用的原始事实(防接管闸、`DELETE /me` 的「所有者不能注销自己」都靠它看出 owner)。
     /// 后台按 id 的接口要对隐藏账号 404,在调它之前先 [`Self::reject_hidden`]。
     pub async fn raw_role_names(&self, id: Uuid) -> Result<Vec<String>, AppError> {
-        self.users.find_by_id(id).await?; // 保持 404 契约(不存在/软删)
-        Ok(self.roles.roles_for_user(id).await?)
+        Ok(self
+            .users
+            .find_with_roles(id, self.roles.as_ref())
+            .await?
+            .roles)
     }
 
     /// 角色 id → **原始**角色名(未过滤目录;未知 id → 422;**租户角色 → 422**:账号管理写的是
@@ -525,18 +554,7 @@ impl UserAdminService {
     /// 组 `AdminUserView`(单用户 + 一次 profile 富化)。
     async fn enrich_view(&self, user: User, roles: Vec<String>) -> Result<AdminUserView, AppError> {
         let briefs = self.profiles.batch(&[user.id]).await?;
-        let brief = briefs.get(&user.id);
-        Ok(AdminUserView {
-            id: user.id,
-            username: user.username,
-            email: user.email,
-            email_verified: user.email_verified,
-            created_at: user.created_at,
-            updated_at: Some(user.updated_at),
-            roles: RoleName::parse_lossy(roles),
-            display_name: brief.and_then(|b| b.display_name.clone()),
-            avatar_url: brief.and_then(|b| b.avatar_url.clone()),
-        })
+        Ok(account_view(user, roles, &briefs))
     }
 }
 

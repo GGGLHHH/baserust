@@ -111,7 +111,7 @@ src/features/<name>/
   adapters/pg_<name>_repo.rs              仓储实现 Pg<Name>Repo(PG 行结构只在这)
 ```
 
-然后 **4 处装配**:`features/mod.rs`(`pub mod`)、`app/app_state.rs`(AppState 加字段 + 装配)、`app/router.rs`(路由 merge 进 `/api/v1`)、`infra/openapi.rs`(tags)。基础设施(分页 / 审计 / 软删除 / 错误契约 / 提取器)全部复用,只写业务特有部分。
+然后 **4 处装配**:`features/mod.rs`(`pub mod`)、`app/app_state.rs`(`AppComponents` 加字段 + 装配)、`app/router.rs`(路由 merge 进 `/api/v1`)、`infra/openapi.rs`(tags)。基础设施(分页 / 审计 / 软删除 / 错误契约 / 提取器)全部复用,只写业务特有部分。
 
 ## 架构
 
@@ -179,7 +179,8 @@ just deny          # 依赖的漏洞公告 / 许可证 / 来源(cargo-deny,配�
 (`[profile.dev.package."*"] debug = false`),重编时间和 `target/` 的体积都降到原来的几分之一。
 
 要量「改了某处有没有变快」:`examples/loadgen.rs` 是一个只依赖 reqwest + tokio 的压测小工具(并发请求、吞吐、延迟分位数),
-用法见它的文件头。
+用法见它的文件头。列表 / 搜索 / 统计这些只有数据多了才看得出快慢的,用 `just bench-seed` 往专用的空库里灌百万级数据、
+再 `just bench` 逐个接口量,见 `scripts/bench/README.md`。
 
 防漂移:`widget_repo_contract` 一份契约,内存实现和 PG 实现各跑一遍,任一方在软删过滤/分页/幂等/审计上偏离立刻被抓。
 

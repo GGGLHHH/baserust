@@ -85,15 +85,14 @@ pub async fn require_admin_login(
     request: Request,
     next: Next,
 ) -> Response {
-    let Some(user) = request.extensions().get::<AuthUser>().cloned() else {
+    let Some(user) = request.extensions().get::<AuthUser>() else {
         return ApiError::from(AppError::Unauthorized).into_response();
     };
     let scope = request
         .extensions()
         .get::<TokenScope>()
-        .cloned()
-        .unwrap_or_default();
-    if let Err(error) = policy.require_admin_entry(&user, &scope.0) {
+        .map_or(&[][..], |scope| &scope.0);
+    if let Err(error) = policy.require_admin_entry(user, scope) {
         return ApiError::from(error).into_response();
     }
     next.run(request).await
@@ -159,7 +158,7 @@ pub async fn get_my_permissions(
                 .is_ok()
         })
         .collect();
-    permissions.sort_by_key(|permission| permission.wire()); // 仍按 wire 串序,JSON 输出不变
+    permissions.sort_by_cached_key(Permission::wire); // 仍按 wire 串序,JSON 输出不变
 
     // 下面只剩移走字段的读法:直接拆开 user,不必再 clone 角色列表。
     let AuthUser {

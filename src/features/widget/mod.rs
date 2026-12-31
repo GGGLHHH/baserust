@@ -10,7 +10,7 @@
 //!
 //! **适配器**(`adapters/`;实现端口或驱动核心,依赖只向内指):
 //! - `adapters::pg_widget_repo` 数据库行(`FromRow`)↔ 领域模型,sea-query + sqlx
-//! - `adapters::bus`      PG NOTIFY / NATS 总线
+//! - `adapters::bus`      跨实例总线(NATS / PG NOTIFY):每个进程订阅一份,进程内按租户分发
 //! - `adapters::http`     axum handler + 请求/响应 DTO(serde / utoipa)↔ 领域
 //!
 //! 装配(选哪个实现、注入)在组合根 `app/`;跨模块的端口实现在 `app/adapters/`。
@@ -26,6 +26,6 @@ pub use baserust_core::features::widget::{
 
 pub mod adapters;
 
-pub use adapters::bus::{NatsEventBus, PgEventBus};
+pub use adapters::bus::BrokerEventBus;
 pub use adapters::http::{admin_router, router};
 pub use adapters::pg_widget_repo::PgWidgetRepo;

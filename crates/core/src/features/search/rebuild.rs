@@ -71,11 +71,8 @@ pub struct RebuildCounts {
 /// 成员行的 `member_seq` 也设为 `watermarks.idm`(成员事件和账号事件同在 idm.outbox,同一个水位序列)。
 ///
 /// **不做"扫掉快照外残留行"那一刀**,尽管模块头注的"漂移恢复"因此对删除只是半程:
-/// 要扫,前提是这份存活快照**完整**;而上游分页给不了这个保证 —— idm 的 cursor 谓词恒是
-/// `users.id > after`,ORDER BY 却是 `created_at, id`,两把键只是被**假定**一致:`id` 是
-/// `Uuid::now_v7()` 在 `pool.begin()` **之前**取的,`created_at` 是事务的 `now()`,池竞争下
-/// 两个并发创建完全可能 `id_A < id_B` 而 `created_at_A > created_at_B` → 翻页跳过 A;
-/// 而 `UserSortBy` 没有 `Id` 变体,本地无从对齐。换回 offset 也不行(并发删除左移窗口,同样跳)。
+/// 要扫,前提是这份存活快照**完整**;而逐页读给不了这个保证 —— `id` 是 `Uuid::now_v7()` 在 `pool.begin()`
+/// **之前**取的,翻过去之后才提交的账号(id 比游标小)这一轮读不到,只能等它自己的 `user.created` 事件。
 /// 快照一旦漏人,扫这一刀就会把**活人**从搜索里删掉 —— 恰好发生在你已怀疑漂移、跑本工具抢修时。
 /// 「已删用户还搜得到」是陈旧读;「活人被工具删掉」是工具自己造成的数据损失,后者更坏,
 /// 故宁可不收敛也不误删。(用 run_id/时间戳打标再扫**同样不行**:被跳过的用户压根没被 upsert,
@@ -95,7 +92,7 @@ pub async fn rebuild(
     Ok(RebuildCounts { accounts, members })
 }
 
-/// 账号目录:存活账号逐页 upsert(无守卫)。
+/// 账号目录:存活账号逐页 upsert(无守卫),一页一批。
 async fn rebuild_accounts(
     users: &dyn UserRepo,
     profiles: &dyn DisplayNameSource,
@@ -105,12 +102,12 @@ async fn rebuild_accounts(
     let mut written = 0usize;
     let mut after: Option<Uuid> = None;
     loop {
-        // keyset 而非 offset:offset 在并发删除下会左移窗口。两者都可能跳行(见上),
-        // 但**没有扫删**时跳行只意味着"这轮没刷新到那一行",不会误删,可接受。
+        // 按 id 排、按 id 翻:游标和排序是同一把键,一个不漏,每页都是一次索引范围扫描(按建号时刻排,翻到后面每页都要
+        // 把剩下的账号重排一遍)。不用 offset:并发删除会左移窗口。
         let page = users
             .list(
                 &UserListFilter::default(),
-                UserSortBy::CreatedAt,
+                UserSortBy::Id,
                 SortDirection::Ascending,
                 &ListPage::Cursor {
                     after,
@@ -127,25 +124,25 @@ async fn rebuild_accounts(
         let ids: Vec<Uuid> = page.rows.iter().map(|row| row.id).collect();
         let display_names = profiles.display_names_by_ids(&ids).await?;
 
-        for row in page.rows {
-            let display_name = display_names.get(&row.id).cloned().flatten();
-            index
-                .rebuild_account(AccountIndexRow {
-                    user_id: row.id,
-                    username: Some(row.username),
-                    email: row.email,
-                    email_verified: row.email_verified,
-                    display_name,
-                    roles: row.roles,
-                    created_at: Some(row.created_at),
-                    account_updated_at: Some(row.updated_at),
-                    deleted: false,
-                    idm_sequence: Some(watermarks.idm),
-                    profile_sequence: Some(watermarks.app),
-                })
-                .await?;
-            written += 1;
-        }
+        let rows: Vec<AccountIndexRow> = page
+            .rows
+            .into_iter()
+            .map(|row| AccountIndexRow {
+                user_id: row.id,
+                username: Some(row.username),
+                email: row.email,
+                email_verified: row.email_verified,
+                display_name: display_names.get(&row.id).cloned().flatten(),
+                roles: row.roles,
+                created_at: Some(row.created_at),
+                account_updated_at: Some(row.updated_at),
+                deleted: false,
+                idm_sequence: Some(watermarks.idm),
+                profile_sequence: Some(watermarks.app),
+            })
+            .collect();
+        index.rebuild_accounts(&rows).await?;
+        written += rows.len();
         tracing::info!(written, page_len, "rebuild_search 账号目录回填进度");
 
         // next_after 为 None = 没有下一页(keyset 的终止条件,不看页是否满)。
@@ -158,7 +155,7 @@ async fn rebuild_accounts(
     Ok(written)
 }
 
-/// 成员索引:逐个存活租户、逐页成员关系 → 批量取账号 + 显示名 → 每个成员关系 upsert 一行(无守卫)。
+/// 成员索引:逐个存活租户、逐页成员关系 → 批量取账号 + 显示名 → 每个成员关系 upsert 一行(无守卫),一页一批。
 /// 账号已删(`find_by_ids` 查不到)的成员关系跳过 —— 不写行,和事件路径「已删账号不出现在列表里」一致。
 async fn rebuild_members(
     idm: &IdmSources<'_>,
@@ -199,12 +196,13 @@ async fn rebuild_members(
                     .map(|u| (u.id, u))
                     .collect();
                 let display_names = profiles.display_names_by_ids(&ids).await?;
-                for membership in page.rows {
-                    let Some(user) = users.get(&membership.user_id) else {
-                        continue; // 账号已删:不进成员列表
-                    };
-                    index
-                        .rebuild_member(AdminUserIndexRow {
+                let rows: Vec<AdminUserIndexRow> = page
+                    .rows
+                    .into_iter()
+                    .filter_map(|membership| {
+                        // 账号已删:不进成员列表
+                        let user = users.get(&membership.user_id)?;
+                        Some(AdminUserIndexRow {
                             tenant_id,
                             user_id: membership.user_id,
                             username: Some(user.username.clone()),
@@ -221,9 +219,10 @@ async fn rebuild_members(
                             removed: false,
                             member_sequence: Some(watermarks.idm),
                         })
-                        .await?;
-                    written += 1;
-                }
+                    })
+                    .collect();
+                index.rebuild_members(&rows).await?;
+                written += rows.len();
                 match page.next_after {
                     Some(next) => member_after = Some(next),
                     None => break,

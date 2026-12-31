@@ -9,3 +9,14 @@ pub enum SortOrder {
     #[default]
     Desc,
 }
+
+impl SortOrder {
+    /// 反过来的方向。
+    #[must_use]
+    pub fn reversed(self) -> Self {
+        match self {
+            Self::Asc => Self::Desc,
+            Self::Desc => Self::Asc,
+        }
+    }
+}

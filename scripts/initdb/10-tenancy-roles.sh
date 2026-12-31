@@ -140,8 +140,8 @@ split() { # $1=schema(= 运行时账号名) $2=owner 名 $3=owner 密码 $4=syst
 	select format('revoke insert, update, delete on %I._sqlx_migrations from %I, %I', :'schema', :'rt', :'sys') \gexec
 
 	-- 6) 只许 system 账号写的表(运行时账号只读),由调用方按 schema 传($6,逗号分隔;只有 search 那次传
-	--    account_index,auth_event —— 账号目录投影 / 平台级认证审计,投影器 / rebuild_search / 清理任务用
-	--    search_system 写)。search 迁移 0003 里有同样的收回;老库升级那次第 4 步给它们授过 DML,这里收回。
+	--    account_index、auth_event 和触发器维护的计数 / 汇总表 —— 账号目录投影 / 平台级认证审计,投影器 /
+	--    rebuild_search / 清理任务用 search_system 写)。search 迁移 0003、0009、0010 里有同样的收回;老库升级那次第 4 步给它们授过 DML,这里收回。
 	--    每次都收,只会更紧。表不在(还没迁移)就跳过。schema 名是变量(SEARCH_DB_USER 可配),不写死。
 	select format('revoke insert, update, delete on %I.%I from %I', n.nspname, c.relname, :'rt')
 	  from pg_class c join pg_namespace n on n.oid = c.relnamespace
@@ -156,5 +156,6 @@ split "${APP_DB_USER}" "${APP_DB_OWNER_USER:-${APP_DB_USER}_owner}" "${APP_DB_OW
 split "${CONTENT_DB_USER}" "${CONTENT_DB_OWNER_USER:-${CONTENT_DB_USER}_owner}" "${CONTENT_DB_OWNER_PASSWORD}" \
   "${CONTENT_DB_SYSTEM_USER:-${CONTENT_DB_USER}_system}" "${CONTENT_DB_SYSTEM_PASSWORD}"
 split "${SEARCH_DB_USER}" "${SEARCH_DB_OWNER_USER:-${SEARCH_DB_USER}_owner}" "${SEARCH_DB_OWNER_PASSWORD}" \
-  "${SEARCH_DB_SYSTEM_USER:-${SEARCH_DB_USER}_system}" "${SEARCH_DB_SYSTEM_PASSWORD}" "account_index,auth_event"
+  "${SEARCH_DB_SYSTEM_USER:-${SEARCH_DB_USER}_system}" "${SEARCH_DB_SYSTEM_PASSWORD}" \
+  "account_index,account_index_tally,admin_user_index_tally,auth_event,auth_event_hour,auth_event_ip_day"
 echo "账号拆分就绪(owner / 运行时 / system):${APP_DB_USER} ${CONTENT_DB_USER} ${SEARCH_DB_USER}"

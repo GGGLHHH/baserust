@@ -10,8 +10,9 @@
 
 pub use baserust_core::features::search::{
     AccountCreated, AccountIndexRow, AccountUpdated, AdminUserIndexRow, DisplayNameSource,
-    IdmSources, InMemorySearchIndexRepo, IndexQuery, IndexQueryResult, IndexSort, RebuildCounts,
-    SearchIndexRepo, Watermarks, in_memory_search_index_repo, model, rebuild, search_index_repo,
+    IdmSources, InMemorySearchIndexRepo, IndexEvent, IndexQuery, IndexQueryResult, IndexSort,
+    RebuildCounts, SearchIndexRepo, SequencedIndexEvent, Watermarks, in_memory_search_index_repo,
+    index_event, model, rebuild, search_index_repo,
 };
 
 pub mod adapters;

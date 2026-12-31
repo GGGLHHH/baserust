@@ -5,6 +5,7 @@
 //! 替代 idm 默认的 `Hs256Tokens`。**要加自定义 claim(tenant_id / 权限位 / 设备指纹…)就改 `AppClaims`**
 //! —— sign 时从 `TokenClaims`(或外部源)补字段、verify 时读出,不必碰 idm 库。
 
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use idm::{AuthUser, IdmError, TokenClaims, TokenSigner, TokenVerifier, VerifiedToken};
@@ -12,6 +13,7 @@ use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::verified_token_cache::{TokenDigest, VerifiedTokenCache};
 use crate::infra::authorization::TokenTenant;
 use crate::infra::config;
 use crate::kernel::authorization::Permission;
@@ -142,9 +144,12 @@ fn encode_eddsa(claims: &AppClaims, key: &EncodingKey) -> Result<String, IdmErro
         .map_err(|e| IdmError::Internal(anyhow::anyhow!("JWT 签发失败: {e}")))
 }
 
-/// 验证半边(公钥)。所有进程装配;只验不签。
+/// 验证半边(公钥)。所有进程装配;只验不签。验过的令牌记在自己的缓存里,有效期内不重复验签
+/// (为什么不影响安全性见 [`VerifiedTokenCache`] 所在模块的文档)。
 pub struct AppTokenVerifier {
     decoding: DecodingKey,
+    validation: Validation,
+    verified: VerifiedTokenCache,
 }
 
 impl AppTokenVerifier {
@@ -153,6 +158,8 @@ impl AppTokenVerifier {
         Ok(Self {
             decoding: DecodingKey::from_ed_pem(pem.as_bytes())
                 .map_err(|e| anyhow::anyhow!("JWT 公钥 PEM 无效: {e}"))?,
+            validation: Validation::new(Algorithm::EdDSA),
+            verified: VerifiedTokenCache::new(),
         })
     }
 
@@ -174,13 +181,35 @@ impl AppTokenVerifier {
             .unwrap_or_default()
     }
 
-    /// **单次 decode** 同时产出身份、scope 与当前租户 —— 鉴权中间件热路径专用,
-    /// 避免 authenticate_token + scope_of 各做一次完整 Ed25519 验签。
+    /// 一次产出身份、scope 与当前租户 —— 鉴权中间件热路径专用,避免 authenticate_token + scope_of 各验一遍。
+    /// 验过的令牌在有效期内直接用上次的结果,过期每次都重新判。
     pub fn verify_with_scope(&self, token: &str) -> Result<VerifiedAccess, IdmError> {
-        let validation = Validation::new(Algorithm::EdDSA);
-        let claims: AppClaims = jsonwebtoken::decode(token, &self.decoding, &validation)
+        // 和 jsonwebtoken 判 `exp` 同一条线:`exp` 早于「现在 − 宽限」就是过期。
+        let earliest_expiry = jsonwebtoken::get_current_timestamp() - self.validation.leeway;
+        let digest = TokenDigest::new(token);
+        if let Some(access) = self.verified.get(&digest, earliest_expiry) {
+            return Ok(VerifiedAccess::clone(&access));
+        }
+        let claims: AppClaims = jsonwebtoken::decode(token, &self.decoding, &self.validation)
             .map(|data| data.claims)
             .map_err(|_| IdmError::Unauthorized)?;
+        let expires_at = u64::try_from(claims.exp).map_err(|_| IdmError::Unauthorized)?;
+        let access = VerifiedAccess::try_from(claims)?;
+        self.verified.insert(
+            digest,
+            Arc::new(access.clone()),
+            expires_at,
+            earliest_expiry,
+        );
+        Ok(access)
+    }
+}
+
+/// 校验过的 claims → 身份 + scope + 租户。
+impl TryFrom<AppClaims> for VerifiedAccess {
+    type Error = IdmError;
+
+    fn try_from(claims: AppClaims) -> Result<Self, Self::Error> {
         let user_id: Uuid = claims.sub.parse().map_err(|_| IdmError::Unauthorized)?;
         let tenant = claims.tenant_id.map(|id| TokenTenant {
             id,
@@ -238,7 +267,11 @@ impl TokenSigner for NoopSigner {
 
 #[cfg(test)]
 mod tests {
+    use std::thread;
+    use std::time::Duration;
+
     use idm::Session;
+    use serde_json::{Value, json};
 
     use super::*;
 
@@ -443,6 +476,226 @@ MCowBQYDK2VwAyEAumo0Rm5V+h4e0LXhVM+Wrm/iQ8rwzhHes8dztR2HWXE=
             (token_tenant.id, token_tenant.slug, token_tenant.name),
             (tenant, None, None)
         );
+    }
+
+    /// 直接用给定的 claims 签(绕开 `AppClaims`):测多出来 / 缺了的标准 claim 怎么判。
+    fn signed(claims: &Value) -> String {
+        let signer = AppTokenSigner::new_with_development_key();
+        jsonwebtoken::encode(&Header::new(Algorithm::EdDSA), claims, &signer.encoding).unwrap()
+    }
+
+    /// 最小的一份合法 claims,`exp` 由参数给。
+    fn claims_expiring_at(exp: i64) -> Value {
+        json!({
+            "sub": Uuid::from_u128(5),
+            "jti": Uuid::nil(),
+            "username": "alice",
+            "email": null,
+            "email_verified": false,
+            "iat": 0,
+            "exp": exp,
+        })
+    }
+
+    fn unix_now() -> i64 {
+        time::OffsetDateTime::now_utc().unix_timestamp()
+    }
+
+    /// 同一个令牌验多少次都是同一份身份(角色、scope、租户连同展示名)。
+    #[test]
+    fn repeated_verification_returns_the_same_identity() {
+        let verifier = AppTokenVerifier::new_with_development_key();
+        let token = signed(&json!({
+            "sub": Uuid::from_u128(5),
+            "jti": Uuid::nil(),
+            "username": "alice",
+            "email": "a@x.io",
+            "email_verified": true,
+            "roles": ["platform_admin", "legacy"],
+            "tenant_id": Uuid::from_u128(9),
+            "tenant_roles": ["admin"],
+            "tenant_slug": "acme",
+            "tenant_name": "Acme",
+            "scope": ["widgets:read", "admin:login"],
+            "iat": 0,
+            "exp": unix_now() + 900,
+        }));
+        let first = verifier.verify_with_scope(&token).unwrap();
+        assert_eq!(first.user.id, Uuid::from_u128(5));
+        assert_eq!(first.user.username, "alice");
+        assert_eq!(first.user.roles, ["platform_admin", "legacy"]);
+        assert_eq!(first.user.tenant_id, Some(Uuid::from_u128(9)));
+        assert_eq!(first.user.tenant_roles, ["admin"]);
+        assert_eq!(
+            first.scope,
+            [Permission::WidgetRead, Permission::AdminLogin]
+        );
+        let tenant = first.tenant.as_ref().unwrap();
+        assert_eq!(tenant.id, Uuid::from_u128(9));
+        assert_eq!(tenant.slug.as_deref(), Some("acme"));
+        assert_eq!(tenant.name.as_deref(), Some("Acme"));
+        for _ in 0..3 {
+            let again = verifier.verify_with_scope(&token).unwrap();
+            assert_eq!(format!("{again:?}"), format!("{first:?}"));
+        }
+    }
+
+    /// 一个令牌验过之后,改动它的任何一个字符(头、载荷、签名都算)照样拒。
+    #[test]
+    fn altering_an_accepted_token_is_rejected() {
+        let verifier = AppTokenVerifier::new_with_development_key();
+        let token = signed(&claims_expiring_at(unix_now() + 900));
+        assert!(verifier.verify_with_scope(&token).is_ok());
+        for index in 0..token.len() {
+            let mut altered = token.clone().into_bytes();
+            altered[index] = if altered[index] == b'A' { b'B' } else { b'A' };
+            let altered = String::from_utf8(altered).unwrap();
+            assert!(
+                verifier.verify_with_scope(&altered).is_err(),
+                "改了第 {index} 个字符还能通过"
+            );
+        }
+        for altered in [
+            format!("{token}="),
+            format!(" {token}"),
+            format!("{token}."),
+        ] {
+            assert!(verifier.verify_with_scope(&altered).is_err(), "{altered}");
+        }
+        assert!(verifier.verify_with_scope(&token).is_ok(), "原令牌不受影响");
+    }
+
+    /// 换了公钥(新的校验器):旧钥签的令牌就算在别的校验器里验过,也不认。
+    #[test]
+    fn an_accepted_token_is_rejected_after_the_key_changes() {
+        let rogue_signer = AppTokenSigner::try_new(ROGUE_PRIVATE).unwrap();
+        let rogue_token = rogue_signer
+            .mint_scoped(Uuid::nil(), "a", vec![], None, vec![], 900)
+            .unwrap();
+        let token = signed(&claims_expiring_at(unix_now() + 900));
+        let before = AppTokenVerifier::new_with_development_key();
+        let after = AppTokenVerifier::try_new(ROGUE_PUBLIC).unwrap();
+        for _ in 0..2 {
+            assert!(before.verify_with_scope(&token).is_ok());
+            assert!(after.verify_with_scope(&token).is_err(), "旧钥的令牌");
+            assert!(after.verify_with_scope(&rogue_token).is_ok(), "新钥的令牌");
+            assert!(before.verify_with_scope(&rogue_token).is_err());
+        }
+    }
+
+    /// 先通过、再等到过期(含 60 秒宽限)→ 拒。真的等时钟走过去。
+    #[test]
+    fn an_accepted_token_is_rejected_once_it_expires() {
+        let verifier = AppTokenVerifier::new_with_development_key();
+        let exp = unix_now() - 57;
+        let token = signed(&claims_expiring_at(exp));
+        assert!(verifier.verify_with_scope(&token).is_ok(), "还在宽限期内");
+        while unix_now() <= exp + 60 {
+            thread::sleep(Duration::from_millis(100));
+        }
+        for _ in 0..2 {
+            assert!(verifier.verify_with_scope(&token).is_err(), "过了宽限期");
+        }
+    }
+
+    /// 标准 claim 的态度:`nbf` 不校验(签发方不写它),带 `aud` 的拒(我们没配受众),缺 `exp` / `exp` 不合法的拒。
+    /// 每种都验两遍:第二遍和第一遍一样。
+    #[test]
+    fn registered_claims_are_judged_the_same_every_time() {
+        let verifier = AppTokenVerifier::new_with_development_key();
+        let with = |name: &str, value: Value| {
+            let mut claims = claims_expiring_at(unix_now() + 900);
+            claims[name] = value;
+            signed(&claims)
+        };
+        let mut without_exp = claims_expiring_at(0);
+        without_exp.as_object_mut().unwrap().remove("exp");
+        for (case, token, accepted) in [
+            ("nbf 在未来", with("nbf", json!(unix_now() + 3600)), true),
+            ("带 aud", with("aud", json!("someone-else")), false),
+            ("缺 exp", signed(&without_exp), false),
+            ("exp 是负数", with("exp", json!(-1)), false),
+            ("exp 是字符串", with("exp", json!("soon")), false),
+            ("sub 不是 UUID", with("sub", json!("alice")), false),
+            (
+                "scope 有闭集外的权限",
+                with("scope", json!(["widgets:fly"])),
+                false,
+            ),
+        ] {
+            for round in 1..=2 {
+                assert_eq!(
+                    verifier.verify_with_scope(&token).is_ok(),
+                    accepted,
+                    "{case},第 {round} 遍"
+                );
+            }
+        }
+    }
+
+    /// 多个线程一起验好令牌和坏令牌:各得各的结果。
+    #[test]
+    fn concurrent_verification_never_mixes_up_tokens() {
+        let verifier = AppTokenVerifier::new_with_development_key();
+        let tokens: Vec<(Uuid, String)> = (1..=8u128)
+            .map(|number| {
+                let id = Uuid::from_u128(number);
+                let mut claims = claims_expiring_at(unix_now() + 900);
+                claims["sub"] = json!(id);
+                (id, signed(&claims))
+            })
+            .collect();
+        thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..20 {
+                        for (id, token) in &tokens {
+                            let verified = verifier.verify_with_scope(token).unwrap();
+                            assert_eq!(verified.user.id, *id);
+                            let forged = format!("{token}x");
+                            assert!(verifier.verify_with_scope(&forged).is_err());
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    /// 只有完整验过的令牌进缓存;坏的、过期的、别的钥签的都不留,多少次都从头验。
+    #[test]
+    fn only_verified_tokens_are_remembered() {
+        let verifier = AppTokenVerifier::new_with_development_key();
+        let rogue = AppTokenSigner::try_new(ROGUE_PRIVATE)
+            .unwrap()
+            .mint_scoped(Uuid::nil(), "a", vec![], None, vec![], 900)
+            .unwrap();
+        let good = signed(&claims_expiring_at(unix_now() + 900));
+        for bad in [
+            "",
+            "not-a-token",
+            "a.b.c",
+            &rogue,
+            &format!("{good}x"),
+            &signed(&claims_expiring_at(unix_now() - 120)),
+        ] {
+            for _ in 0..2 {
+                assert!(verifier.verify_with_scope(bad).is_err(), "{bad}");
+            }
+        }
+        assert_eq!(verifier.verified.len(), 0);
+        for _ in 0..3 {
+            assert!(verifier.verify_with_scope(&good).is_ok());
+        }
+        assert_eq!(verifier.verified.len(), 1);
+    }
+
+    /// 命中缓存时只重判了 `exp`,因为校验配置里别的时间条件都没开。打开 `nbf` 或「提前拒绝」的话,命中那条路也要跟着判。
+    #[test]
+    fn expiry_is_the_only_time_rule() {
+        let validation = AppTokenVerifier::new_with_development_key().validation;
+        assert!(validation.validate_exp);
+        assert!(!validation.validate_nbf);
+        assert_eq!(validation.reject_tokens_expiring_in_less_than, 0);
     }
 
     /// NoopSigner:一调即 panic(拓扑不变量)。

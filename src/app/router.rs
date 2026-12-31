@@ -162,39 +162,37 @@ pub fn build_router(state: AppState, config: &Config, mount: Mount) -> Router {
                 "该路径不支持此方法",
             )
         })
-        // 内层中间件栈(tower 语义:后 .layer() 更外、请求最先过,故**自内向外**书写)。
+        // 内层中间件栈,**从外到内书写**(元组里第一个最外、请求最先过)。
+        // 合成一次 `.layer()` 而不是一层调一次:axum 每调一次就多包一层 `Route`,请求每过一层 `Route` 都要把里面剩下的
+        // 整条链(连同 handler 拿着的 `AppState`)重新克隆、装箱一遍,层数一多就是平方级的开销。
         // CORS / 安全响应头 / 限流刻意包在此栈**之外**(见下),好让限流 429、panic 500 等短路响应
         // 也带上 CORS 与安全头 —— 否则浏览器读不到跨域的错误响应。
-        //
-        // timeout:超时也走 ErrorBody JSON(tower-http TimeoutLayer 只给空体,故自己包一层)
-        .layer(middleware::from_fn(timeout_middleware))
-        // panic:兜底为 500 + ErrorBody JSON(原始 panic 信息只进日志,绝不泄露给客户端)。
-        // 本项目有意的取舍(见 AGENTS.md「CatchPanicLayer」):不依赖它保证任何性质(没有它 panic 的请求只是断连,
-        // 同样不泄露);自己的代码不调 `catch_unwind`,也已禁 unwrap、expect 都写 `# Panics`。
-        .layer(CatchPanicLayer::custom(handle_panic))
-        // 请求统计(后台监控页):包在 panic 兜底之外,panic 转成的 500 也记得到;
-        // 作为路由层中间件,读得到 MatchedPath(按路由模板聚合,不按带 id 的真实路径)。
-        .layer(middleware::from_fn(monitor::track_requests))
-        // Trace 必须在 panic/timeout **之外**:span 在它们之内才进得去。
-        // 放最内(旧接法)时,`handle_panic` 的 error! 是在 unwind 过 Trace 之后才打的、
-        // `timeout_or_408` 的 warn! 同理 —— 两条日志都不带 method/path/request_id,
-        // 而"原始细节只进日志"的范式恰恰指望这些细节能对回某个请求;且 unwind/取消会让
-        // `DefaultOnResponse` 根本不触发 → panic 与超时的请求**一条访问日志都没有**,
-        // 偏偏它们正是你要翻日志找的那些。仍在 SetRequestId 之内(span 要读 x-request-id 头)。
-        .layer(
+        .layer((
+            SetRequestIdLayer::x_request_id(MakeRequestUuid),
+            PropagateRequestIdLayer::x_request_id(),
+            // 鉴权:best-effort 解析 token(cookie 优先/Bearer 兜底),验过塞 AuthUser 进 extensions(无/非法不报错,下游决定)
+            middleware::from_fn_with_state(state.clone(), auth::authenticate),
+            // 可信反代跳数(TRUSTED_PROXY_HOPS)注入 extension,供 ClientContext 提取器解析真实客户端 IP
+            Extension(TrustedHops(config.trusted_proxy_hops)),
+            // Trace 必须在 panic/timeout **之外**:span 在它们之内才进得去。
+            // 放最内(旧接法)时,`handle_panic` 的 error! 是在 unwind 过 Trace 之后才打的、
+            // `timeout_or_408` 的 warn! 同理 —— 两条日志都不带 method/path/request_id,
+            // 而"原始细节只进日志"的范式恰恰指望这些细节能对回某个请求;且 unwind/取消会让
+            // `DefaultOnResponse` 根本不触发 → panic 与超时的请求**一条访问日志都没有**,
+            // 偏偏它们正是你要翻日志找的那些。仍在 SetRequestId 之内(span 要读 x-request-id 头)。
             TraceLayer::new_for_http()
                 .make_span_with(make_http_span)
                 .on_response(on_http_response),
-        )
-        // 可信反代跳数(TRUSTED_PROXY_HOPS)注入 extension,供 ClientContext 提取器解析真实客户端 IP
-        .layer(Extension(TrustedHops(config.trusted_proxy_hops)))
-        // 鉴权:best-effort 解析 token(cookie 优先/Bearer 兜底),验过塞 AuthUser 进 extensions(无/非法不报错,下游决定)
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            auth::authenticate,
-        ))
-        .layer(PropagateRequestIdLayer::x_request_id())
-        .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid));
+            // 请求统计(后台监控页):包在 panic 兜底之外,panic 转成的 500 也记得到;
+            // 作为路由层中间件,读得到 MatchedPath(按路由模板聚合,不按带 id 的真实路径)。
+            middleware::from_fn(monitor::track_requests),
+            // panic:兜底为 500 + ErrorBody JSON(原始 panic 信息只进日志,绝不泄露给客户端)。
+            // 本项目有意的取舍(见 AGENTS.md「CatchPanicLayer」):不依赖它保证任何性质(没有它 panic 的请求只是断连,
+            // 同样不泄露);自己的代码不调 `catch_unwind`,也已禁 unwrap、expect 都写 `# Panics`。
+            CatchPanicLayer::custom(handle_panic),
+            // timeout:超时也走 ErrorBody JSON(tower-http TimeoutLayer 只给空体,故自己包一层)
+            middleware::from_fn(timeout_middleware),
+        ));
 
     // 限流(opt-in,RATE_LIMIT_ENABLED):按 IP 令牌桶,超限 429 + 统一 ErrorBody。
     // 加在最外(请求最先过),IP 滥用在鉴权/业务前就挡。配了 Redis 时同一角色的多个实例共用一份额度。
@@ -228,28 +226,30 @@ pub fn build_router(state: AppState, config: &Config, mount: Mount) -> Router {
 
     // CORS + 安全响应头包在**最外**(限流之外):限流 429 / panic 500 等短路响应也带上它们
     // —— 否则浏览器读不到跨域的错误响应(429 body 被 CORS 挡),且这些响应缺安全头。
-    let router = router
-        .layer(SetResponseHeaderLayer::overriding(
-            HeaderName::from_static("x-content-type-options"),
-            HeaderValue::from_static("nosniff"),
-        ))
-        .layer(SetResponseHeaderLayer::overriding(
-            HeaderName::from_static("x-frame-options"),
-            HeaderValue::from_static("DENY"),
-        ))
-        .layer(SetResponseHeaderLayer::overriding(
-            HeaderName::from_static("referrer-policy"),
-            HeaderValue::from_static("no-referrer"),
-        ))
+    // 同上:从外到内书写,合成一层。
+    let router = router.layer((
+        cors_layer(config),
         // SSE 响应带 `X-Accel-Buffering: no`:前面的 nginx 看到它,只对**这一个响应**关缓冲、逐帧透传。
         // 把「事件流不许缓冲」写成显式约定,不依赖反代在缓冲模式下碰巧及时转发小帧(实测 nginx 1.31 会,
         // 但这不是它承诺的行为)。按 Content-Type 认,新加的 SSE 端点不用各自记得加;普通 JSON 响应不带,
         // 走反代默认的缓冲模式 —— 所以 nginx.conf 里不用整段 `proxy_buffering off`。
-        .layer(SetResponseHeaderLayer::if_not_present(
+        SetResponseHeaderLayer::if_not_present(
             HeaderName::from_static("x-accel-buffering"),
             sse_proxy_buffering,
-        ))
-        .layer(cors_layer(config));
+        ),
+        SetResponseHeaderLayer::overriding(
+            HeaderName::from_static("referrer-policy"),
+            HeaderValue::from_static("no-referrer"),
+        ),
+        SetResponseHeaderLayer::overriding(
+            HeaderName::from_static("x-frame-options"),
+            HeaderValue::from_static("DENY"),
+        ),
+        SetResponseHeaderLayer::overriding(
+            HeaderName::from_static("x-content-type-options"),
+            HeaderValue::from_static("nosniff"),
+        ),
+    ));
 
     // 文档端点(/docs、/api-docs/*)只在**非 prod** 暴露,prod 收起减少攻击面。
     let router = if config.app_environment.expose_docs() {
@@ -434,28 +434,21 @@ fn make_http_span(request: &Request) -> Span {
     let route = request
         .extensions()
         .get::<MatchedPath>()
-        .map(|m| m.as_str().to_owned())
-        .unwrap_or_default();
+        .map_or("", MatchedPath::as_str);
     // 鉴权中间件在 Trace 层之外先跑,验过的身份已在 extensions:user_id / tenant_id 进根 span,
-    // 该请求的每条日志都带上它们(未认证 / 平台上下文的字段留空)。
+    // 该请求的每条日志都带上它们(未认证 / 平台上下文没有值,字段就不出现)。
+    // 建 span 时一次给全,别事后 `span.record`:JSON 日志每补记一次,都要把已有的字段整段解析出来再重写一遍。
     let user = request.extensions().get::<AuthUser>();
-    let span = tracing::info_span!(
+    tracing::info_span!(
         "http",
         method = %request.method(),
         path = %request.uri().path(),
         route = %route,
         request_id = %request_id,
-        user_id = field::Empty,
-        tenant_id = field::Empty,
+        user_id = user.map(|user| field::display(user.id)),
+        tenant_id = user.and_then(|user| user.tenant_id).map(field::display),
         status = field::Empty,
-    );
-    if let Some(auth_user) = user {
-        span.record("user_id", field::display(auth_user.id));
-        if let Some(tenant_id) = auth_user.tenant_id {
-            span.record("tenant_id", field::display(tenant_id));
-        }
-    }
-    span
+    )
 }
 
 /// 请求完成日志(探针路径没有 span,跳过)。字段同 tower-http 的 DefaultOnResponse。
@@ -473,10 +466,18 @@ fn on_http_response(response: &Response, latency: Duration, span: &Span) {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{self, Write};
+    use std::mem;
+    use std::sync::Mutex;
+
     use super::*;
     use axum::body::{self, Body};
     use axum::routing::get;
     use tower::ServiceExt;
+    use tracing::{Dispatch, dispatcher};
+    use tracing_subscriber::fmt;
+    use tracing_subscriber::layer::SubscriberExt;
+    use uuid::Uuid;
 
     /// panic 必须被兜成统一的 ErrorBody JSON,且原始 panic 信息不泄露给客户端。
     #[tokio::test]
@@ -554,6 +555,99 @@ mod tests {
         let seen = seen.lock().unwrap().join(" ");
         assert!(seen.contains(&format!("user_id={user}")), "{seen}");
         assert!(seen.contains(&format!("tenant_id={tenant}")), "{seen}");
+    }
+
+    /// 收日志输出的缓冲(`fmt` 层的 writer)。
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl LogBuffer {
+        fn take(&self) -> String {
+            String::from_utf8(mem::take(&mut *self.0.lock().unwrap())).unwrap()
+        }
+    }
+
+    impl Write for LogBuffer {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// 走一遍「建 span → 响应 → 记访问日志」,返回打出来的那一行。
+    fn access_log_line(user: Option<AuthUser>, log_as_json: bool) -> String {
+        let buffer = LogBuffer::default();
+        let writer = buffer.clone();
+        let layer = fmt::layer()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || writer.clone());
+        let registry = tracing_subscriber::registry();
+        let subscriber: Dispatch = if log_as_json {
+            registry.with(layer.json()).into()
+        } else {
+            registry.with(layer).into()
+        };
+        dispatcher::with_default(&subscriber, || {
+            let mut request = Request::get("/api/v1/frontend/widgets?page=1")
+                .header("x-request-id", "r-1")
+                .body(Body::empty())
+                .unwrap();
+            if let Some(user) = user {
+                request.extensions_mut().insert(user);
+            }
+            let span = make_http_span(&request);
+            let _entered = span.enter();
+            let response = StatusCode::CREATED.into_response();
+            on_http_response(&response, Duration::from_millis(12), &span);
+        });
+        buffer.take()
+    }
+
+    /// 访问日志的一行**逐字**不变(日志采集按字段名取值):租户成员带用户和组织,平台上下文只带用户,没登录的两个都没有
+    /// (不是空串、也不是 null)。
+    #[test]
+    fn access_log_line_is_stable() {
+        let id = Uuid::from_u128(7);
+        let tenant = Uuid::from_u128(1);
+        let platform_admin = || AuthUser::new(id, "u".into(), vec![]);
+        let member = || platform_admin().in_tenant(tenant, vec![]);
+        let json_span = |identity: &str| {
+            format!(
+                r#"{{"method":"GET","path":"/api/v1/frontend/widgets","request_id":"r-1","route":"","status":201,{identity}"name":"http"}}"#
+            )
+        };
+        for (user, identity) in [
+            (
+                Some(member()),
+                format!(r#""tenant_id":"{tenant}","user_id":"{id}","#),
+            ),
+            (Some(platform_admin()), format!(r#""user_id":"{id}","#)),
+            (None, String::new()),
+        ] {
+            let span = json_span(&identity);
+            assert_eq!(
+                access_log_line(user, true),
+                format!(
+                    r#"{{"level":"INFO","fields":{{"message":"finished processing request","status":201,"latency_ms":12}},"target":"baserust::app::router","span":{span},"spans":[{span}]}}"#
+                ) + "\n"
+            );
+        }
+        for (user, identity) in [
+            (Some(member()), format!(" user_id={id} tenant_id={tenant}")),
+            (Some(platform_admin()), format!(" user_id={id}")),
+            (None, String::new()),
+        ] {
+            assert_eq!(
+                access_log_line(user, false),
+                format!(
+                    " INFO http{{method=GET path=/api/v1/frontend/widgets route= request_id=r-1{identity} status=201}}: \
+                     baserust::app::router: finished processing request status=201 latency_ms=12\n"
+                )
+            );
+        }
     }
 
     /// 横切错误契约:**超时也回统一 `ErrorBody`**(408 + `{code:"timeout"}`),不是空体。

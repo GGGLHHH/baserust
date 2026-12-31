@@ -214,3 +214,137 @@ async fn admin_login_rejects_non_admin_without_tokens() {
         "403 不得发任何 cookie"
     );
 }
+
+/// 不论在哪一层结束(正常 / 未登录 / 无权限 / 找不到 / 方法不对 / 参数不对 / 请求体不对),响应都带同一套头:
+/// 安全头、CORS、原样回传的 request-id、和实际字节数一致的 content-length;普通响应不带 `x-accel-buffering`。
+#[tokio::test]
+async fn every_outcome_carries_the_same_outer_headers() {
+    let (app, state) = setup().await;
+    let user = bearer(&state, "user").await;
+    let admin = bearer(&state, "admin").await;
+    for (method, uri, token, body, expected) in [
+        ("GET", "/health", None, "", StatusCode::OK),
+        ("HEAD", "/health", None, "", StatusCode::OK),
+        (
+            "GET",
+            "/api/v1/frontend/widgets",
+            Some(&user),
+            "",
+            StatusCode::OK,
+        ),
+        (
+            "GET",
+            "/api/v1/frontend/widgets",
+            None,
+            "",
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "GET",
+            "/api/v1/admin/auth/me",
+            None,
+            "",
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "GET",
+            "/api/v1/admin/auth/me",
+            Some(&user),
+            "",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "GET",
+            "/api/v1/admin/auth/me",
+            Some(&admin),
+            "",
+            StatusCode::OK,
+        ),
+        (
+            "GET",
+            "/api/v1/admin/auth/users",
+            Some(&admin),
+            "",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "GET",
+            "/api/v1/frontend/nope",
+            Some(&user),
+            "",
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "DELETE",
+            "/api/v1/frontend/widgets",
+            Some(&user),
+            "",
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            "GET",
+            "/api/v1/frontend/widgets?page=x",
+            Some(&user),
+            "",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "POST",
+            "/api/v1/public/auth/login",
+            None,
+            "{",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "POST",
+            "/api/v1/public/auth/login",
+            None,
+            r#"{"identifier":"","password":""}"#,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "POST",
+            "/api/v1/public/auth/login",
+            None,
+            r#"{"identifier":"user","password":"x"}"#,
+            StatusCode::UNAUTHORIZED,
+        ),
+    ] {
+        let case = format!("{method} {uri} → {expected}");
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("origin", "http://example.test")
+            .header("content-type", "application/json")
+            .header("x-request-id", "trace-1");
+        if let Some(token) = token {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+        let response = app
+            .clone()
+            .oneshot(builder.body(Body::from(body)).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected, "{case}");
+        let headers = response.headers().clone();
+        assert_eq!(headers["x-content-type-options"], "nosniff", "{case}");
+        assert_eq!(headers["x-frame-options"], "DENY", "{case}");
+        assert_eq!(headers["referrer-policy"], "no-referrer", "{case}");
+        assert_eq!(headers["access-control-allow-origin"], "*", "{case}");
+        assert_eq!(headers["x-request-id"], "trace-1", "{case}");
+        assert!(!headers.contains_key("x-accel-buffering"), "{case}");
+        let bytes = body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        if method == "HEAD" {
+            assert!(bytes.is_empty(), "{case}");
+            assert_eq!(headers["content-length"], "2", "{case}");
+        } else {
+            assert_eq!(
+                headers["content-length"],
+                bytes.len().to_string().as_str(),
+                "{case}"
+            );
+        }
+    }
+}

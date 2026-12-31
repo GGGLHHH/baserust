@@ -6,7 +6,7 @@
 use axum::body;
 use baserust::app::{AppAuthService, AppContentService, Mount};
 use baserust::features::auth::ScopedTenant;
-use baserust::features::tenants::{StaticMemberProfiles, TenantAdminService};
+use baserust::features::tenants::{MemberEnrichment, TenantAdminService};
 use baserust::infra::config::Config;
 use baserust::kernel::authorization::PermissionScope;
 use baserust::kernel::cache::Cache;
@@ -28,7 +28,7 @@ use tower::ServiceExt; // oneshot
 use uuid::Uuid;
 
 use baserust::app::adapters::{IdmAccountPlatformRoles, InProcessProfileDirectory};
-use baserust::app::{AppState, build_router};
+use baserust::app::{AppComponents, AppState, build_router};
 use baserust::features::auth::{AppTokenSigner, AppTokenVerifier};
 use baserust::features::phone_login::{CodeVerification, DevSmsSender, PhoneCodeService};
 use baserust::features::profile::{
@@ -111,7 +111,7 @@ async fn test_app() -> TestApp {
     ]);
 
     let bus: Arc<dyn EventBus> = Arc::new(MemoryEventBus::new());
-    let state = AppState {
+    let state = AppState::new(AppComponents {
         widgets: WidgetService::new(
             Arc::new(InMemoryWidgetRepo::new()),
             Arc::new(StaticUserDirectory::new()),
@@ -128,7 +128,7 @@ async fn test_app() -> TestApp {
             Arc::new(InMemoryUserRepo::new()),
             Arc::new(InMemoryRoleRepo::new()),
             Arc::new(InMemorySessionRepo::new()),
-            Arc::new(StaticMemberProfiles::new()),
+            MemberEnrichment::new_empty(),
             None,
         ),
         phone_codes: Arc::new(PhoneCodeService::new(
@@ -151,7 +151,7 @@ async fn test_app() -> TestApp {
         app_system_pool: None,
         content_system_pool: None,
         search_system_pool: None,
-    };
+    });
     let app = build_router(state, &Config::default(), Mount::Both);
 
     let owner = signer

@@ -4,7 +4,8 @@
 pub const BOUNDS_MS: [f64; 13] = [
     1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0, 10000.0,
 ];
-const SLOTS: usize = BOUNDS_MS.len() + 1;
+/// 桶数:[`BOUNDS_MS`] 各桶 + 溢出桶。
+pub const SLOTS: usize = BOUNDS_MS.len() + 1;
 
 /// 延迟直方图:[`BOUNDS_MS`] 各桶 + 溢出桶的累计计数。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -116,6 +117,19 @@ mod tests {
         assert_eq!(converted.total(), 2);
     }
 
+    /// 正好在桶界上的归下面那个桶;超过 10 秒的单独一桶,不和「5~10 秒」混在一起。
+    #[test]
+    fn values_land_in_the_first_bucket_that_holds_them() {
+        let mut histogram = Histogram::default();
+        for millis in [1.0, 1.01, 10_000.0, 10_000.1] {
+            histogram.record(millis);
+        }
+        assert_eq!(
+            histogram.counts(),
+            [1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1]
+        );
+    }
+
     #[test]
     fn empty_has_no_quantile() {
         assert_eq!(Histogram::default().quantile(0.95), None);
@@ -129,6 +143,18 @@ mod tests {
         }
         let p50 = histogram.quantile(0.5).unwrap();
         assert!((5.0..=10.0).contains(&p50), "p50={p50}");
+    }
+
+    /// 桶内按比例插值:(0, 1] 和 (25, 50] 各 10 个。
+    #[test]
+    fn quantiles_are_interpolated_between_the_bounds_of_a_bucket() {
+        let mut histogram = Histogram::default();
+        for _ in 0..10 {
+            histogram.record(0.5);
+            histogram.record(30.0);
+        }
+        let quantiles = [0.25, 0.5, 0.75, 1.0].map(|quantile| histogram.quantile(quantile));
+        assert_eq!(quantiles, [Some(0.5), Some(1.0), Some(37.5), Some(50.0)]);
     }
 
     #[test]

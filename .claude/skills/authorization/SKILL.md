@@ -20,6 +20,8 @@ No `if role == "owner"` / `roles.contains(...)` in a handler. Effective auth = `
 | denial | **403** | filtered list / single-row **404** |
 | in OpenAPI | oauth2 scope on the op | **nothing** (prose + the 404 only) |
 
+Writes take the same filter: the handler passes `owner_filter()` down (`write_owner` in widget) and the repo puts it in the `WHERE` of the `UPDATE`, so "not yours" is simply 0 rows → 404. Don't read the row first just to compare owners — that is an extra transaction and a gap between check and write. Error order stays 404 before 422 before 409: invalid input never reaches the statement, so `WidgetService::update` reads the row once in that case only.
+
 Non-owner hitting a row that exists → **404, not 403** (404 hides existence; 403 leaks it). A *new* endpoint that wrongly 403s is caught by **no** test — your copied test asserts whatever you wrote. Judgment, not test-enforced.
 
 ## read:all *switches ownership mode*, it isn't a gate
@@ -71,7 +73,7 @@ Doc `security` is **injected from `operation_permissions`** after `split_for_par
 - **防接管(分级,最重要)**:对**目标账号持有平台角色**的写操作 —— 账号接口(改信息 / 改资料 / 改角色 / 重置密码 / 删除)、平台成员接口(改角色 / 移出)、组织内成员接口(改角色 / 移出)—— 按目标**最高**的平台角色要权限:owner / superadmin → `platform:superadmins`(只有所有者;所以超管之间不能互相管,超管经后台也动不了自己的账号,自助走 `/me`),其余平台角色(含闭集外名字)→ `platform:roles`。判定在 `platform_authority_required` + `Policy::require_platform_role_authority(actor, scope, target_raw_roles)`;不在 users 模块的 handler 经组合根 `AppState::guard_platform_account`。
   - 目标角色用 **`user_roles` 原始名**(`raw_role_names`),**闭集外的名字算平台角色**(`holds_platform_role`,fail-closed);别用 `AdminUserView.roles`(lossy 读模型,脏数据会让闸失明)。
   - 组织内接口**先确认是本租户成员再判**(别的租户的人仍 404,不借 403 泄露他持平台角色);组织内「按用户名加成员」也判(加进来就移不走);平台 PUT 成员只在「已是成员 = 改角色」时判,平台管理员把人加进新组织不算动他。
-  - 成员视图带 `manage_permission`(管他额外要的权限,同一个函数算;批量按角色名查持有者,不逐个查)和兼容字段 `holds_platform_role`,前端据此隐藏按钮。
+  - 成员视图带 `manage_permission`(管他额外要的权限,同一个函数算;平台角色经端口 `MemberPlatformRoles` 按本页的账号批量现读,不逐个查)和兼容字段 `holds_platform_role`,前端据此隐藏按钮。
   - app 进程的 `PUT /profiles/{id}` 查不到目标角色,改别人一律要最高一级 `platform:superadmins`(登记在 `CONDITIONAL_PERMISSIONS`);平台管理员 / 超管改别人的资料走后台接口(那里按目标分级)。
   - 这道闸看目标数据,是 handler 里的条件闸,**不进 `operation_permissions` / OpenAPI security**(文档只在 403 描述里写)。前端按 `/permissions/me` 的权限点判断(账号看 `roles` 分级,成员看 `manage_permission`),后端兜底 403。
 - **系统所有者是隐藏账号**(`HIDDEN_PLATFORM_ROLES`):不是权限问题,是可见性 —— 任何列表 / 搜索 / 选择器 / 登录日志 / 统计都不含它(对任何调用者,包括它自己),后台按 id 动它 → **404**(先于防接管闸与任何写,不是 403)。新接口照做:search 投影查询传 `exclude_platform_roles`、idm 列表把隐藏角色加进 `roles_none`、按 id 先 `reject_hidden`;别的进程 / 派生模块用 `AppState.hidden_accounts`。`raw_role_names` / 防接管闸看的原始角色名**不**隐藏它(闸要靠它认出 owner)。

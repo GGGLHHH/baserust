@@ -27,27 +27,27 @@ impl ContentAvatarProbe {
 #[async_trait]
 impl AvatarProbe for ContentAvatarProbe {
     async fn probe(&self, content_id: Uuid) -> Result<Option<AvatarInfo>, AppError> {
-        let scope = ContentScope::Personal;
-        let stored_content = match self.contents.get_content(scope, content_id).await {
-            Ok(stored_content) => stored_content,
+        let opened = match self
+            .contents
+            .open_content(ContentScope::Personal, content_id)
+            .await
+        {
+            Ok(opened) => opened,
             Err(ContentError::NotFound) => return Ok(None),
             Err(other) => return Err(other.into()),
         };
         // ready 集合与库的 confirm 幂等集合一致(Uploaded|Processed|Archived = 已销账可读)。
         let ready = matches!(
-            stored_content.status,
+            opened.content.status,
             ContentStatus::Uploaded | ContentStatus::Processed | ContentStatus::Archived
         );
+        let owner_id = opened.content.owner_id;
         // mime 取 content_metadata(用户声明,prepare 时即写);行在而 metadata 缺 → None(非错误)。
-        let mime_type = match self.contents.get_content_metadata(scope, content_id).await {
-            Ok(metadata) => metadata.mime_type,
-            Err(ContentError::NotFound) => None,
-            Err(other) => return Err(other.into()),
-        };
+        let metadata = opened.into_metadata()?;
         Ok(Some(AvatarInfo {
-            mime_type,
+            mime_type: metadata.and_then(|metadata| metadata.mime_type),
             ready,
-            owner_id: stored_content.owner_id,
+            owner_id,
         }))
     }
 }

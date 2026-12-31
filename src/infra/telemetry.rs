@@ -193,7 +193,7 @@ pub async fn record_consumer_pending(consumer: &Consumer<PullConsumerConfig>, na
 /// projector 定时查积压的间隔。
 pub const CONSUMER_INFO_INTERVAL: Duration = Duration::from_secs(15);
 
-/// 处理一条消息的 span(其下挂 PG 调用等子 span;日志按它关联到某条消息)。
+/// 投影器落一次库的 span:一条消息,或者整批应用时的一批(其下挂 PG 调用等子 span)。
 #[must_use]
 pub fn projector_span(projector: &str) -> Span {
     tracing::info_span!("projector.apply", projector)

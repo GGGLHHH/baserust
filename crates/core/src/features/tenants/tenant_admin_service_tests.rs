@@ -2,8 +2,13 @@
 //! `mod tests`(测试比产品代码还长;这样 `tenant_admin_service.rs` 仍是单文件的叶子模块)。
 
 use super::*;
+use crate::features::tenants::static_member_platform_roles::StaticMemberPlatformRoles;
 use crate::features::tenants::static_member_profiles::StaticMemberProfiles;
+use crate::kernel::authorization::Permission;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tokio::sync::Barrier;
+use tokio::time as tokio_time;
 
 use idm::{
     InMemoryMemberRepo, InMemoryRoleRepo, InMemorySessionRepo, InMemoryTenantRepo,
@@ -19,7 +24,10 @@ fn new_user<'fields>(username: &'fields str, email: Option<&'fields str>) -> New
     }
 }
 
-use crate::features::tenants::ports::{MemberSearchPage, MemberSearchRow, MemberSearchSort};
+use crate::features::tenants::ports::{
+    MemberPlatformRoles, MemberProfile, MemberProfiles, MemberSearchPage, MemberSearchRow,
+    MemberSearchSort,
+};
 use crate::kernel::pagination::PageInfo;
 use crate::kernel::sort_order::SortOrder;
 
@@ -63,7 +71,7 @@ async fn env_with(search: Option<Arc<dyn MemberSearchIndex>>) -> Env {
         users.clone(),
         roles.clone(),
         sessions.clone(),
-        Arc::new(StaticMemberProfiles::new()),
+        MemberEnrichment::new_empty(),
         search,
     );
     Env {
@@ -266,7 +274,7 @@ async fn put_member_falls_back_to_set_roles_on_conflict() {
         env.users.clone(),
         env.roles.clone(),
         env.sessions.clone(),
-        Arc::new(StaticMemberProfiles::new()),
+        MemberEnrichment::new_empty(),
         None,
     );
     let member = racy
@@ -688,4 +696,324 @@ async fn hidden_owner_excluded_from_members_and_404_by_id() {
             .is_none()
     );
     assert!(active(&env, "boss-home").await);
+}
+
+/// 资料来源坏了。
+struct BrokenProfiles;
+
+#[async_trait::async_trait]
+impl MemberProfiles for BrokenProfiles {
+    async fn batch(&self, _: &[Uuid]) -> Result<HashMap<Uuid, MemberProfile>, AppError> {
+        Err(AppError::Conflict("profiles".into()))
+    }
+}
+
+/// 平台角色来源坏了。
+struct BrokenPlatformRoles;
+
+#[async_trait::async_trait]
+impl MemberPlatformRoles for BrokenPlatformRoles {
+    async fn batch(&self, _: &[Uuid]) -> Result<HashMap<Uuid, Vec<String>>, AppError> {
+        Err(AppError::Conflict("roles".into()))
+    }
+}
+
+/// idm 的角色仓储坏了。
+struct BrokenRoles;
+
+#[async_trait::async_trait]
+impl RoleRepo for BrokenRoles {
+    async fn upsert(&self, _: NewRole<'_>, _: Option<&str>) -> Result<Uuid, IdmError> {
+        unreachable!("取成员视图用不到")
+    }
+    async fn grant(&self, _: idm::RoleGrant, _: Option<&str>) -> Result<(), IdmError> {
+        unreachable!("取成员视图用不到")
+    }
+    async fn roles_for_user(&self, _: Uuid) -> Result<Vec<String>, IdmError> {
+        Err(IdmError::Conflict("roles".into()))
+    }
+    async fn roles_for_users(&self, _: &[Uuid]) -> Result<HashMap<Uuid, Vec<String>>, IdmError> {
+        unreachable!("取成员视图用不到")
+    }
+    async fn list(&self) -> Result<Vec<idm::Role>, IdmError> {
+        unreachable!("取成员视图用不到")
+    }
+    async fn set_roles(&self, _: Uuid, _: &[Uuid], _: Option<&str>) -> Result<(), IdmError> {
+        unreachable!("取成员视图用不到")
+    }
+}
+
+/// 单个成员的视图,几处同时出问题时报哪一个:不是成员 / 账号已删(404)→ 资料读不到 → 平台角色读不到。
+#[tokio::test]
+async fn single_member_errors_surface_in_a_fixed_order() {
+    let env = env_with(None).await;
+    let acme = tenant(&env, "acme").await;
+    let bob = account(&env, "bob").await;
+    let gone = account(&env, "gone").await;
+    for user in [bob, gone] {
+        env.members
+            .add(member_key(acme, user), &[], None)
+            .await
+            .unwrap();
+    }
+    env.users.soft_delete(gone, None).await.unwrap();
+    let outsider = account(&env, "outsider").await;
+    let outcome = async |profiles_ok: bool, roles_ok: bool, user: Uuid| {
+        let profiles: Arc<dyn MemberProfiles> = if profiles_ok {
+            Arc::new(StaticMemberProfiles::new())
+        } else {
+            Arc::new(BrokenProfiles)
+        };
+        let roles: Arc<dyn RoleRepo> = if roles_ok {
+            env.roles.clone()
+        } else {
+            Arc::new(BrokenRoles)
+        };
+        let service = TenantAdminService::new(
+            env.tenants.clone(),
+            env.members.clone(),
+            env.users.clone(),
+            roles,
+            env.sessions.clone(),
+            MemberEnrichment {
+                profiles,
+                ..MemberEnrichment::new_empty()
+            },
+            None,
+        );
+        match service.member_view(acme, user).await {
+            Ok(view) => view.username,
+            Err(AppError::NotFound) => "404".to_owned(),
+            Err(AppError::Conflict(source)) => source,
+            Err(other) => panic!("没料到的错误: {other:?}"),
+        }
+    };
+    assert_eq!(outcome(true, true, bob).await, "bob");
+    assert_eq!(outcome(true, false, bob).await, "roles");
+    assert_eq!(outcome(false, true, bob).await, "profiles");
+    assert_eq!(outcome(false, false, bob).await, "profiles");
+    assert_eq!(outcome(false, false, gone).await, "404");
+    assert_eq!(outcome(false, false, outsider).await, "404");
+}
+
+/// 成员列表的补充数据出错时报哪一个:资料在前、平台角色在后,两个都坏报资料的;本页没有人就不看平台角色(它坏了照样是空页)。
+/// 投影路和 idm 直查路一样。
+#[tokio::test]
+async fn enrichment_errors_surface_in_a_fixed_order() {
+    let env = env_with(None).await;
+    let acme = tenant(&env, "acme").await;
+    let empty = tenant(&env, "empty").await;
+    let bob = account(&env, "bob").await;
+    env.service
+        .put_member(acme, bob, &[RoleName::User], None)
+        .await
+        .unwrap();
+    let row = MemberSearchRow {
+        user_id: bob,
+        username: "bob".into(),
+        email: None,
+        display_name: None,
+        roles: vec!["user".into()],
+        status: Some("active".into()),
+        added_at: None,
+    };
+    let service = |rows: Option<Vec<MemberSearchRow>>, profiles_ok: bool, roles_ok: bool| {
+        let profiles: Arc<dyn MemberProfiles> = if profiles_ok {
+            Arc::new(StaticMemberProfiles::new())
+        } else {
+            Arc::new(BrokenProfiles)
+        };
+        let platform_roles: Arc<dyn MemberPlatformRoles> = if roles_ok {
+            Arc::new(StaticMemberPlatformRoles::new())
+        } else {
+            Arc::new(BrokenPlatformRoles)
+        };
+        TenantAdminService::new(
+            env.tenants.clone(),
+            env.members.clone(),
+            env.users.clone(),
+            env.roles.clone(),
+            env.sessions.clone(),
+            MemberEnrichment {
+                profiles,
+                platform_roles,
+            },
+            rows.map(|rows| Arc::new(FakeIndex(rows)) as Arc<dyn MemberSearchIndex>),
+        )
+    };
+    let failure = async |service: TenantAdminService, tenant: TenantId| match service
+        .list_members(tenant, &ListMembers::default(), page())
+        .await
+    {
+        Ok(_) => None,
+        Err(AppError::Conflict(source)) => Some(source),
+        Err(other) => panic!("没料到的错误: {other:?}"),
+    };
+    for projection in [Some(vec![row]), None] {
+        let with = |profiles_ok, roles_ok| service(projection.clone(), profiles_ok, roles_ok);
+        assert_eq!(failure(with(true, true), acme).await, None);
+        assert_eq!(
+            failure(with(true, false), acme).await.as_deref(),
+            Some("roles")
+        );
+        assert_eq!(
+            failure(with(false, true), acme).await.as_deref(),
+            Some("profiles")
+        );
+        assert_eq!(
+            failure(with(false, false), acme).await.as_deref(),
+            Some("profiles")
+        );
+    }
+    for projection in [Some(vec![]), None] {
+        let listing = service(projection, true, false)
+            .list_members(empty, &ListMembers::default(), page())
+            .await
+            .unwrap();
+        assert!(listing.items.is_empty());
+        assert!(matches!(
+            listing.page_info,
+            PageInfo::Offset { total: Some(0), .. }
+        ));
+    }
+}
+
+/// 投影里的一行普通成员。
+fn projected(user_id: Uuid, username: &str) -> MemberSearchRow {
+    MemberSearchRow {
+        user_id,
+        username: username.into(),
+        email: None,
+        display_name: None,
+        roles: vec!["user".into()],
+        status: Some("active".into()),
+        added_at: None,
+    }
+}
+
+/// 管一个成员额外要什么权限,只看端口给的原始平台角色名:按最高一级定,闭集外的名字照样算(fail-closed),
+/// 错放进来的组织角色名不算。投影路和 idm 直查路一样。
+#[tokio::test]
+async fn list_flags_members_by_their_raw_platform_roles() {
+    let env = env_with(None).await;
+    let acme = tenant(&env, "acme").await;
+    let cases: [(&str, &[&str], bool, Option<Permission>); 6] = [
+        ("plain", &[], false, None),
+        (
+            "helper",
+            &["platform_admin"],
+            true,
+            Some(Permission::PlatformRoles),
+        ),
+        (
+            "chief",
+            &["platform_admin", "superadmin"],
+            true,
+            Some(Permission::PlatformSuperadmins),
+        ),
+        ("legacy", &["editor"], true, Some(Permission::PlatformRoles)),
+        ("misfiled", &["admin"], false, None),
+        (
+            "both",
+            &["admin", "editor"],
+            true,
+            Some(Permission::PlatformRoles),
+        ),
+    ];
+    let mut roles = HashMap::new();
+    let mut rows = Vec::new();
+    for (name, names, ..) in cases {
+        let id = account(&env, name).await;
+        env.service
+            .put_member(acme, id, &[RoleName::User], None)
+            .await
+            .unwrap();
+        rows.push(projected(id, name));
+        if !names.is_empty() {
+            roles.insert(id, names.iter().map(|name| name.to_string()).collect());
+        }
+    }
+    let enrichment = MemberEnrichment {
+        profiles: Arc::new(StaticMemberProfiles::new()),
+        platform_roles: Arc::new(StaticMemberPlatformRoles(roles)),
+    };
+    for search in [
+        Some(Arc::new(FakeIndex(rows)) as Arc<dyn MemberSearchIndex>),
+        None,
+    ] {
+        let service = TenantAdminService::new(
+            env.tenants.clone(),
+            env.members.clone(),
+            env.users.clone(),
+            env.roles.clone(),
+            env.sessions.clone(),
+            enrichment.clone(),
+            search,
+        );
+        let listing = service
+            .list_members(acme, &ListMembers::default(), page())
+            .await
+            .unwrap();
+        assert_eq!(listing.items.len(), cases.len());
+        for (name, _, holds, permission) in cases {
+            let member = listing
+                .items
+                .iter()
+                .find(|member| member.username == name)
+                .unwrap();
+            assert_eq!(
+                (member.holds_platform_role, member.manage_permission),
+                (holds, permission),
+                "{name}"
+            );
+        }
+    }
+}
+
+/// 两边都到了才放行:只有同时发出去才走得完。
+struct Rendezvous(Barrier);
+
+#[async_trait::async_trait]
+impl MemberProfiles for Rendezvous {
+    async fn batch(&self, _: &[Uuid]) -> Result<HashMap<Uuid, MemberProfile>, AppError> {
+        self.0.wait().await;
+        Ok(HashMap::new())
+    }
+}
+
+#[async_trait::async_trait]
+impl MemberPlatformRoles for Rendezvous {
+    async fn batch(&self, _: &[Uuid]) -> Result<HashMap<Uuid, Vec<String>>, AppError> {
+        self.0.wait().await;
+        Ok(HashMap::new())
+    }
+}
+
+/// 资料和平台角色是同时去取的,不是取完一样再取另一样。
+#[tokio::test]
+async fn list_fetches_profiles_and_platform_roles_together() {
+    let env = env_with(None).await;
+    let acme = tenant(&env, "acme").await;
+    let rendezvous = Arc::new(Rendezvous(Barrier::new(2)));
+    let service = TenantAdminService::new(
+        env.tenants.clone(),
+        env.members.clone(),
+        env.users.clone(),
+        env.roles.clone(),
+        env.sessions.clone(),
+        MemberEnrichment {
+            profiles: rendezvous.clone(),
+            platform_roles: rendezvous,
+        },
+        Some(Arc::new(FakeIndex(vec![projected(Uuid::now_v7(), "bob")]))),
+    );
+    let filter = ListMembers::default();
+    let listing = tokio_time::timeout(
+        Duration::from_secs(5),
+        service.list_members(acme, &filter, page()),
+    )
+    .await
+    .expect("一样等着另一样:没有同时取")
+    .unwrap();
+    assert_eq!(listing.items.len(), 1);
 }

@@ -33,6 +33,7 @@ use std::sync::Arc;
 
 use baserust::kernel::authorization::{Permission, Policy};
 use content::ObjectStore as _;
+use http_support::faulty_contents::{Broken, FaultyContents};
 use http_support::{
     ADMIN, Client, PASSWORD, TestServer, USER, admin_scoped, expect, expect_error, expect_json,
     mint, user_token,
@@ -1240,6 +1241,38 @@ async fn cross_user_access_is_404_and_has_no_effect() {
     .await;
 }
 
+/// 归属先于就绪判断:别人还没传完的内容答 404,不答 409 —— 409 等于告诉他「这个 id 存在」。本人照常 409。
+/// 仅建账(没有对象)和两步上传开了账没传字节的,两种都看。
+#[tokio::test]
+async fn foreign_content_is_404_even_when_not_ready() {
+    let server = start_owner_policy().await;
+    let alice = new_user(&server);
+    let bob = new_user(&server);
+    let raw = create(&alice, json!({ "name": "raw" })).await;
+    let prepared = expect_json(
+        alice
+            .post_json(&format!("{CONTENTS}/upload-url"), &json!({ "name": "p" }))
+            .await,
+        StatusCode::CREATED,
+    )
+    .await;
+    let prepared = string_of(&prepared["content"]["id"]);
+    for id in [&raw, &prepared] {
+        for path in ["download", "preview"] {
+            let path = format!("{CONTENTS}/{id}/{path}");
+            expect_error(bob.get(&path).await, StatusCode::NOT_FOUND, "not_found").await;
+            expect_error(alice.get(&path).await, StatusCode::CONFLICT, "conflict").await;
+        }
+        let confirm = format!("{CONTENTS}/{id}/confirm-upload");
+        expect_error(
+            bob.post_empty(&confirm).await,
+            StatusCode::NOT_FOUND,
+            "not_found",
+        )
+        .await;
+    }
+}
+
 /// 只读 viewer 看不到别人的(404),也建不了(403)。
 #[tokio::test]
 async fn viewer_without_all_mode_sees_only_own() {
@@ -1548,6 +1581,82 @@ async fn two_step_upload_full_flow() {
         expect_bytes(user.get(&format!("{CONTENTS}/{id}/download")).await).await,
         b"two-step bytes"
     );
+}
+
+/// 只有元数据读不出来时,**用得到它的端点**才答 500;列对象、销账用不到,照常。预览不知道类型就当成不安全、改走下载,
+/// 而下载要文件名,所以也是 500。别人的 404、没传完的 409 仍排在前面;读不出来的那次改元数据不会把类型写丢。
+#[tokio::test]
+async fn unreadable_metadata_fails_only_the_endpoints_that_use_it() {
+    let faulty = Arc::new(FaultyContents::default());
+    let store = Arc::new(content::InMemoryObjectStore::new());
+    let (contents, blobs) = (Arc::clone(&faulty), Arc::clone(&store));
+    let server = TestServer::start_with(move |state| {
+        state.policy = Arc::new(owner_policy());
+        let objects = Arc::new(content::InMemoryObjectRepo::new());
+        state.contents = AppContentService::new(contents, objects, blobs, "memory");
+    })
+    .await;
+    let alice = new_user(&server);
+    let bob = new_user(&server);
+    let uploaded = upload_id(&alice, "a.png", "image/png", b"png").await;
+    let prepared = expect_json(
+        alice
+            .post_json(
+                &format!("{CONTENTS}/upload-url"),
+                &json!({ "file_name": "b.png", "mime_type": "image/png" }),
+            )
+            .await,
+        StatusCode::CREATED,
+    )
+    .await;
+    let pending = string_of(&prepared["content"]["id"]);
+    let renamed = json!({ "tags": [], "file_name": "renamed.png" });
+
+    faulty.set_broken(Broken::Metadata);
+    let internal = (StatusCode::INTERNAL_SERVER_ERROR, "internal");
+    for (id, (status, code)) in [
+        (&uploaded, internal),
+        (&pending, (StatusCode::CONFLICT, "conflict")),
+    ] {
+        let path = |name: &str| format!("{CONTENTS}/{id}/{name}");
+        for name in ["download", "preview"] {
+            expect_error(alice.get(&path(name)).await, status, code).await;
+        }
+        let (status, code) = internal;
+        expect_error(alice.get(&path("metadata")).await, status, code).await;
+        let put = alice.put_json(&path("metadata"), &renamed).await;
+        expect_error(put, status, code).await;
+        let objects = expect_json(alice.get(&path("objects")).await, StatusCode::OK).await;
+        assert_eq!(objects.as_array().unwrap().len(), 1);
+
+        for name in ["download", "preview", "metadata", "objects"] {
+            let foreign = bob.get(&path(name)).await;
+            expect_error(foreign, StatusCode::NOT_FOUND, "not_found").await;
+        }
+        let foreign = bob.put_json(&path("metadata"), &renamed).await;
+        expect_error(foreign, StatusCode::NOT_FOUND, "not_found").await;
+        let foreign = bob.post_empty(&path("confirm-upload")).await;
+        expect_error(foreign, StatusCode::NOT_FOUND, "not_found").await;
+    }
+
+    // 销账:没传字节 409,传了照样翻状态,重复销账也不受影响
+    let confirm = format!("{CONTENTS}/{pending}/confirm-upload");
+    let early = alice.post_empty(&confirm).await;
+    expect_error(early, StatusCode::CONFLICT, "conflict").await;
+    let key = string_of(&prepared["object"]["object_key"]);
+    let request = content::UploadRequest::new(key);
+    let bytes = Bytes::from_static(b"png");
+    store.upload(request, bytes).await.unwrap();
+    for _ in 0..2 {
+        let confirmed = expect_json(alice.post_empty(&confirm).await, StatusCode::OK).await;
+        assert_eq!(confirmed["status"], "uploaded");
+    }
+
+    faulty.set_broken(Broken::Nothing);
+    let metadata = alice.get(&format!("{CONTENTS}/{uploaded}/metadata")).await;
+    let metadata = expect_json(metadata, StatusCode::OK).await;
+    assert_eq!(metadata["mime_type"], "image/png");
+    assert_eq!(metadata["file_name"], "a.png");
 }
 
 // ───────────────────────────── presign 后端(307) ─────────────────────────────

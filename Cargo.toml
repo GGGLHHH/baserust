@@ -23,11 +23,13 @@ members = ["crates/core"]
 [workspace.dependencies]
 # idm 认证**领域/服务库**(独立 repo github.com/GGGLHHH/rust-idm,零 HTTP),git tag 锁版本。
 # 本地联调 idm 时临时改回 `path = "../rust-idm"`;稳定走 tag。
-idm = { git = "https://github.com/GGGLHHH/rust-idm", tag = "v0.12.0" }
+# 0.13.0 还没打 tag,先钉提交;rust-idm 发版后换成 tag = "v0.13.0"。
+idm = { git = "https://github.com/GGGLHHH/rust-idm", rev = "5e1e6f930813c2508748d8be5740a142ed71b5b2" }
 # content 内容/对象存储**领域/服务库**(独立 repo github.com/GGGLHHH/rust-content,零 HTTP):
 # app 拥有 HTTP 边界 + minio/S3 接线 + OpenAPI + authz。本地联调时临时改回 `path = "../rust-content"`
 # (注意 path 依赖期间 docker compose build 不可用 —— 路径在构建上下文外);稳定走 tag。
-content = { git = "https://github.com/GGGLHHH/rust-content", tag = "v0.6.0" }
+# 0.7.0 同理,发版后换成 tag = "v0.7.0"。
+content = { git = "https://github.com/GGGLHHH/rust-content", rev = "2c338d176c3e966446dbf8f99243b4543a0f6847" }
 
 # lint 配置(替 .golangci.yml):clippy + 编译器内置 lint 一处声明,两个 crate 共用
 [workspace.lints.rust]
@@ -144,6 +146,9 @@ aws-sdk-s3 = { version = "1", default-features = false, features = ["default-htt
 # AppTokenSigner 私钥签发 / AppTokenVerifier 公钥验签,实现 idm 的 TokenSigner/TokenVerifier 端口)。
 # 签发只在 idm 进程,app 只持公钥。claim 由 app 显式拥有,要换 KMS/轮换 kid 改这两个类型。
 jsonwebtoken = { version = "12", features = ["aws_lc_rs"] }
+# 验过的 access token 按摘要记在进程内,有效期内不重复验签(features/auth/adapters/verified_token_cache.rs)。
+# idm / content / aws-sdk 已经带进来同一个版本,提直接零额外编译。
+sha2 = { version = "0.11", default-features = false }
 
 # seed 数据源:toml(避开已废弃的 serde_yaml;dtolnay 维护、与 serde 同源)
 toml = "1.2"

@@ -1,17 +1,19 @@
 //! 连接池的超时与保活策略(`infra::pg::connect_pool`)打真 PG:
-//! 池满了几秒内报 `PoolTimedOut`(而不是等满 30 秒)、请求路径的语句有时限而后台池没有、`LISTEN` 连接不受语句时限
+//! 池满了几秒内报 `PoolTimedOut`(而不是等满 30 秒)、请求路径的语句有时限而后台池没有、后台池等锁有时限、`LISTEN` 连接不受语句时限
 //! 影响、空闲的死连接在交给调用方之前被换掉。
 //!
 //! 仅 `--features pg-conformance`(`just test-pg`)。只用 app 运行时账号连共享测试库,不建表、不留数据。
 #![cfg(feature = "pg-conformance")]
 
 use std::env;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use baserust::features::widget::{EventBus, PgEventBus, WidgetEvent};
+use baserust::features::widget::{BrokerEventBus, EventBus, WidgetEvent};
 use baserust::infra::pg::{self, PoolTuning, PoolUsage};
-use baserust::kernel::tenant_id::DEFAULT_TENANT_ID;
+use baserust::kernel::tenant_id::TenantId;
 use sqlx::PgPool;
+use tokio::sync::watch;
 use tokio::time;
 use uuid::Uuid;
 
@@ -54,8 +56,9 @@ async fn terminate_backend(pid: i32) {
 /// 池里的连接都被占着:等到 `acquire_timeout` 就报 `PoolTimedOut`,并且认得出来(HTTP 侧据此回 503)。
 #[tokio::test]
 async fn exhausted_pool_fails_fast_with_pool_timeout() {
+    // 第一条连接也受这个时限管(建连接算在等连接里):太短的话,机器忙的时候连第一条都来不及建。
     let tuning = PoolTuning {
-        acquire_timeout: Duration::from_millis(300),
+        acquire_timeout: Duration::from_secs(1),
         ..request_tuning()
     };
     let pool = pool(1, tuning).await;
@@ -69,7 +72,7 @@ async fn exhausted_pool_fails_fast_with_pool_timeout() {
         "应是 PoolTimedOut: {error:?}"
     );
     assert!(
-        waited >= Duration::from_millis(250) && waited < Duration::from_secs(3),
+        waited >= Duration::from_millis(900) && waited < Duration::from_secs(4),
         "应在 acquire_timeout 前后放弃,实际等了 {waited:?}"
     );
     assert!(pg::is_pool_timeout(&anyhow::Error::from(error)));
@@ -134,7 +137,8 @@ async fn request_pool_applies_the_production_statement_timeout() {
     pool.close().await;
 }
 
-/// `LISTEN` 连接(`PgEventBus` 的订阅,SSE 用)等通知的时间不算语句执行:等得比语句时限久,照样收得到事件。
+/// `LISTEN` 连接(事件总线的后台任务用,连接参数和请求路径的池一样)等通知的时间不算语句执行:等得比语句时限久,
+/// 照样收得到事件。
 #[tokio::test]
 async fn listen_connection_outlives_the_statement_timeout() {
     let tuning = PoolTuning {
@@ -142,33 +146,73 @@ async fn listen_connection_outlives_the_statement_timeout() {
         ..request_tuning()
     };
     let pool = pool(2, tuning).await;
-    let bus = PgEventBus::new(pool.clone());
-    let mut subscription = bus.subscribe().await.expect("订阅");
+    let bus = Arc::new(BrokerEventBus::new_with_postgres(pool.clone()));
+    let (shutdown, receiver) = watch::channel(false);
+    let receiving = tokio::spawn(bus.clone().run(receiver));
+    // 共享测试库上别的测试也在往同一个频道发事件:用自己的租户,只收自己的。
+    let tenant = TenantId::try_new(Uuid::now_v7()).unwrap();
+    let mut subscription = bus.subscribe(tenant).await.expect("订阅");
 
     time::sleep(Duration::from_millis(1200)).await;
-    let id = Uuid::now_v7();
-    bus.publish(WidgetEvent::Deleted {
-        tenant_id: DEFAULT_TENANT_ID,
-        id,
+    let event = WidgetEvent::Deleted {
+        tenant_id: tenant,
+        id: Uuid::now_v7(),
         created_by: None,
-    })
-    .await;
-
-    // 共享测试库上别的测试也在往同一个频道发事件:一直读到自己发的那条。
-    let received = time::timeout(Duration::from_secs(5), async {
-        loop {
-            match subscription.recv().await {
-                Some(WidgetEvent::Deleted { id: got, .. }) if got == id => break true,
-                Some(_) => {}
-                None => break false,
-            }
-        }
-    })
-    .await
-    .expect("5 秒内应收到事件");
-    assert!(received, "订阅不应被语句时限断开");
-    drop(subscription);
+    };
+    bus.publish(event.clone()).await;
+    let received = time::timeout(Duration::from_secs(5), subscription.recv())
+        .await
+        .expect("5 秒内应收到事件")
+        .expect("订阅不应被语句时限断开");
+    assert_eq!(*received, event);
+    shutdown.send(true).unwrap();
+    receiving.await.unwrap();
     pool.close().await;
+}
+
+/// 后台池等别人的锁有时限:拿着锁的那个挂住了,后台任务要报错、留下日志,不能无声无息地一直停在那条语句上。
+#[tokio::test]
+async fn background_statement_gives_up_on_a_lock_that_is_never_released() {
+    let key: i64 = rand_key();
+    let holder = pool(1, PoolTuning::for_usage(PoolUsage::Background)).await;
+    let mut held = holder.begin().await.expect("开事务");
+    sqlx::query("select pg_advisory_xact_lock($1)")
+        .bind(key)
+        .execute(&mut *held)
+        .await
+        .expect("占住锁");
+
+    let tuning = PoolTuning {
+        lock_timeout: Some(Duration::from_millis(300)),
+        ..PoolTuning::for_usage(PoolUsage::Background)
+    };
+    let waiting = pool(1, tuning).await;
+    let started = Instant::now();
+    let refused = sqlx::query("select pg_advisory_xact_lock($1)")
+        .bind(key)
+        .execute(&waiting)
+        .await
+        .expect_err("锁一直没放");
+    let code = refused
+        .as_database_error()
+        .and_then(|error| error.code().map(|code| code.into_owned()));
+    assert_eq!(code.as_deref(), Some("55P03"), "{refused}");
+    assert!(started.elapsed() < Duration::from_secs(10), "没有按时放弃");
+
+    held.rollback().await.expect("放开锁");
+    sqlx::query("select pg_advisory_xact_lock($1)")
+        .bind(key)
+        .execute(&waiting)
+        .await
+        .expect("锁放了就拿得到");
+    waiting.close().await;
+    holder.close().await;
+}
+
+/// 不和别的测试撞的 advisory lock 编号。
+fn rand_key() -> i64 {
+    let bytes = Uuid::now_v7().into_bytes();
+    i64::from_be_bytes(bytes[8..].try_into().expect("8 字节"))
 }
 
 /// 空闲超过 `ping_idle_after` 的连接,取出来之前先 ping:对端已经断开的(数据库重启过)被悄悄换成新连接,

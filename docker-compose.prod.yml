@@ -38,7 +38,7 @@ services:
     logging: *logging
     image: nginx:1.31.10-alpine
     restart: unless-stopped
-    mem_limit: ${NGINX_MEM_LIMIT:-256m}
+    mem_limit: ${NGINX_MEM_LIMIT:-320m}   # baserust-stack 的静态资源缓存(内存盘,最多 64 MB)也算在里面
     # 默认 10 秒:SIGQUIT 之后 nginx 等在途请求走完才退,略放宽;SSE 这类长连接到点照样被掐断。
     stop_grace_period: 15s
     depends_on:
@@ -70,6 +70,9 @@ services:
     mem_limit: ${APP_MEM_LIMIT:-1g}
     # 进程收到 SIGTERM 后先排空在途请求(10 秒),再让后台任务收尾;默认的 10 秒宽限不够,到点会被 SIGKILL。
     stop_grace_period: 30s
+    # 文件描述符上限。Docker 29 起容器里缺省只有 1024(之前是 1048576),一条连接占一个:到顶之后新连接没人接、也不报错,
+    # 健康检查同样连不进来。只有这两个 Rust 进程要写,其余镜像(node / nginx / redis / nats / minio)启动时会自己抬高。
+    ulimits: { nofile: 65536 }
     depends_on:
       pg: { condition: service_healthy }
       migrate: { condition: service_completed_successfully }
@@ -125,6 +128,7 @@ services:
     restart: unless-stopped
     mem_limit: ${IDM_MEM_LIMIT:-1g}
     stop_grace_period: 30s   # 同 app:排空在途请求 + 后台任务(outbox relay、投影器)收尾
+    ulimits: { nofile: 65536 }   # 同 app
     depends_on:
       pg: { condition: service_healthy }
       migrate: { condition: service_completed_successfully }
@@ -245,8 +249,9 @@ services:
       - SEARCH_DB_SYSTEM_PASSWORD
       - OPS_DB_USER
       - OPS_DB_PASSWORD
-    # 运行参数。缺省值就是 postgres 自己的缺省(只多开了慢查询日志),机器内存富余再在 .env 里调:
-    #   PG_SHARED_BUFFERS         共享缓冲区,一般给机器内存的 1/4(同时把 PG_SHM_SIZE 调到比它大)
+    # 运行参数。缺省值就是 postgres 自己的缺省(只多开了慢查询日志),机器内存富余再在 .env 里调;各种机器建议设多少、要注意
+    # 什么,见 baserust-stack 的 scripts/prod/README.md「资源」。改这里的任何一项,下次部署都会重建一次数据库容器。
+    #   PG_SHARED_BUFFERS         共享缓冲区。用的是匿名内存,不占 /dev/shm,不用跟着调 PG_SHM_SIZE
     #   PG_EFFECTIVE_CACHE_SIZE   给优化器的提示(操作系统缓存 + shared_buffers 大概有多少),不占内存
     #   PG_MAX_CONNECTIONS        app / idm 两个进程按缺省连接池最多约 72 条;调大 DB_POOL_MAX 之前先算这个
     #   PG_LOG_MIN_DURATION       超过这个时长的语句记进日志(-1 = 关)

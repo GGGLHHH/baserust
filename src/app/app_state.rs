@@ -1,6 +1,7 @@
 //! 组合根的装配:`AppState`(应用级依赖容器)+ 后台任务 + 各 schema 的连接池入口。
 //! 按挂载范围与配置在启动时决定每个端口注入哪个实现(内存 / PG / NATS …)。
 
+use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -9,8 +10,8 @@ use sqlx::PgPool;
 use time::Duration;
 
 use crate::app::adapters::{
-    ContentAvatarProbe, IdmHiddenAccounts, IdmOutboxSource, InProcessProfileDirectory,
-    InProcessUserDirectory, MemberSearchAdapter, SearchIndexAdapter,
+    ContentAvatarProbe, IdmHiddenAccounts, IdmMemberPlatformRoles, IdmOutboxSource,
+    InProcessProfileDirectory, InProcessUserDirectory, MemberSearchAdapter, SearchIndexAdapter,
 };
 use crate::app::monitoring::MonitoringSetup;
 use crate::app::probes::{ProbePool, Probes};
@@ -32,11 +33,11 @@ use crate::features::profile::{
 };
 use crate::features::search::projector::Projector;
 use crate::features::search::{PgSearchIndexRepo, SearchIndexRepo};
-use crate::features::tenants::{MemberProfiles, MemberSearchIndex, TenantAdminService};
+use crate::features::tenants::{MemberEnrichment, MemberSearchIndex, TenantAdminService};
 use crate::features::users::{ProfileDirectory, UserAdminService, UserSearchIndex};
 use crate::features::widget::{
-    EventBus, InMemoryWidgetRepo, MemoryEventBus, NatsEventBus, PgEventBus, PgWidgetRepo,
-    UserDirectory, WidgetRepo, WidgetService,
+    BrokerEventBus, EventBus, InMemoryWidgetRepo, MemoryEventBus, PgWidgetRepo, UserDirectory,
+    WidgetRepo, WidgetService,
 };
 use crate::infra::bounded_hasher::BoundedHasher;
 use crate::infra::config::{
@@ -46,7 +47,7 @@ use crate::infra::jet_stream_publisher::{DurableConsumer, JetStreamPublisher};
 use crate::infra::monitor::pg_ops_store::PgOpsStore;
 use crate::infra::monitor::store::{MemoryOpsStore, OpsStore};
 use crate::infra::outbox::{EventPublisher, OutboxRelay, OutboxSource};
-use crate::infra::pg::{self, PoolTuning, PoolUsage};
+use crate::infra::pg::{self, PlanCache, PoolTuning, PoolUsage};
 use crate::infra::redis_cache_store::RedisCacheStore;
 use crate::infra::redis_client::RedisClient;
 use crate::infra::s3_object_store::{PresignUrlStyle, S3ObjectStore, S3Settings};
@@ -77,7 +78,7 @@ use idm::{
 /// **走对方模块的 repo** 读 —— 严禁跨 schema join(idm/app 各自 role 的 search_path 物理上也挡着)。
 /// 富化接口时按此装配:在 `new` 里起对方 schema 的连接、建对方 repo、注入本模块 service
 /// (绝不在本模块的 SQL 里直接 `join 别的schema.表`)。
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Schema {
     App,
     Idm,
@@ -97,17 +98,39 @@ pub type AppAuthService =
 pub type AppContentService =
     ContentService<Arc<dyn ContentRepo>, Arc<dyn ObjectRepo>, Arc<dyn ObjectStore>>;
 
-/// 应用级依赖容器。范式(替代 DI 框架):
-/// - 用 axum 的 `State` 提取器注入到每个 handler。
+/// 应用级依赖容器:[`AppComponents`] 的共享句柄,用 axum 的 `State` 提取器注入到每个 handler。字段直接 `state.xxx` 读。
+///
+/// **克隆只加一次引用计数**,单独成一个类型就为这个:axum 的路由每过一层中间件,就把里面剩下的整条链连同 handler 拿着的
+/// 状态克隆一遍,一个请求要克隆好多次。字段直接摊在被克隆的结构体里时,每次要动几十个所有核共用的计数器,
+/// 并发一高,核之间互相等的时间比干活的时间还长。
+///
+/// 改字段(只有测试装配时改)是写时复制:已经交出去的克隆不受影响。
+#[derive(Clone)]
+pub struct AppState(Arc<AppComponents>);
+
+impl Deref for AppState {
+    type Target = AppComponents;
+
+    fn deref(&self) -> &AppComponents {
+        &self.0
+    }
+}
+
+impl DerefMut for AppState {
+    fn deref_mut(&mut self) -> &mut AppComponents {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+/// [`AppState`] 里装的东西。范式(替代 DI 框架):
 /// - 字段是 service;service 内部持 `Arc<dyn Trait>` 仓储端口,启动时决定注入哪个实现。
-/// - 廉价 `Clone`(字段都是 Arc),axum 每请求 clone 一份。
-/// - 加业务模块 = 在这里加一个 service 字段 + 在 `try_new` 里装配它。
+/// - 加业务模块 = 在这里加一个 service 字段 + 在 [`AppState::try_new`] 里装配它。
 ///
 /// 端口用 `Arc<dyn Port>` 共享,依据风格指南「Avoid `Rc` and `Arc`」的例外(借用结构会
 /// *unreasonably complex*):axum 的 `State` 与 `tokio::spawn` 都要求 `'static`,同一实例被多个用例 /
 /// 后台任务共享;「Generics versus `dyn Trait`」只约束库,这里是应用代码,且实现要在启动时按配置二选一。
 #[derive(Clone)]
-pub struct AppState {
+pub struct AppComponents {
     /// widget 用例(app schema;创建者经 idm 富化)。
     pub widgets: WidgetService,
     /// 用户资料(app schema;头像经 content 富化,适配器见 app/adapters)。
@@ -202,9 +225,17 @@ pub struct BackgroundTasks {
     pub auth_retention: Option<AuthRetentionJob>,
     /// 发件箱、会话这些只增不减的表的保留期清理。
     pub table_retentions: Vec<TableRetention>,
+    /// 把别的实例发的 widget 事件收进来分给本进程的 SSE 连接(NATS / PG 总线才有;内存总线不用)。
+    pub widget_event_receiver: Option<Arc<BrokerEventBus>>,
 }
 
 impl AppState {
+    /// 由装配好的各部分组成(测试按字段造状态用;进程启动走 [`Self::try_new`])。
+    #[must_use]
+    pub fn new(components: AppComponents) -> Self {
+        Self(Arc::new(components))
+    }
+
     /// 按 `mount` 只装配本进程真正用到的库:app 进程连 app DB(widget)、idm 进程连 idm DB(auth/me),
     /// 各自不连对方的库 —— 省掉闲置连接,也让 readyz 探针 ping 的是本进程主库。
     /// app 进程的鉴权中间件只 decode JWT(roles 在 claim 里),不查 idm 库,故 idm 用内存占位即可。
@@ -247,10 +278,17 @@ impl AppState {
 
         // 事件总线(SSE 范式)—— IoC 选择链:NATS_URL → NATS(多实例默认);
         // 无则有 app pool → PG LISTEN/NOTIFY(已有 PG 不加组件的退路);都无 → 内存(单实例兜底)。
-        let widget_events: Arc<dyn EventBus> = match (&config.nats_url, &app_pool) {
-            (Some(url), _) if needs_app => Arc::new(NatsEventBus::try_new(url).await?),
-            (_, Some(pool)) => Arc::new(PgEventBus::new(pool.clone())),
-            _ => {
+        // 前两种要有后台任务把事件收进来(`widget_event_receiver`),内存的不用。
+        let widget_event_receiver = match (&config.nats_url, &app_pool) {
+            (Some(url), _) if needs_app => {
+                Some(Arc::new(BrokerEventBus::try_new_with_nats(url).await?))
+            }
+            (_, Some(pool)) => Some(Arc::new(BrokerEventBus::new_with_postgres(pool.clone()))),
+            _ => None,
+        };
+        let widget_events: Arc<dyn EventBus> = match &widget_event_receiver {
+            Some(bus) => bus.clone(),
+            None => {
                 if needs_app {
                     tracing::warn!("未设 NATS_URL 且无 app pool,事件总线使用内存实现(单实例)");
                 }
@@ -331,8 +369,8 @@ impl AppState {
         } else {
             None
         };
-        // search(search schema,读模型归 idm 侧):仅 needs_idm 进程需要。运行时池只给请求路径读成员索引
-        // (租户事务 + RLS);投影器 / 保留期 / 认证审计(平台级)用 system 池。
+        // search(search schema,读模型归 idm 侧):仅 needs_idm 进程需要。运行时池只给请求路径读(成员索引走租户事务 + RLS;
+        // 账号目录、登录日志是平台级表,直接读);投影器 / 保留期用 system 池。
         let search_pool = if needs_idm {
             connect_for_schema(config, Schema::Search).await?
         } else {
@@ -406,9 +444,10 @@ impl AppState {
         });
         // 旧头像修复(幂等,见 app::avatar_repair):profiles 引用的、还在默认租户里的头像 content 转成个人内容。
         // 与 seed_authorization 同理不门控 seed_on_start —— prod 升级后第一次启动就要修好,否则旧头像全部显示不出来。
+        // 修过一遍之后,只看上次之后改过的资料。
         // 要 app 池(读 profiles)+ content system 池(BYPASSRLS 改 content 各表);内存模式没有旧数据,跳过。
         if needs_app && let (Some(app), Some(content_system)) = (&app_pool, &content_system_pool) {
-            avatar_repair::repair_legacy_avatars(avatar_repair::AvatarRepairPools {
+            avatar_repair::repair_new_legacy_avatars(avatar_repair::AvatarRepairPools {
                 app,
                 content_system,
             })
@@ -532,8 +571,10 @@ impl AppState {
             idm_users.clone(),
             idm_roles.clone(),
             idm_sessions.clone(),
-            Arc::new(InProcessProfileDirectory::new(profile_repo.clone()))
-                as Arc<dyn MemberProfiles>,
+            MemberEnrichment {
+                profiles: Arc::new(InProcessProfileDirectory::new(profile_repo.clone())),
+                platform_roles: Arc::new(IdmMemberPlatformRoles::new(idm_roles.clone())),
+            },
             member_search,
         );
 
@@ -569,9 +610,10 @@ impl AppState {
         let idm_outbox: Option<Arc<dyn OutboxRepo>> = idm_pool
             .as_ref()
             .map(|p| Arc::new(PgOutboxRepo::new(p.clone())) as Arc<dyn OutboxRepo>);
-        // auth_event 是平台级表(spec §6.1:只给平台管理员看,含无租户的行):读写都走 search 的 system 池。
+        // auth_event 是平台级表(spec §6.1:只给平台管理员看,含无租户的行),不开 RLS:写(投影器 / 清理)走 search 的 system 池;
+        // 后台查登录日志走运行时账号的请求池(它对这几张表只读)—— 慢查询有语句时限,也不和投影器抢那几条后台连接。
         // 登录日志排除隐藏账号(系统所有者)的事件:id / 用户名 / 邮箱由 idm 实现的端口给(本进程挂了 idm 才有 auth_audit)。
-        let auth_audit = search_system_pool.as_ref().map(|pool| {
+        let auth_audit = search_pool.as_ref().map(|pool| {
             AuthAuditService::new(
                 Arc::new(PgAuthEventRepo::new(pool.clone())) as Arc<dyn AuthEventRepo>,
                 Arc::new(IdmHiddenAccounts::new(user_admin.clone())),
@@ -643,7 +685,7 @@ impl AppState {
         let probes = Probes::new(probe_pools, probe_nats, redis.clone());
 
         Ok(AssembledApp {
-            state: Self {
+            state: Self::new(AppComponents {
                 widgets: WidgetService::new(widget_repo, user_directory, widget_events.clone()),
                 profiles,
                 widget_events,
@@ -668,13 +710,14 @@ impl AppState {
                 app_system_pool,
                 content_system_pool,
                 search_system_pool,
-            },
+            }),
             background_tasks: BackgroundTasks {
                 relays: outbox_relays,
                 projector,
                 auth_projector,
                 auth_retention,
                 table_retentions,
+                widget_event_receiver,
             },
         })
     }
@@ -723,7 +766,7 @@ async fn connect_redis(config: &Config) -> anyhow::Result<Option<RedisClient>> {
 
 /// 装配 outbox relay(JetStream 交付腿)。规则:设了 `NATS_URL` 且本进程持有对应 schema 的 pg pool
 /// 才起该 schema 的 relay —— idm relay 归 needs_idm 进程、app relay 归 needs_app 进程(单体 Both 两个都起)。
-/// 无 nats(脚手架默认)→ 空 Vec,不外发事件(P4 的 list 走回退)。nats 设了但连不上 → fail-fast(同 NatsEventBus)。
+/// 无 nats(脚手架默认)→ 空 Vec,不外发事件(P4 的 list 走回退)。nats 设了但连不上 → fail-fast(同 widget 事件总线)。
 async fn build_outbox_relays(
     config: &Config,
     mount: Mount,
@@ -740,11 +783,12 @@ async fn build_outbox_relays(
     if idm_source.is_none() && app_source.is_none() {
         return Ok(Vec::new()); // nats 设了但本进程无相关 schema pool → 无可 relay
     }
-    // 与 NatsEventBus::try_new 同哲学:nats 挂着起不来。
+    // 与 BrokerEventBus::try_new_with_nats 同哲学:nats 挂着起不来。
     let publisher: Arc<dyn EventPublisher> = Arc::new(JetStreamPublisher::try_new(nats_url).await?);
-    // poll_interval/batch:P1 纯轮询的合理默认;P2 叠 NOTIFY 降延迟。
+    // poll_interval:P1 纯轮询的合理默认;P2 叠 NOTIFY 降延迟。
     let poll_interval = Duration::from_secs(1);
-    let batch = 128;
+    // 一轮最多取多少条。平时一轮只有几条;有积压时一批越大,每条摊到的落盘越少。1000 = NATS 一个原子批的上限。
+    let batch = 1000;
     let mut relays = Vec::new();
     if let Some(pool) = idm_source {
         let repo: Arc<dyn OutboxRepo> = Arc::new(PgOutboxRepo::new(pool.clone()));
@@ -830,6 +874,20 @@ pub async fn connect_for_schema(config: &Config, schema: Schema) -> anyhow::Resu
     connect_for_schema_as(config, schema, usage).await
 }
 
+/// 某个 schema 的运行时池用什么参数:超时按用途,执行计划按 schema。search / ops 上跑的是带各种条件的列表、搜索和统计,
+/// 每次按参数值规划([`PlanCache::ByValue`]);其余多是按主键查,让 Postgres 自己决定。
+#[must_use]
+pub fn pool_tuning(schema: Schema, usage: PoolUsage) -> PoolTuning {
+    let plan_cache = match schema {
+        Schema::Search | Schema::Ops => PlanCache::ByValue,
+        Schema::App | Schema::Idm | Schema::Content => PlanCache::Auto,
+    };
+    PoolTuning {
+        plan_cache,
+        ..PoolTuning::for_usage(usage)
+    }
+}
+
 /// 同 [`connect_for_schema`],但由调用方指定用途。运维工具(`rebuild_search`)读运行时账号的库时用
 /// [`PoolUsage::Background`]:全量回填的语句不该被请求路径的时限取消。
 pub async fn connect_for_schema_as(
@@ -845,7 +903,10 @@ pub async fn connect_for_schema_as(
         Schema::Ops => config.ops_database_url(),
     };
     match url {
-        Some(url) => Ok(Some(connect_pool(&url, config.db_pool_max, usage).await?)),
+        Some(url) => {
+            let tuning = pool_tuning(schema, usage);
+            Ok(Some(connect_pool(&url, config.db_pool_max, tuning).await?))
+        }
         None => Ok(None),
     }
 }
@@ -866,14 +927,18 @@ pub async fn connect_system_for_schema(
     };
     match url {
         Some(url) => Ok(Some(
-            connect_pool(&url, config.db_system_pool_max, PoolUsage::Background)
-                .await
-                .with_context(|| {
-                    format!(
-                        "连接 {schema:?} 的 system 账号失败(老库先补账号:just db-ensure-roles,\
+            connect_pool(
+                &url,
+                config.db_system_pool_max,
+                PoolTuning::for_usage(PoolUsage::Background),
+            )
+            .await
+            .with_context(|| {
+                format!(
+                    "连接 {schema:?} 的 system 账号失败(老库先补账号:just db-ensure-roles,\
                      或部署脚本跑 scripts/initdb/10-tenancy-roles.sh)"
-                    )
-                })?,
+                )
+            })?,
         )),
         None => Ok(None),
     }
@@ -881,10 +946,14 @@ pub async fn connect_system_for_schema(
 
 /// 连接 Postgres 并建连接池。上限来自配置(`DB_POOL_MAX` / `DB_SYSTEM_POOL_MAX`),超时与保活策略按用途定
 /// (建法与取值见 [`pg::connect_pool`] / [`PoolTuning::for_usage`])。
-async fn connect_pool(url: &str, max_connections: u32, usage: PoolUsage) -> anyhow::Result<PgPool> {
+async fn connect_pool(
+    url: &str,
+    max_connections: u32,
+    tuning: PoolTuning,
+) -> anyhow::Result<PgPool> {
     // 不在 app 启动时跑迁移:schema 变更由 sqlx-cli 显式执行(just migrate),是受控部署步骤,
     // 而非 app 启动副作用 —— 避免多实例并发抢迁移、回滚困难、启动期改 schema 等风险。
-    pg::connect_pool(url, max_connections, PoolTuning::for_usage(usage))
+    pg::connect_pool(url, max_connections, tuning)
         .await
         .context("连接 Postgres 失败")
 }
@@ -906,6 +975,8 @@ fn should_apply_mock(config: &Config, mount: Mount) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::{mem, ptr};
+
     use super::*;
     use crate::infra::config::Profile;
 
@@ -930,6 +1001,25 @@ mod tests {
     #[test]
     fn dev_monolith_applies_demo_data() {
         assert!(should_apply_mock(&Config::default(), Mount::Both));
+    }
+
+    /// 克隆 `AppState` 只加一次引用计数(每层中间件都会克隆它);改一份克隆的字段不影响别的克隆。
+    #[tokio::test]
+    async fn clones_share_the_components_until_one_is_changed() {
+        let state = match AppState::try_new(&Config::default(), Mount::Both).await {
+            Ok(assembled) => assembled.state,
+            Err(error) => panic!("零配置应能启动: {error:#}"),
+        };
+        assert_eq!(mem::size_of::<AppState>(), mem::size_of::<usize>());
+        let mut customized = state.clone();
+        assert!(ptr::eq(&*state, &*customized), "同一份内容");
+        customized.cookie_secure = !state.cookie_secure;
+        assert_ne!(state.cookie_secure, customized.cookie_secure);
+        assert!(!ptr::eq(&*state, &*customized));
+        assert!(
+            Arc::ptr_eq(&state.policy, &customized.policy),
+            "没改的字段仍是同一个实例"
+        );
     }
 
     /// 零配置(内存模式)照常启动,三个 system 池都是 None。

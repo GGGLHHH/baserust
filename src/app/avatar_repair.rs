@@ -15,14 +15,28 @@
 //! 只转 **owner = 资料主人**的内容(派生子内容也要同一 owner);对不上的计进 `owner_mismatch` 并打 warn。
 //! 派生只跟一层:子内容再派生的孙内容和「子 → 孙」关系留在租户里(不制造关系 / 内容作用域错配)。
 //! 对象 key 不搬家(`tenants/…` / 旧 key 照旧能读,同迁移 0003 的约定)。已经是个人内容的行不再命中 → 重复跑无副作用。
-//! 何时跑:启动时(组合根装配,app + content 都连了 PG 时;与 `seed_authorization` 同一处、不受 seed_on_start 门控)
-//! 与 `seed` CLI。
+//!
+//! 何时跑:
+//! - 启动时 [`repair_new_legacy_avatars`](组合根装配,app + content 都连了 PG 时;与 `seed_authorization` 同一处、
+//!   不受 seed_on_start 门控):第一次全量,修完在 content 库里记下修到哪了(表 `avatar_repair`,迁移 content/0901);
+//!   之后只看那以后改过的资料,不再每次启动把全部头像读一遍。
+//! - `seed` CLI 的 [`repair_legacy_avatars`]:不看记录,强制全量。
+//!
+//! 记录只为省时间,不为它拦启动:读不了就全量修,写不了就不记(比如换了 system 账号、老表的权限没补授),各打一条 WARN。
+//!
+//! 为什么记的是时刻、不是「修过了」:程序可以只退版本、不动库(换回旧镜像、本机切分支)。旧程序跑着的时候改过的头像,`profiles` 的
+//! `updated_at`(触发器盖的,哪个版本写都有)必然晚于记录,再升级时会被重新看到。库一起退的情况见迁移 0901 里的说明。
 
 use std::collections::{HashMap, HashSet};
 
 use anyhow::Context;
-use sqlx::{FromRow, PgPool};
+use sqlx::{Connection, FromRow, PgConnection, PgPool};
+use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
+
+/// 只看新改过的资料时,从记录的时刻往前多看这么久。`updated_at` 是事务开始的时刻,记录那一刻还没提交的改动当时看不见;
+/// 手工改库的会话时区也可能不是 UTC。多看的都是修过的行,不会再改动。
+const RECHECK_OVERLAP: Duration = Duration::days(1);
 
 /// 一次修复改了多少行(按表)。`avatars` = app.profiles 里引用到的头像 id 数(不是改动数);
 /// `contents` / `content_metadata` / `objects` / `object_metadata` / `derived` = 对应表
@@ -79,18 +93,87 @@ pub struct AvatarRepairPools<'pool> {
     pub content_system: &'pool PgPool,
 }
 
-/// 见模块注释。
-#[tracing::instrument(name = "pg.avatar_repair", skip_all)]
+/// 启动时用:没修过就全量修;修过就只看那以后改过的资料(见模块注释)。
+pub async fn repair_new_legacy_avatars(
+    pools: AvatarRepairPools<'_>,
+) -> anyhow::Result<AvatarRepairReport> {
+    let mut connection = pools
+        .content_system
+        .acquire()
+        .await
+        .context("content system 池取连接失败")?;
+    let checked_at = checked_at(&mut connection).await.unwrap_or_else(|error| {
+        tracing::warn!(%error, "读不到旧头像修到哪了,这次全量修");
+        None
+    });
+    drop(connection);
+    repair(
+        pools,
+        checked_at.map(|checked_at| checked_at - RECHECK_OVERLAP),
+    )
+    .await
+}
+
+/// 上次修到哪个时刻;没修过(或者还没有记录表)→ `None`。
+async fn checked_at(connection: &mut PgConnection) -> sqlx::Result<Option<OffsetDateTime>> {
+    if !can_record(connection).await? {
+        return Ok(None);
+    }
+    sqlx::query_scalar("select checked_at from avatar_repair")
+        .fetch_optional(connection)
+        .await
+}
+
+/// 记录表建好了没有(迁移 content/0901)。程序先于迁移起来时还没有:照常修、只是不记,不拦启动。
+async fn can_record(connection: &mut PgConnection) -> sqlx::Result<bool> {
+    sqlx::query_scalar("select to_regclass('avatar_repair') is not null")
+        .fetch_one(connection)
+        .await
+}
+
+/// 记下修到哪了。几个实例同时启动时取晚的那个。跑在保存点里:写不进去只丢这条记录,同一个事务里的修复照常。
+async fn record(transaction: &mut PgConnection, checked_at: OffsetDateTime) -> sqlx::Result<()> {
+    let mut savepoint = transaction.begin().await?;
+    if can_record(&mut savepoint).await? {
+        sqlx::query(
+            "insert into avatar_repair (checked_at) values ($1) \
+             on conflict (singleton) do update set \
+               checked_at = greatest(avatar_repair.checked_at, excluded.checked_at)",
+        )
+        .bind(checked_at)
+        .execute(&mut *savepoint)
+        .await?;
+    }
+    savepoint.commit().await
+}
+
+/// 全量修一遍,不看修没修过(见模块注释)。
 pub async fn repair_legacy_avatars(
     pools: AvatarRepairPools<'_>,
+) -> anyhow::Result<AvatarRepairReport> {
+    repair(pools, None).await
+}
+
+/// 核对 `changed_since` 以来改过的资料(`None` = 全部)引用的头像,修完记下修到哪了。
+#[tracing::instrument(name = "pg.avatar_repair", skip_all)]
+async fn repair(
+    pools: AvatarRepairPools<'_>,
+    changed_since: Option<OffsetDateTime>,
 ) -> anyhow::Result<AvatarRepairReport> {
     let AvatarRepairPools {
         app,
         content_system,
     } = pools;
+    // 先记时刻再读资料:读的过程中改的,下次再看一遍。用 app 库的时钟,和 updated_at 同一个。
+    let checked_at: OffsetDateTime = sqlx::query_scalar("select now()")
+        .fetch_one(app)
+        .await
+        .context("读 app 库的时钟失败")?;
     let avatar_references: Vec<AvatarRef> = sqlx::query_as(
-        "select user_id, avatar_content_id from profiles where avatar_content_id is not null",
+        "select user_id, avatar_content_id from profiles \
+         where avatar_content_id is not null and ($1::timestamptz is null or updated_at >= $1)",
     )
+    .bind(changed_since)
     .fetch_all(app)
     .await
     .context("读 app.profiles 的头像引用失败")?;
@@ -103,15 +186,20 @@ pub async fn repair_legacy_avatars(
         avatars: referenced.len(),
         ..Default::default()
     };
-    if referenced.is_empty() {
-        return Ok(report);
-    }
     let legacy = content::DEFAULT_TENANT_ID;
 
     let mut transaction = content_system
         .begin()
         .await
         .context("content system 池开事务失败")?;
+    // 和下面的修复同一个事务:修到一半失败,记录也不留。
+    if let Err(error) = record(&mut transaction, checked_at).await {
+        tracing::warn!(%error, "记不下旧头像修到哪了,下次启动还会再修一遍");
+    }
+    if referenced.is_empty() {
+        transaction.commit().await.context("提交旧头像修复失败")?;
+        return Ok(report);
+    }
     // 还在默认租户里的被引用内容及其 owner;只转 owner = 资料主人的(头像绑定时就校验过 owner,
     // 对不上的是脏引用,不替它把别人的内容拉成个人内容)。
     let candidates: Vec<OwnedContent> =

@@ -5,7 +5,7 @@ use axum::body;
 use baserust::app::adapters::RemoteAccountPlatformRoles;
 use baserust::app::{AppAuthService, AppContentService};
 use baserust::features::profile::{InMemoryProfileRepo, ProfileService, StaticAvatarProbe};
-use baserust::features::tenants::{StaticMemberProfiles, TenantAdminService};
+use baserust::features::tenants::{MemberEnrichment, TenantAdminService};
 use baserust::features::users::{StaticProfileDirectory, UserAdminService};
 use baserust::features::widget::{EventBus, MemoryEventBus};
 use baserust::kernel::cache::Cache;
@@ -21,7 +21,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use tower::ServiceExt; // oneshot
 
-use baserust::app::{AppState, Mount, build_router};
+use baserust::app::{AppComponents, AppState, Mount, build_router};
 use baserust::features::auth::{AppTokenSigner, AppTokenVerifier};
 use baserust::features::phone_login::{CodeVerification, DevSmsSender, PhoneCodeService};
 use baserust::features::widget::{InMemoryWidgetRepo, StaticUserDirectory, WidgetService};
@@ -32,7 +32,7 @@ use idm::{FakeHasher, InMemoryRoleRepo, InMemorySessionRepo, InMemoryUserRepo};
 /// 内存 app + **限流开启**,配额由参数给(`per_second` = 每秒补的令牌数,`burst` = 桶容量)。
 fn rate_limited_app(per_second: u32, burst: u32) -> Router {
     let bus: Arc<dyn EventBus> = Arc::new(MemoryEventBus::new());
-    let state = AppState {
+    let state = AppState::new(AppComponents {
         widgets: WidgetService::new(
             Arc::new(InMemoryWidgetRepo::new()),
             Arc::new(StaticUserDirectory::new()),
@@ -80,7 +80,7 @@ fn rate_limited_app(per_second: u32, burst: u32) -> Router {
             Arc::new(InMemoryUserRepo::new()),
             Arc::new(InMemoryRoleRepo::new()),
             Arc::new(InMemorySessionRepo::new()),
-            Arc::new(StaticMemberProfiles::new()),
+            MemberEnrichment::new_empty(),
             None,
         ),
         phone_codes: Arc::new(PhoneCodeService::new(
@@ -103,7 +103,7 @@ fn rate_limited_app(per_second: u32, burst: u32) -> Router {
         app_system_pool: None,
         content_system_pool: None,
         search_system_pool: None,
-    };
+    });
     let config = Config {
         rate_limit_enabled: true,
         rate_limit_per_second: per_second,
@@ -201,7 +201,7 @@ async fn zero_quota_does_not_panic_at_build() {
 async fn rate_limit_off_by_default_lets_all_through() {
     // Config::default() → rate_limit_enabled=false → 不挂限流,连发不 429。
     let bus: Arc<dyn EventBus> = Arc::new(MemoryEventBus::new());
-    let state = AppState {
+    let state = AppState::new(AppComponents {
         widgets: WidgetService::new(
             Arc::new(InMemoryWidgetRepo::new()),
             Arc::new(StaticUserDirectory::new()),
@@ -249,7 +249,7 @@ async fn rate_limit_off_by_default_lets_all_through() {
             Arc::new(InMemoryUserRepo::new()),
             Arc::new(InMemoryRoleRepo::new()),
             Arc::new(InMemorySessionRepo::new()),
-            Arc::new(StaticMemberProfiles::new()),
+            MemberEnrichment::new_empty(),
             None,
         ),
         phone_codes: Arc::new(PhoneCodeService::new(
@@ -272,7 +272,7 @@ async fn rate_limit_off_by_default_lets_all_through() {
         app_system_pool: None,
         content_system_pool: None,
         search_system_pool: None,
-    };
+    });
     let app = build_router(state, &Config::default(), Mount::Both);
     for _ in 0..10 {
         let response = app
@@ -282,4 +282,55 @@ async fn rate_limit_off_by_default_lets_all_through() {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK, "默认关闭限流,不应 429");
     }
+}
+
+/// 限流的位置:在 CORS / 安全头**之内**(挡下的响应浏览器读得到)、在鉴权和 request-id **之外**(不验令牌、不生成 id);
+/// 跨域预检在它之外,额度用完也照样应答。
+#[tokio::test]
+async fn limited_response_keeps_outer_headers_and_order() {
+    let app = rate_limited_app(1, 1);
+    let send = |method: &'static str, origin: Option<&'static str>| {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri("/api/v1/frontend/widgets")
+            .header("x-forwarded-for", "1.2.3.4")
+            .header("authorization", "Bearer not-a-token");
+        if let Some(origin) = origin {
+            builder = builder
+                .header("origin", origin)
+                .header("access-control-request-method", "GET");
+        }
+        app.clone().oneshot(builder.body(Body::empty()).unwrap())
+    };
+    let first = send("GET", None).await.unwrap();
+    assert_eq!(first.status(), StatusCode::UNAUTHORIZED, "额度内:正常处理");
+    assert!(first.headers().contains_key("x-request-id"));
+
+    let limited = send("GET", Some("http://example.test")).await.unwrap();
+    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    let headers = limited.headers();
+    assert_eq!(headers["x-content-type-options"], "nosniff");
+    assert_eq!(headers["x-frame-options"], "DENY");
+    assert_eq!(headers["referrer-policy"], "no-referrer");
+    assert_eq!(headers["access-control-allow-origin"], "*");
+    assert_eq!(headers["retry-after"], headers["x-ratelimit-after"]);
+    assert!(!headers.contains_key("x-request-id"));
+    assert!(!headers.contains_key("x-accel-buffering"));
+
+    let preflight = send("OPTIONS", Some("http://example.test")).await.unwrap();
+    assert_eq!(preflight.status(), StatusCode::OK, "预检不占额度");
+    assert_eq!(preflight.headers()["access-control-allow-methods"], "*");
+    assert!(!preflight.headers().contains_key("x-request-id"));
+    assert!(!preflight.headers().contains_key("x-frame-options"));
+}
+
+/// 认不出来源(没有对端地址、也没有代理头)→ 400,同样带安全头。
+#[tokio::test]
+async fn request_without_a_source_is_rejected() {
+    let response = rate_limited_app(1, 1)
+        .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.headers()["x-content-type-options"], "nosniff");
 }
