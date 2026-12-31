@@ -21,24 +21,27 @@ use utoipa_axum::routes;
 
 use crate::app::Mount;
 use crate::app::app_state::AppState;
-use crate::app::probes::Probes;
+use crate::app::monitoring_watch::{DependenciesReport, MonitoringWatch, ServerReport};
+use crate::app::probes::{Necessity, Probes};
 use crate::infra::authorization::TokenScope;
 use crate::infra::config::Config;
 use crate::infra::http::audit::CurrentUser;
 use crate::infra::http::error::{ApiError, ErrorBody};
 use crate::infra::http::extract::{Json, Query};
 use crate::infra::http::pagination::Page;
+use crate::infra::monitor::marker::{self, Marker, MarkerKind};
 use crate::infra::monitor::report::{
-    DbOperationStats, DependencyCheck, HistoryInstance, HistoryPoint, HistoryQuery, HistoryRange,
-    HistoryReport, InstanceReport, InstanceRole, LogRecordView, LogsQuery, MonitoringReport,
-    RouteStats, TrafficSummary,
+    DbOperationStats, DependencyCheck, GaugeGroup, GaugePoint, GaugeSeries, GaugesQuery,
+    GaugesReport, HistoryInstance, HistoryPoint, HistoryQuery, HistoryRange, HistoryReport,
+    InstanceReport, InstanceRole, LogRecordView, LogsQuery, MonitoringReport, RouteStats,
+    TrafficSummary,
 };
 use crate::infra::monitor::store::{
     self, InstanceDbOperationTotals, InstanceRouteTotals, LogEntry, LogPage, LogQuery,
-    MemoryOpsStore, OpsStore, PeriodTotals, Retention, Severity, StoredLog,
+    MemoryOpsStore, OpsStore, PeriodTotals, Retention, SeriesRow, Severity, StoredLog,
 };
 use crate::infra::monitor::{self, SAMPLE_INTERVAL, logs};
-use crate::infra::telemetry::MetricsSampler;
+use crate::infra::telemetry::{self, MetricsSampler};
 use crate::kernel::app_error::AppError;
 use crate::kernel::authorization::Permission;
 use crate::kernel::pagination::{OffsetPosition, Page as CorePage};
@@ -64,6 +67,7 @@ pub struct MonitoringSetup {
     role: InstanceRole,
     remote_idm: Option<RemoteInstance>,
     store: Arc<dyn OpsStore>,
+    watch: Arc<MonitoringWatch>,
 }
 
 impl Default for MonitoringSetup {
@@ -73,6 +77,7 @@ impl Default for MonitoringSetup {
             role: InstanceRole::Combined,
             remote_idm: None,
             store: Arc::new(MemoryOpsStore::new()),
+            watch: Arc::default(),
         }
     }
 }
@@ -95,6 +100,7 @@ impl MonitoringSetup {
             role,
             remote_idm,
             store: Arc::new(MemoryOpsStore::new()),
+            watch: Arc::default(),
         }
     }
 
@@ -103,6 +109,19 @@ impl MonitoringSetup {
     pub fn with_store(mut self, store: Arc<dyn OpsStore>) -> Self {
         self.store = store;
         self
+    }
+
+    /// 定时看服务器和数据库的那一份。
+    #[must_use]
+    pub fn with_watch(mut self, watch: MonitoringWatch) -> Self {
+        self.watch = Arc::new(watch);
+        self
+    }
+
+    /// 起定时取数的任务;不提供监控页的进程(idm)返回 `None`。
+    #[must_use]
+    pub fn watch(&self) -> Option<Arc<MonitoringWatch>> {
+        (self.role != InstanceRole::Idm).then(|| self.watch.clone())
     }
 
     /// 本进程在监控页上的身份。
@@ -115,6 +134,12 @@ impl MonitoringSetup {
     #[must_use]
     pub fn store(&self) -> &dyn OpsStore {
         self.store.as_ref()
+    }
+
+    /// 同 [`Self::store`],给要长期持有的后台任务。
+    #[must_use]
+    pub fn shared_store(&self) -> Arc<dyn OpsStore> {
+        self.store.clone()
     }
 }
 
@@ -169,6 +194,9 @@ pub fn admin_router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(get_monitoring))
         .routes(routes!(get_monitoring_history))
+        .routes(routes!(get_monitoring_gauges))
+        .routes(routes!(get_monitoring_server))
+        .routes(routes!(get_monitoring_dependencies))
         .routes(routes!(list_monitoring_logs))
 }
 
@@ -205,8 +233,10 @@ pub async fn get_monitoring(
         }
         None => vec![local.await],
     };
+    let now = OffsetDateTime::now_utc();
     Ok(Json(MonitoringReport {
-        generated_at: OffsetDateTime::now_utc(),
+        generated_at: now,
+        assessment: state.monitoring.watch.assess(&instances, now),
         instances,
     }))
 }
@@ -227,6 +257,7 @@ async fn local_report(state: &AppState) -> InstanceReport {
         .map(|result| DependencyCheck {
             name: result.name,
             ok: result.ok,
+            required: result.necessity == Necessity::Required,
             latency_ms: result.latency_ms,
             error: result.error,
         })
@@ -259,6 +290,7 @@ pub async fn run_sampler(
                     probes.record_pool_metrics();
                 }
                 monitor::global().sample(&probes.pool_stats());
+                telemetry::task_ran("monitoring_sampler", None);
             }
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
@@ -302,6 +334,85 @@ pub async fn get_monitoring_history(
         AppError::Internal(anyhow::anyhow!("读取监控历史失败"))
     })?;
     Ok(Json(report))
+}
+
+/// 服务器和数据库读数的曲线(每格取最大值),带上一段时间的对比。
+#[utoipa::path(
+    get,
+    path = "/monitoring/gauges",
+    tag = "monitoring",
+    params(GaugesQuery),
+    responses(
+        (status = 200, description = "一组读数的曲线", body = GaugesReport),
+        (status = 401, description = "未认证", body = ErrorBody),
+        (status = 403, description = "无 ops:read 权限(系统所有者独占)", body = ErrorBody)
+    )
+)]
+pub async fn get_monitoring_gauges(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    scope: TokenScope,
+    Query(query): Query<GaugesQuery>,
+) -> Result<Json<GaugesReport>, ApiError> {
+    state
+        .policy
+        .require_scoped(&user.0, &scope.0, Permission::OpsRead)?;
+    let report = build_gauges(
+        &*state.monitoring.store,
+        query.range,
+        query.group,
+        OffsetDateTime::now_utc(),
+    )
+    .await
+    .map_err(|error| {
+        tracing::error!(target: logs::STORE_TARGET, error = %error, "监控:读取读数失败");
+        AppError::Internal(anyhow::anyhow!("读取监控读数失败"))
+    })?;
+    Ok(Json(report))
+}
+
+/// 服务器:资源占用、磁盘被什么占了、容器、备份。数据由服务器上的收集脚本每分钟写一份。
+#[utoipa::path(
+    get,
+    path = "/monitoring/server",
+    tag = "monitoring",
+    responses(
+        (status = 200, description = "服务器最近一次的状况", body = ServerReport),
+        (status = 401, description = "未认证", body = ErrorBody),
+        (status = 403, description = "无 ops:read 权限(系统所有者独占)", body = ErrorBody)
+    )
+)]
+pub async fn get_monitoring_server(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    scope: TokenScope,
+) -> Result<Json<ServerReport>, ApiError> {
+    state
+        .policy
+        .require_scoped(&user.0, &scope.0, Permission::OpsRead)?;
+    Ok(Json(state.monitoring.watch.server()))
+}
+
+/// 数据库和其他依赖:连接数、谁在等锁、最花时间的语句、最大的表,以及 Redis、NATS 的占用。每 15 秒查一次。
+#[utoipa::path(
+    get,
+    path = "/monitoring/dependencies",
+    tag = "monitoring",
+    responses(
+        (status = 200, description = "数据库和其他依赖最近一次的状况", body = DependenciesReport),
+        (status = 401, description = "未认证", body = ErrorBody),
+        (status = 403, description = "无 ops:read 权限(系统所有者独占)", body = ErrorBody)
+    )
+)]
+pub async fn get_monitoring_dependencies(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    scope: TokenScope,
+) -> Result<Json<DependenciesReport>, ApiError> {
+    state
+        .policy
+        .require_scoped(&user.0, &scope.0, Permission::OpsRead)?;
+    Ok(Json(state.monitoring.watch.dependencies()))
 }
 
 /// 日志:WARN 及以上的日志、失败请求(5xx)和慢请求(≥1 秒),按时间倒序分页。保留 15 天。
@@ -418,35 +529,104 @@ fn point_of(at: OffsetDateTime, totals: &PeriodTotals) -> HistoryPoint {
     }
 }
 
-/// 读存储、按范围的步长重新分桶,组装历史报告。
+/// 曲线的时间段。起点对齐到步长,让每个点的时间整齐(如 5 分钟一格)。
+fn curve_range(range: HistoryRange, now: OffsetDateTime) -> anyhow::Result<TimeRange> {
+    let step_seconds = range.step().whole_seconds().max(1);
+    let from = (now - range.duration()).unix_timestamp();
+    Ok(TimeRange {
+        from: OffsetDateTime::from_unix_timestamp(from - from.rem_euclid(step_seconds))?,
+        to: now,
+    })
+}
+
+/// 用来对比的上一段。
+fn compared_range(range: HistoryRange, current: TimeRange) -> TimeRange {
+    TimeRange {
+        from: current.from - range.compared_with(),
+        to: current.to - range.compared_with(),
+    }
+}
+
+/// 一组读数的曲线。
+pub async fn build_gauges(
+    store: &dyn OpsStore,
+    range: HistoryRange,
+    group: GaugeGroup,
+    now: OffsetDateTime,
+) -> anyhow::Result<GaugesReport> {
+    let current = curve_range(range, now)?;
+    let gauges = group.gauges();
+    // 一条接一条查,原因见 `build_history`。
+    let rows = store
+        .gauge_series(range.tier(), current, range.step(), gauges)
+        .await?;
+    let before = store
+        .gauge_series(
+            range.tier(),
+            compared_range(range, current),
+            range.step(),
+            gauges,
+        )
+        .await?;
+    let markers = marker::without_consequences(store.markers(current).await?);
+    let series = gauges
+        .iter()
+        .map(|gauge| GaugeSeries {
+            gauge: *gauge,
+            points: rows
+                .iter()
+                .filter(|row| row.gauge == *gauge)
+                .map(|row| GaugePoint {
+                    at: row.bucket,
+                    value: row.value,
+                })
+                .collect(),
+            previous: before
+                .iter()
+                .filter(|row| row.gauge == *gauge)
+                .map(|row| GaugePoint {
+                    at: row.bucket + range.compared_with(),
+                    value: row.value,
+                })
+                .collect(),
+        })
+        .collect();
+    Ok(GaugesReport {
+        range,
+        group,
+        step_seconds: range.step().whole_seconds().max(1) as u64,
+        markers,
+        series,
+    })
+}
+
+/// 读存储、按范围的步长分格,组装历史报告。
 pub async fn build_history(
     store: &dyn OpsStore,
     range: HistoryRange,
     now: OffsetDateTime,
 ) -> anyhow::Result<HistoryReport> {
     let step = range.step();
-    let step_seconds = step.whole_seconds().max(1);
-    // 起点对齐到步长,让每个点的时间整齐(如 5 分钟一格)。
-    let raw_from = now - range.duration();
-    let from_seconds =
-        raw_from.unix_timestamp() - raw_from.unix_timestamp().rem_euclid(step_seconds);
-    let from = OffsetDateTime::from_unix_timestamp(from_seconds)?;
-    let to = now;
+    let current = curve_range(range, now)?;
+    let TimeRange { from, to } = current;
     let details_from = from.max(now - Retention::DETAIL);
 
-    let rows = store
-        .series(range.tier(), TimeRange { from, to }, step)
-        .await?;
-    let mut per_instance: BTreeMap<String, BTreeMap<i64, PeriodTotals>> = BTreeMap::new();
-    for row in rows {
-        let bin = (row.bucket.unix_timestamp() - from_seconds).div_euclid(step_seconds);
+    let mut per_instance: BTreeMap<String, Vec<SeriesRow>> = BTreeMap::new();
+    for row in store.series(range.tier(), current, step).await? {
         per_instance
+            .entry(row.instance.clone())
+            .or_default()
+            .push(row);
+    }
+    let mut previous: BTreeMap<String, Vec<HistoryPoint>> = BTreeMap::new();
+    let compared = compared_range(range, current);
+    for row in store.series(range.tier(), compared, step).await? {
+        previous
             .entry(row.instance)
             .or_default()
-            .entry(bin)
-            .or_default()
-            .merge(&row.totals);
+            .push(point_of(row.bucket + range.compared_with(), &row.totals));
     }
+    let markers = marker::without_consequences(store.markers(current).await?);
     // 两份明细(接口、数据库操作)和上面的汇总都走 ops 的池,一条接一条查,**不要合成 `tokio::join!`**:一个请求同时向一个池要两条
     // 连接,池满时排队的就多一倍,原来排得到的请求也会等过 5 秒回 503。
     let mut routes: BTreeMap<String, Vec<RouteStats>> = BTreeMap::new();
@@ -504,14 +684,12 @@ pub async fn build_history(
         let Ok(role) = name.parse::<InstanceRole>() else {
             continue;
         };
-        let bins = per_instance.remove(&name).unwrap_or_default();
+        let rows = per_instance.remove(&name).unwrap_or_default();
         let mut total = PeriodTotals::default();
-        let mut points = Vec::with_capacity(bins.len());
-        for (bin, totals) in &bins {
+        let mut points = Vec::with_capacity(rows.len());
+        for SeriesRow { bucket, totals, .. } in &rows {
             total.merge(totals);
-            let at = OffsetDateTime::from_unix_timestamp(from_seconds + bin * step_seconds)
-                .unwrap_or(from);
-            points.push(point_of(at, totals));
+            points.push(point_of(*bucket, totals));
         }
         let mut instance_routes = routes.remove(&name).unwrap_or_default();
         instance_routes.sort_by(|a, b| b.requests.cmp(&a.requests).then(a.route.cmp(&b.route)));
@@ -521,6 +699,7 @@ pub async fn build_history(
             role,
             traffic: traffic_of(&total),
             points,
+            previous: previous.remove(&name).unwrap_or_default(),
             routes: instance_routes,
             db_operations: instance_db_operations,
         });
@@ -530,9 +709,10 @@ pub async fn build_history(
         range,
         from,
         to,
-        step_seconds: step_seconds as u64,
+        step_seconds: step.whole_seconds().max(1) as u64,
         persistent: store.persistent(),
         details_from,
+        markers,
         instances,
     })
 }
@@ -554,6 +734,15 @@ pub async fn run_minute_flusher(
     mut shutdown: watch::Receiver<bool>,
 ) {
     let instance = setup.role.as_str();
+    // 进程启动过:曲线上标一条线(发版带来的不另外标,见 `marker::without_consequences`)。
+    let started = Marker {
+        at: OffsetDateTime::now_utc(),
+        kind: MarkerKind::ProcessStarted,
+        label: instance.to_owned(),
+    };
+    if let Err(error) = setup.store.record_markers(&[started]).await {
+        tracing::warn!(target: logs::STORE_TARGET, %error, "监控:记录进程启动失败");
+    }
     loop {
         let now = OffsetDateTime::now_utc();
         let next = store::minute_start(now) + TimeDuration::minutes(1) + TimeDuration::seconds(2);
@@ -570,6 +759,8 @@ pub async fn run_minute_flusher(
         let record = monitor::global().take_minute(instance, bucket, &probes.pool_stats());
         if let Err(error) = setup.store.record_minute(&record).await {
             tracing::warn!(target: logs::STORE_TARGET, error = %error, "监控:写分钟数据失败(这一分钟丢失)");
+        } else {
+            telemetry::task_ran("monitoring_minute_flusher", None);
         }
         if stopping {
             break;
@@ -631,6 +822,8 @@ pub async fn run_log_writer(setup: MonitoringSetup, mut shutdown: watch::Receive
             for chunk in batch.chunks(500) {
                 if let Err(error) = setup.store.insert_logs(chunk).await {
                     tracing::warn!(target: logs::STORE_TARGET, error = %error, count = chunk.len(), "监控:写日志失败(这批丢失)");
+                } else {
+                    telemetry::task_ran("monitoring_log_writer", Some(chunk.len() as u64));
                 }
             }
             batch.clear();
@@ -651,7 +844,10 @@ pub async fn run_retention(setup: MonitoringSetup, mut shutdown: watch::Receiver
         wait = Duration::from_secs(3600);
         match setup.store.purge(OffsetDateTime::now_utc()).await {
             // 日志字段名 `n` 不随变量改名,保持日志输出与改名前一致。
-            Ok(purged) => tracing::debug!(n = ?purged, "监控:保留期清理完成"),
+            Ok(purged) => {
+                telemetry::task_ran("monitoring_retention", Some(purged.total()));
+                tracing::debug!(n = ?purged, "监控:保留期清理完成");
+            }
             Err(error) => {
                 tracing::warn!(target: logs::STORE_TARGET, error = %error, "监控:保留期清理失败");
             }

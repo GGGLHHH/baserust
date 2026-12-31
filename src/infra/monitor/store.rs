@@ -14,8 +14,10 @@ use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
 use utoipa::ToSchema;
 
+use super::gauge::{Gauge, GaugeReading, GaugeRow};
 use super::histogram::Histogram;
 use super::lock_or_reset;
+use super::marker::Marker;
 use crate::kernel::time_range::TimeRange;
 
 /// 分层保留期(参照 CloudWatch 的降采样:细粒度短留、粗粒度长留)。
@@ -403,6 +405,16 @@ pub struct PurgeCounts {
     pub hours: u64,
     pub details: u64,
     pub logs: u64,
+    pub gauges: u64,
+    pub markers: u64,
+}
+
+impl PurgeCounts {
+    /// 一共删了多少行。
+    #[must_use]
+    pub fn total(&self) -> u64 {
+        self.minutes + self.hours + self.details + self.logs + self.gauges + self.markers
+    }
 }
 
 /// 监控数据存储端口。
@@ -427,6 +439,24 @@ pub trait OpsStore: Send + Sync {
         &self,
         range: TimeRange,
     ) -> anyhow::Result<Vec<InstanceDbOperationTotals>>;
+    /// 记一批同一时刻的读数:落进 `at` 所在的分钟和小时,同一格里取大。
+    async fn record_gauges(
+        &self,
+        at: OffsetDateTime,
+        readings: &[GaugeReading],
+    ) -> anyhow::Result<()>;
+    /// `[from, to)` 内这几种读数,按 `step` 分格取大(格子同 [`Self::series`])。没有数据的格子不出现;按读数、时间升序。
+    async fn gauge_series(
+        &self,
+        tier: Tier,
+        range: TimeRange,
+        step: Duration,
+        gauges: &[Gauge],
+    ) -> anyhow::Result<Vec<GaugeRow>>;
+    /// 记标记。已经有的跳过(同一件事会重复上报)。
+    async fn record_markers(&self, markers: &[Marker]) -> anyhow::Result<()>;
+    /// `[from, to)` 内的标记,时间升序。
+    async fn markers(&self, range: TimeRange) -> anyhow::Result<Vec<Marker>>;
     /// 分页查日志,返回本页与总数。
     async fn logs(&self, query: &LogQuery) -> anyhow::Result<LogPage>;
     /// 删掉超过保留期的数据。
@@ -462,6 +492,10 @@ struct MemoryInner {
     minutes: VecDeque<MinuteRecord>,
     logs: VecDeque<StoredLog>,
     next_log_id: i64,
+    /// 键 = (读数, 整分)。
+    gauges: BTreeMap<(Gauge, OffsetDateTime), f64>,
+    /// 键 = (时间, 种类的名字, 说明),和 PG 的主键一样。
+    markers: BTreeMap<(OffsetDateTime, &'static str, String), Marker>,
 }
 
 impl MemoryInner {
@@ -485,6 +519,8 @@ impl MemoryOpsStore {
     pub const MINUTES: usize = 24 * 60;
     /// 最多留这么多条日志。
     pub const LOGS: usize = 2000;
+    /// 最多留这么多个标记。
+    pub const MARKERS: usize = 1000;
 
     /// 空存储,日志 id 从 1 开始。
     #[must_use]
@@ -620,6 +656,85 @@ impl OpsStore for MemoryOpsStore {
             .collect())
     }
 
+    async fn record_gauges(
+        &self,
+        at: OffsetDateTime,
+        readings: &[GaugeReading],
+    ) -> anyhow::Result<()> {
+        let bucket = minute_start(at);
+        let mut inner = self.lock();
+        for GaugeReading { gauge, value } in readings {
+            inner
+                .gauges
+                .entry((*gauge, bucket))
+                .and_modify(|highest| *highest = highest.max(*value))
+                .or_insert(*value);
+        }
+        let oldest = bucket - Duration::minutes(Self::MINUTES as i64);
+        inner.gauges.retain(|(_, minute), _| *minute > oldest);
+        Ok(())
+    }
+
+    async fn gauge_series(
+        &self,
+        tier: Tier,
+        range: TimeRange,
+        step: Duration,
+        gauges: &[Gauge],
+    ) -> anyhow::Result<Vec<GaugeRow>> {
+        let TimeRange { from, to } = range;
+        let inner = self.lock();
+        let mut out: BTreeMap<(Gauge, OffsetDateTime), f64> = BTreeMap::new();
+        for ((gauge, minute), value) in &inner.gauges {
+            let bucket = match tier {
+                Tier::Minute => *minute,
+                Tier::Hour => hour_start(*minute),
+            };
+            if !gauges.contains(gauge) || bucket < from || bucket >= to {
+                continue;
+            }
+            let cells = (bucket - from).whole_nanoseconds() / step.whole_nanoseconds().max(1);
+            let cell = from + step * i32::try_from(cells)?;
+            out.entry((*gauge, cell))
+                .and_modify(|highest| *highest = highest.max(*value))
+                .or_insert(*value);
+        }
+        let mut rows: Vec<GaugeRow> = out
+            .into_iter()
+            .map(|((gauge, bucket), value)| GaugeRow {
+                gauge,
+                bucket,
+                value,
+            })
+            .collect();
+        rows.sort_by_key(|row| (row.gauge.as_str(), row.bucket));
+        Ok(rows)
+    }
+
+    async fn record_markers(&self, markers: &[Marker]) -> anyhow::Result<()> {
+        let mut inner = self.lock();
+        for marker in markers {
+            inner.markers.insert(
+                (marker.at, marker.kind.as_str(), marker.label.clone()),
+                marker.clone(),
+            );
+        }
+        while inner.markers.len() > Self::MARKERS {
+            inner.markers.pop_first();
+        }
+        Ok(())
+    }
+
+    async fn markers(&self, range: TimeRange) -> anyhow::Result<Vec<Marker>> {
+        Ok(self
+            .lock()
+            .markers
+            .values()
+            .filter(|marker| marker.at >= range.from && marker.at < range.to)
+            .cloned()
+            .collect())
+    }
+
     async fn logs(&self, query: &LogQuery) -> anyhow::Result<LogPage> {
         let inner = self.lock();
         let mut hits: Vec<&StoredLog> = inner
@@ -654,7 +769,17 @@ impl OpsStore for MemoryOpsStore {
         inner
             .logs
             .retain(|log| log.entry.timestamp >= now - Retention::LOGS);
+        let gauges_before = inner.gauges.len();
+        inner
+            .gauges
+            .retain(|(_, minute), _| *minute >= now - Retention::MINUTE);
+        let markers_before = inner.markers.len();
+        inner
+            .markers
+            .retain(|(at, _, _), _| *at >= now - Retention::HOUR);
         Ok(PurgeCounts {
+            gauges: (gauges_before - inner.gauges.len()) as u64,
+            markers: (markers_before - inner.markers.len()) as u64,
             minutes: (minutes_before - inner.minutes.len()) as u64,
             logs: (logs_before - inner.logs.len()) as u64,
             ..Default::default()

@@ -338,6 +338,7 @@ impl Projector {
     /// 一条消息处理完:计数、ack(被关停打断的不 ack)。
     async fn settle(&self, message: &Message, outcome: ProjectorOutcome) {
         telemetry::record_projector_message(&self.name, outcome, message);
+        telemetry::task_ran("search_projector", None);
         if outcome != ProjectorOutcome::Shutdown
             && let Err(error) = message.ack().await
         {

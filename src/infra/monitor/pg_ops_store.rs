@@ -7,11 +7,13 @@ use sqlx::postgres::PgRow;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool, Postgres, QueryBuilder, Row};
 use time::{Duration, OffsetDateTime};
 
+use super::gauge::{Gauge, GaugeReading, GaugeRow};
 use super::histogram::{Histogram, SLOTS};
+use super::marker::Marker;
 use super::store::{
     DbOperationTotals, InstanceDbOperationTotals, InstanceRouteTotals, LogEntry, LogPage, LogQuery,
     MinuteRecord, OpsStore, PeriodTotals, PurgeCounts, Retention, RouteTotals, SeriesRow, Service,
-    Severity, StoredLog, Tier, hour_start,
+    Severity, StoredLog, Tier, hour_start, minute_start,
 };
 use crate::infra::offset_window::{OffsetWindow, ScanFrom, total_from_page};
 use crate::infra::page_gathering::{
@@ -723,6 +725,117 @@ impl OpsStore for PgOpsStore {
         Ok(totals?)
     }
 
+    async fn record_gauges(
+        &self,
+        at: OffsetDateTime,
+        readings: &[GaugeReading],
+    ) -> anyhow::Result<()> {
+        if readings.is_empty() {
+            return Ok(());
+        }
+        let names: Vec<&str> = readings
+            .iter()
+            .map(|reading| reading.gauge.as_str())
+            .collect();
+        let values: Vec<f64> = readings.iter().map(|reading| reading.value).collect();
+        let mut transaction = self.pool.begin().await?;
+        for (table, bucket) in [
+            ("gauge_minute", minute_start(at)),
+            ("gauge_hour", hour_start(at)),
+        ] {
+            // 表名只来自上面两个常量。
+            sqlx::query(AssertSqlSafe(format!(
+                "insert into {table} (gauge, bucket, value) \
+                 select gauge, $1, value from unnest($2::text[], $3::double precision[]) as reading (gauge, value) \
+                 order by gauge \
+                 on conflict (gauge, bucket) do update set value = greatest({table}.value, excluded.value)"
+            )))
+            .bind(bucket)
+            .bind(&names)
+            .bind(&values)
+            .execute(&mut *transaction)
+            .await?;
+        }
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    async fn gauge_series(
+        &self,
+        tier: Tier,
+        range: TimeRange,
+        step: Duration,
+        gauges: &[Gauge],
+    ) -> anyhow::Result<Vec<GaugeRow>> {
+        let table = match tier {
+            Tier::Minute => "gauge_minute",
+            Tier::Hour => "gauge_hour",
+        };
+        let names: Vec<&str> = gauges.iter().map(|gauge| gauge.as_str()).collect();
+        // 表名来自上面的 match(常量),其余是绑定参数。
+        let rows = sqlx::query(AssertSqlSafe(format!(
+            r#"select gauge, date_bin(make_interval(secs => $3), bucket, $1) as bucket, max(value) as value
+               from {table} where gauge = any($4) and bucket >= $1 and bucket < $2
+               group by 1, 2 order by gauge collate "C", 2"#
+        )))
+        .bind(range.from)
+        .bind(range.to)
+        .bind(step.as_seconds_f64())
+        .bind(&names)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                let name: String = row.try_get("gauge")?;
+                Ok(GaugeRow {
+                    gauge: name.parse()?,
+                    bucket: row.try_get("bucket")?,
+                    value: row.try_get("value")?,
+                })
+            })
+            .collect()
+    }
+
+    async fn record_markers(&self, markers: &[Marker]) -> anyhow::Result<()> {
+        if markers.is_empty() {
+            return Ok(());
+        }
+        let times: Vec<OffsetDateTime> = markers.iter().map(|marker| marker.at).collect();
+        let kinds: Vec<&str> = markers.iter().map(|marker| marker.kind.as_str()).collect();
+        let labels: Vec<&str> = markers.iter().map(|marker| marker.label.as_str()).collect();
+        sqlx::query(
+            "insert into marker (at, kind, label) \
+             select * from unnest($1::timestamptz[], $2::text[], $3::text[]) on conflict do nothing",
+        )
+        .bind(&times)
+        .bind(&kinds)
+        .bind(&labels)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn markers(&self, range: TimeRange) -> anyhow::Result<Vec<Marker>> {
+        let rows = sqlx::query(
+            r#"select at, kind, label from marker where at >= $1 and at < $2
+               order by at, kind collate "C", label collate "C""#,
+        )
+        .bind(range.from)
+        .bind(range.to)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                let kind: String = row.try_get("kind")?;
+                Ok(Marker {
+                    at: row.try_get("at")?,
+                    kind: kind.parse()?,
+                    label: row.try_get("label")?,
+                })
+            })
+            .collect()
+    }
+
     async fn logs(&self, query: &LogQuery) -> anyhow::Result<LogPage> {
         let mut connection = self.pool.acquire().await?;
         if query.query.is_none() {
@@ -761,7 +874,18 @@ impl OpsStore for PgOpsStore {
         let logs = self
             .delete_expired("log_record", "ts", now - Retention::LOGS)
             .await?;
+        let gauge_minutes = self
+            .delete_expired("gauge_minute", "bucket", now - Retention::MINUTE)
+            .await?;
+        let gauge_hours = self
+            .delete_expired("gauge_hour", "bucket", now - Retention::HOUR)
+            .await?;
+        let markers = self
+            .delete_expired("marker", "at", now - Retention::HOUR)
+            .await?;
         Ok(PurgeCounts {
+            gauges: gauge_minutes + gauge_hours,
+            markers,
             minutes,
             hours,
             details: routes + db_operations,

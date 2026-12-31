@@ -11,6 +11,7 @@ mod support;
 
 mod auth_event_repo_conformance;
 mod avatar_repair_pg;
+mod database_inspector_pg;
 mod event_bus_conformance;
 /// 随机的索引事件序列(投影器投递、仓储契约共用)。
 mod index_events;

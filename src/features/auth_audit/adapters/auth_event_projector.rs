@@ -249,6 +249,7 @@ impl AuthEventProjector {
             }
         };
         telemetry::record_projector_message(&self.name, outcome, message);
+        telemetry::task_ran("auth_event_projector", None);
         if outcome != ProjectorOutcome::Transient
             && let Err(error) = message.ack().await
         {

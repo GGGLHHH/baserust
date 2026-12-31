@@ -246,6 +246,8 @@ services:
   pg:
     logging: *logging
     image: postgres:17.12-alpine
+    # 语句统计:后台监控页「最花时间的 SQL」用
+    command: postgres -c shared_preload_libraries=pg_stat_statements
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-baserust}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-baserust}

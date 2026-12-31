@@ -89,6 +89,8 @@ services:
       # 后台监控历史 / 日志(ops schema);库/角色/密码走 env_file 的 OPS_DB_{USER,PASSWORD,DATABASE}。
       OPS_DB_HOST: pg
       OPS_DB_PORT: "5432"
+      # 后台监控页的「服务器」「备份」:主机上的收集脚本(baserust-stack 的 scripts/prod/host-report.sh)每分钟写进这个目录,app 只读。
+      HOST_REPORT_DIR: /host-report
       # app 只 decode JWT → 只需公钥(被攻破也铸不出 token)。非 dev 公钥 → 过 prod fail-fast。
       JWT_PUBLIC_KEY_FILE: /keys/prod-ed25519.pub.pem
       APP_DB_HOST: pg
@@ -112,6 +114,8 @@ services:
       S3_PRESIGN_RELATIVE: "true"
     volumes:
       - ./keys/prod-ed25519.pub.pem:/keys/prod-ed25519.pub.pem:ro
+      # 挂目录、不挂文件:脚本每次写新文件再改名过来,挂文件的话容器里看到的一直是旧的那个
+      - ./data/host-report:/host-report:ro
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:8080/readyz"]
       interval: 10s
@@ -255,6 +259,8 @@ services:
     #   PG_EFFECTIVE_CACHE_SIZE   给优化器的提示(操作系统缓存 + shared_buffers 大概有多少),不占内存
     #   PG_MAX_CONNECTIONS        app / idm 两个进程按缺省连接池最多约 72 条;调大 DB_POOL_MAX 之前先算这个
     #   PG_LOG_MIN_DURATION       超过这个时长的语句记进日志(-1 = 关)
+    #   shared_preload_libraries  固定带上 pg_stat_statements(后台监控页「最花时间的 SQL」用);还要加别的,在 PG_EXTRA_ARGS 里
+    #                             整个重写一遍:-c shared_preload_libraries=pg_stat_statements,别的
     #   PG_EXTRA_ARGS             其余参数,原样接在后面,如 -c work_mem=16MB -c random_page_cost=1.1
     command: >-
       postgres
@@ -262,6 +268,7 @@ services:
       -c effective_cache_size=${PG_EFFECTIVE_CACHE_SIZE:-4GB}
       -c max_connections=${PG_MAX_CONNECTIONS:-100}
       -c log_min_duration_statement=${PG_LOG_MIN_DURATION:-1s}
+      -c shared_preload_libraries=pg_stat_statements
       ${PG_EXTRA_ARGS:-}
     # /dev/shm:docker 缺省只有 64 MB。并行查询的工作进程经它共享内存,表大起来以后不够用,查询直接报
     # 「could not resize shared memory segment」。

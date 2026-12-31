@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
 use utoipa::{IntoParams, ToSchema};
 
+use super::assessment::Assessment;
+use super::gauge::Gauge;
+use super::marker::Marker;
 use super::store::{Service, Severity, Tier, UnknownLabel};
 
 /// 实例角色。
@@ -51,6 +54,8 @@ impl FromStr for InstanceRole {
 pub struct MonitoringReport {
     #[serde(with = "time::serde::rfc3339")]
     pub generated_at: OffsetDateTime,
+    /// 结论:正不正常、有哪几件事要处理。
+    pub assessment: Assessment,
     pub instances: Vec<InstanceReport>,
 }
 
@@ -83,12 +88,18 @@ pub struct InstanceReport {
     pub pools: Vec<PoolStatus>,
     pub sse: Vec<SseStatus>,
     pub traffic: TrafficSummary,
+    /// 最近几分钟的请求:判断「现在正不正常」看它,不看整个窗口。
+    #[serde(default)]
+    pub recent: RecentTraffic,
     /// 按接口(路由模板)统计,按请求数降序。
     pub routes: Vec<RouteStats>,
     /// 按数据库操作(仓储方法)统计,按调用次数降序。
     pub db_operations: Vec<DbOperationStats>,
     pub outbox: Vec<OutboxStatus>,
     pub projectors: Vec<ProjectorStatus>,
+    /// 后台任务,按名字升序。
+    #[serde(default)]
+    pub tasks: Vec<TaskStatus>,
     /// 历史曲线(每个点是一个采样间隔内的增量或当时的读数),时间升序。
     pub history: Vec<HistoryPoint>,
 }
@@ -112,10 +123,12 @@ impl InstanceReport {
             pools: Vec::new(),
             sse: Vec::new(),
             traffic: TrafficSummary::default(),
+            recent: RecentTraffic::default(),
             routes: Vec::new(),
             db_operations: Vec::new(),
             outbox: Vec::new(),
             projectors: Vec::new(),
+            tasks: Vec::new(),
             history: Vec::new(),
         }
     }
@@ -127,9 +140,16 @@ pub struct DependencyCheck {
     /// `db_app` / `db_idm` / `db_content` / `db_search` / `nats`。
     pub name: String,
     pub ok: bool,
+    /// 挂了之后本进程还能不能接请求:`false` = 能,只是有些功能降级。
+    #[serde(default = "required")]
+    pub required: bool,
     pub latency_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+fn required() -> bool {
+    true
 }
 
 /// 进程资源(取不到的平台上为空)。
@@ -171,6 +191,18 @@ pub struct TrafficSummary {
     pub p50_ms: Option<f64>,
     pub p95_ms: Option<f64>,
     pub p99_ms: Option<f64>,
+}
+
+/// 最近几分钟的请求。
+#[derive(Clone, Debug, Default, Serialize, Deserialize, ToSchema)]
+pub struct RecentTraffic {
+    /// 统计了多长时间(秒);进程刚启动时比平时短。
+    #[serde(rename = "window_secs")]
+    pub window_seconds: u64,
+    pub traffic: TrafficSummary,
+    /// 5xx 最多的接口。没有 5xx 时为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub most_failing: Option<RouteStats>,
 }
 
 /// 单个接口的统计。
@@ -224,6 +256,24 @@ pub struct ProjectorStatus {
     pub ack_pending: Option<u64>,
 }
 
+/// 一个后台任务(清理、投影、采样……)。同名的几个合成一行。
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct TaskStatus {
+    pub name: String,
+    /// `false` = 出错停下了,正等着重启。
+    pub running: bool,
+    /// 最近 24 小时出错重启过几次。
+    pub restarts: u64,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub last_restart_at: Option<OffsetDateTime>,
+    /// 最近一次干完活的时间。空 = 启动以来还没干过,或者这个任务不上报。
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub last_run_at: Option<OffsetDateTime>,
+    /// 最近一次处理了多少条。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_count: Option<u64>,
+}
+
 /// 历史曲线上的一个点。
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
 pub struct HistoryPoint {
@@ -251,6 +301,8 @@ pub struct HistoryPoint {
 /// 历史时间范围。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub enum HistoryRange {
+    #[serde(rename = "1h")]
+    Hour,
     #[default]
     #[serde(rename = "24h")]
     Day,
@@ -269,6 +321,7 @@ impl HistoryRange {
     #[must_use]
     pub fn duration(self) -> Duration {
         match self {
+            HistoryRange::Hour => Duration::HOUR,
             HistoryRange::Day => Duration::hours(24),
             HistoryRange::Week => Duration::days(7),
             HistoryRange::Month => Duration::days(30),
@@ -277,10 +330,11 @@ impl HistoryRange {
         }
     }
 
-    /// 曲线上一个点代表多长时间(每个范围约 300~370 个点)。
+    /// 曲线上一个点代表多长时间(一小时 60 个点,其余约 300~370 个)。
     #[must_use]
     pub fn step(self) -> Duration {
         match self {
+            HistoryRange::Hour => Duration::MINUTE,
             HistoryRange::Day => Duration::minutes(5),
             HistoryRange::Week => Duration::minutes(30),
             HistoryRange::Month => Duration::hours(2),
@@ -289,11 +343,24 @@ impl HistoryRange {
         }
     }
 
+    /// 和多久以前的同样一段比。一小时和前一天的同一小时比(流量一天里起伏大,和上一小时比说明不了什么),其余和紧挨着的上一段比。
+    #[must_use]
+    pub fn compared_with(self) -> Duration {
+        match self {
+            HistoryRange::Hour => Duration::DAY,
+            HistoryRange::Day
+            | HistoryRange::Week
+            | HistoryRange::Month
+            | HistoryRange::Quarter
+            | HistoryRange::Year => self.duration(),
+        }
+    }
+
     /// 从哪一层读:7 天以内读分钟级(保留 15 天),更长读小时级。
     #[must_use]
     pub fn tier(self) -> Tier {
         match self {
-            HistoryRange::Day | HistoryRange::Week => Tier::Minute,
+            HistoryRange::Hour | HistoryRange::Day | HistoryRange::Week => Tier::Minute,
             HistoryRange::Month | HistoryRange::Quarter | HistoryRange::Year => Tier::Hour,
         }
     }
@@ -324,6 +391,8 @@ pub struct HistoryReport {
     /// 接口 / 数据库明细的起点:明细只留 30 天,范围更长时只覆盖最近 30 天。
     #[serde(with = "time::serde::rfc3339")]
     pub details_from: OffsetDateTime,
+    /// 这段时间里发过版、重启过没有,时间升序。
+    pub markers: Vec<Marker>,
     pub instances: Vec<HistoryInstance>,
 }
 
@@ -333,8 +402,79 @@ pub struct HistoryInstance {
     pub traffic: TrafficSummary,
     /// 时间升序;没有数据的时间段(进程没跑)不出点。
     pub points: Vec<HistoryPoint>,
+    /// 用来对比的上一段(一小时:前一天的同一小时)。时间已经挪到和 `points` 对齐;没有数据的不出点。
+    pub previous: Vec<HistoryPoint>,
     pub routes: Vec<RouteStats>,
     pub db_operations: Vec<DbOperationStats>,
+}
+
+/// 看哪一组读数。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GaugeGroup {
+    /// 服务器:CPU、内存、磁盘、网络。
+    #[default]
+    Server,
+    /// 数据库:连接数。
+    Database,
+}
+
+impl GaugeGroup {
+    #[must_use]
+    pub fn gauges(self) -> &'static [Gauge] {
+        match self {
+            GaugeGroup::Server => &[
+                Gauge::HostDiskPercent,
+                Gauge::HostMemoryPercent,
+                Gauge::HostCpuPercent,
+                Gauge::HostNetworkReceivedBytes,
+                Gauge::HostNetworkSentBytes,
+            ],
+            GaugeGroup::Database => &[Gauge::DatabaseConnections],
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize, IntoParams)]
+#[serde(default)]
+#[into_params(parameter_in = Query)]
+pub struct GaugesQuery {
+    /// 时间范围,默认 24h。
+    #[param(value_type = Option<HistoryRange>)]
+    pub range: HistoryRange,
+    /// 哪一组,默认 server。
+    #[param(value_type = Option<GaugeGroup>)]
+    pub group: GaugeGroup,
+}
+
+/// 一组读数的曲线。
+#[derive(Clone, Debug, Serialize, ToSchema)]
+pub struct GaugesReport {
+    pub range: HistoryRange,
+    pub group: GaugeGroup,
+    /// 曲线上一个点代表的秒数。
+    #[serde(rename = "step_secs")]
+    pub step_seconds: u64,
+    pub markers: Vec<Marker>,
+    /// 每种读数一条,没有数据的也在。
+    pub series: Vec<GaugeSeries>,
+}
+
+#[derive(Clone, Debug, Serialize, ToSchema)]
+pub struct GaugeSeries {
+    pub gauge: Gauge,
+    /// 时间升序;没有数据的时间段不出点。
+    pub points: Vec<GaugePoint>,
+    /// 用来对比的上一段,时间已经挪到和 `points` 对齐。
+    pub previous: Vec<GaugePoint>,
+}
+
+/// 这一格里的最大值。
+#[derive(Clone, Copy, Debug, Serialize, ToSchema)]
+pub struct GaugePoint {
+    #[serde(with = "time::serde::rfc3339")]
+    pub at: OffsetDateTime,
+    pub value: f64,
 }
 
 // ── 日志 ──

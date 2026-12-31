@@ -18,6 +18,10 @@ baserust 的监控是**后台里的「系统监控」页**(`/admin/monitoring`,�
 | outbox / projector / SSE | `infra::telemetry` 的埋点函数(同时写 `/metrics`) | 调 `telemetry::outbox_*` / `record_projector_message` / `SseConnectionGuard` |
 | 依赖健康 / 连接池 | `app::probes::Probes`(与 `/readyz` 同源) | 新依赖加进 `Probes` |
 | 进程资源 | `metrics_process::collector::collect` | 自动 |
+| 后台任务(在不在跑、重启几次、上次干活) | `app::supervisor`、`telemetry::task_ran` | 用 `Supervisor` 起就有一行;每干完一轮调一次 `task_ran(<登记的名字>, 条数)` |
+| 服务器、容器、备份、发版 | 主机上的 `host-report.sh` 写文件,`infra::monitor::host_report` 读 | 脚本和结构体一起改(两边测试核对同一份样子);应用不连 docker |
+| 数据库的连接、等锁、慢语句、表大小 | `infra::monitor::database_report`(ops 账号,`pg_read_all_stats` + `pg_stat_statements`) | 只查系统视图,不查业务表 |
+| Redis / NATS 占用、MinIO 通不通 | `app::probes` | 依赖不可用时返回空,不报错 |
 
 存储分两层:
 - **实时(1 小时)**:`Monitor` 进程全局单例,全部是**累计值**;`app::monitoring::run_sampler` 每 15s 存一份累计快照,
@@ -43,6 +47,9 @@ baserust 的监控是**后台里的「系统监控」页**(`/admin/monitoring`,�
 - **后台组件启动就登记**(`telemetry::outbox_started`、projector 的 `pending_tick` 首拍):没活干时页面上也有这一行、显示 0,而不是不见了。
 - **状态类数据(占用、积压)定时采样**,别在热路径里查。
 - **监控接口自己的轮询、探针不计入请求统计**(`UNTRACKED_PATHS`),否则监控页开着就成了流量主力。
+- **正不正常由 `infra/monitor/assessment.rs` 判断**:加规则 = 加一个 `IssueCode` + 一段纯函数 + 边界测试,前端补文案(漏了编译报错)。门槛写成常量放文件头,页面里不写判断。
+  「异常」= 用户已经受影响或马上会;「要注意」= 放着不管会出事。请求少时别凭一两次错误下结论。
+- **要看历史的读数**(占用、连接数)加一个 `Gauge` 变体,存的是每格最大值;计数类的还走 `PeriodTotals`。
 - **加字段 = 改 `infra/monitor/report.rs` 的 DTO** → `just openapi-snapshot-accept` → 前端 `pnpm generate` 后在页面上用。
 - **不要把敏感数据打进 WARN / ERROR 日志的正文**:字段名脱敏只认字段名,正文原样入库(保留 15 天)。要带用户输入就放进命名字段。
 - `/metrics`(`METRICS_ENABLED`)是给外部抓取的 Prometheus 文本接口,名字常量在 `telemetry.rs`;改名算破坏性变更。

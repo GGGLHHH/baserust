@@ -1,5 +1,6 @@
 use std::fs;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 
 use anyhow::Context;
 use figment::Figment;
@@ -263,6 +264,11 @@ pub struct Config {
     #[serde(default = "default_db_sslmode")]
     pub ops_db_sslmode: String,
 
+    /// 服务器报告的目录,`HOST_REPORT_DIR`:主机上的收集脚本每分钟往里写一份(baserust-stack 的
+    /// `scripts/prod/host-report.sh`),后台监控页的「服务器」和「备份」读它。不设 = 没有这两块(本地开发)。
+    #[serde(default)]
+    pub host_report_dir: Option<PathBuf>,
+
     /// NATS 地址,`NATS_URL`(如 `nats://localhost:2224`,本地 compose 主机端口)—— widget 事件总线选择链的**最高优先**:
     /// 设了 → 走 NATS(多实例默认);没设但有 app pool → 走 PG(LISTEN/NOTIFY 退路);
     /// 都没有 → 内存(单实例,最终 fallback)。装配在组合根 `AppState::try_new`。
@@ -444,6 +450,7 @@ impl Default for Config {
             ops_db_user: default_ops_db_user(),
             ops_db_password: default_db_password(),
             ops_db_sslmode: default_db_sslmode(),
+            host_report_dir: None,
             nats_url: None,
             redis_url: None,
             redis_key_prefix: default_redis_key_prefix(),

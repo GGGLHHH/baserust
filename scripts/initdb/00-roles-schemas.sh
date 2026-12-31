@@ -30,4 +30,13 @@ ensure "${IDM_DB_USER}" "${IDM_DB_PASSWORD}"
 ensure "${CONTENT_DB_USER}" "${CONTENT_DB_PASSWORD}"
 ensure "${SEARCH_DB_USER}" "${SEARCH_DB_PASSWORD}"
 ensure "${OPS_DB_USER}" "${OPS_DB_PASSWORD}"
+
+# 后台监控页用 ops 账号看数据库的状况:谁在等锁、哪些语句最花时间。
+#   pg_read_all_stats     看得到别的账号的会话和语句(只有统计,读不到它们的表);
+#   pg_stat_statements    各语句的累计耗时。数据库启动时没加载它(shared_preload_libraries)也建得出来,只是查不了,页面上会说明。
+psql -q -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" -v role="${OPS_DB_USER}" <<-'EOSQL'
+	set client_min_messages = warning;
+	grant pg_read_all_stats to :"role";
+	create extension if not exists pg_stat_statements with schema :"role";
+EOSQL
 echo "roles/schemas 就绪:${APP_DB_USER} ${IDM_DB_USER} ${CONTENT_DB_USER} ${SEARCH_DB_USER} ${OPS_DB_USER}"

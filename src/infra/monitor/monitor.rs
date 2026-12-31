@@ -8,13 +8,14 @@ use std::time::{Duration, Instant};
 use std::{cmp, mem};
 
 use metrics_process::collector;
-use time::OffsetDateTime;
+use time::{Duration as TimeDuration, OffsetDateTime};
 
 use super::histogram::Histogram;
 use super::lock_or_reset;
 use super::report::{
     DbOperationStats, DependencyCheck, HistoryPoint, InstanceReport, InstanceRole, OutboxStatus,
-    PoolStatus, ProcessStatus, ProjectorStatus, RouteStats, SseStatus, TrafficSummary,
+    PoolStatus, ProcessStatus, ProjectorStatus, RecentTraffic, RouteStats, SseStatus, TaskStatus,
+    TrafficSummary,
 };
 use super::store::{DbOperationTotals, MinuteRecord, PeriodTotals, RouteTotals};
 
@@ -22,6 +23,10 @@ use super::store::{DbOperationTotals, MinuteRecord, PeriodTotals, RouteTotals};
 pub const SAMPLE_INTERVAL: Duration = Duration::from_secs(15);
 /// 内存里保留多久。
 pub const RETENTION: Duration = Duration::from_secs(3600);
+/// 「最近」是多久([`RecentTraffic`])。太短,请求少的时候一两个错误就把比例顶上去;太长,出事了半天才看得出来。
+const RECENT: Duration = Duration::from_secs(300);
+/// 后台任务的重启次数统计多久以内的。
+const RESTARTS_COUNTED: TimeDuration = TimeDuration::hours(24);
 /// 环形缓冲容量:保留期内的快照数 + 1 个基线。
 const CAPACITY: usize = (RETENTION.as_secs() / SAMPLE_INTERVAL.as_secs()) as usize + 1;
 
@@ -58,6 +63,29 @@ impl RouteAccumulator {
             errors_4xx: self.errors_4xx.saturating_sub(earlier.errors_4xx),
             errors_5xx: self.errors_5xx.saturating_sub(earlier.errors_5xx),
             latency: self.latency.since(&earlier.latency),
+        }
+    }
+
+    fn summary(&self) -> TrafficSummary {
+        TrafficSummary {
+            requests: self.requests,
+            errors_4xx: self.errors_4xx,
+            errors_5xx: self.errors_5xx,
+            p50_ms: self.latency.quantile(0.5),
+            p95_ms: self.latency.quantile(0.95),
+            p99_ms: self.latency.quantile(0.99),
+        }
+    }
+
+    fn route_stats(&self, key: &RouteKey) -> RouteStats {
+        RouteStats {
+            method: key.method.clone(),
+            route: key.route.clone(),
+            requests: self.requests,
+            errors_4xx: self.errors_4xx,
+            errors_5xx: self.errors_5xx,
+            p50_ms: self.latency.quantile(0.5),
+            p95_ms: self.latency.quantile(0.95),
         }
     }
 
@@ -127,6 +155,29 @@ struct ProjectorMeta {
     last_lag_ms: Option<f64>,
     pending: Option<u64>,
     ack_pending: Option<u64>,
+}
+
+/// 一个后台任务的登记信息(同名的合在一起)。
+#[derive(Default)]
+struct TaskMeta {
+    /// 出错停下、还没重启的有几个。
+    stopped: u32,
+    /// 最近的重启时刻,旧的在前。
+    restarts: VecDeque<OffsetDateTime>,
+    last_run_at: Option<OffsetDateTime>,
+    last_count: Option<u64>,
+}
+
+impl TaskMeta {
+    fn forget_old_restarts(&mut self, now: OffsetDateTime) {
+        while self
+            .restarts
+            .front()
+            .is_some_and(|at| *at < now - RESTARTS_COUNTED)
+        {
+            self.restarts.pop_front();
+        }
+    }
 }
 
 /// 埋点写入的累计量与后台任务的登记信息。
@@ -248,6 +299,8 @@ pub struct Monitor {
     live: Mutex<Live>,
     /// 各 SSE 流当前的连接数。
     sse: Mutex<BTreeMap<&'static str, i64>>,
+    /// 后台任务。中毒 → 清空,任务下一次干活时补回来。
+    tasks: Mutex<BTreeMap<&'static str, TaskMeta>>,
     ring: Mutex<VecDeque<Snapshot>>,
     cpu: Mutex<CpuTracker>,
     /// 每分钟落盘用:上次落盘时的累计快照 + 这一分钟内各次采样读数的最大值。
@@ -355,6 +408,7 @@ impl Monitor {
             live_resets: AtomicU64::new(0),
             live: Mutex::new(Live::new(generation)),
             sse: Mutex::new(BTreeMap::new()),
+            tasks: Mutex::new(BTreeMap::new()),
             ring: Mutex::new(fresh_ring(Snapshot::zero(generation))),
             cpu: Mutex::new(CpuTracker::default()),
             minute: Mutex::new(MinuteState::new(Snapshot::zero(generation))),
@@ -545,6 +599,57 @@ impl Monitor {
         }
     }
 
+    // ── 后台任务 ──
+
+    fn tasks(&self) -> MutexGuard<'_, BTreeMap<&'static str, TaskMeta>> {
+        lock_or_reset(&self.tasks, BTreeMap::new)
+    }
+
+    /// 任务第一次启动:没干过活也在页面上占一行。
+    pub fn task_registered(&self, name: &'static str) {
+        self.tasks().entry(name).or_default();
+    }
+
+    /// 任务出错停下了。
+    pub fn task_failed(&self, name: &'static str) {
+        self.tasks().entry(name).or_default().stopped += 1;
+    }
+
+    /// 停下的任务重新启动了。
+    pub fn task_restarted(&self, name: &'static str) {
+        let now = OffsetDateTime::now_utc();
+        let mut tasks = self.tasks();
+        let task = tasks.entry(name).or_default();
+        task.stopped = task.stopped.saturating_sub(1);
+        task.restarts.push_back(now);
+        task.forget_old_restarts(now);
+    }
+
+    /// 任务干完了一轮活;`count` = 处理了多少条(没有这个说法的不给)。
+    pub fn task_ran(&self, name: &'static str, count: Option<u64>) {
+        let mut tasks = self.tasks();
+        let task = tasks.entry(name).or_default();
+        task.last_run_at = Some(OffsetDateTime::now_utc());
+        task.last_count = count;
+    }
+
+    fn task_statuses(&self, now: OffsetDateTime) -> Vec<TaskStatus> {
+        self.tasks()
+            .iter_mut()
+            .map(|(name, task)| {
+                task.forget_old_restarts(now);
+                TaskStatus {
+                    name: (*name).to_owned(),
+                    running: task.stopped == 0,
+                    restarts: task.restarts.len() as u64,
+                    last_restart_at: task.restarts.back().copied(),
+                    last_run_at: task.last_run_at,
+                    last_count: task.last_count,
+                }
+            })
+            .collect()
+    }
+
     // ── 采样 / 报告 ──
 
     /// 采一次进程资源;[`CpuUsage::Refresh`] 时用与上次采样的差算 CPU 占用。
@@ -728,6 +833,20 @@ impl Monitor {
             .map(|(earlier, later)| Delta::between(later, earlier).history_point(later))
             .collect();
         let window_seconds = (now - baseline.at).whole_seconds().max(0) as u64;
+        // 5 分钟前的那份快照;进程起来还不到 5 分钟就是最老的那份。
+        let recent_baseline = ring
+            .iter()
+            .rev()
+            .find(|snapshot| snapshot.at <= now - RECENT)
+            .unwrap_or(baseline);
+        let recent = if alignment == Alignment::Stale {
+            RecentTraffic::default()
+        } else {
+            RecentTraffic {
+                window_seconds: (now - recent_baseline.at).whole_seconds().max(0) as u64,
+                ..Delta::between(&current, recent_baseline).recent_traffic()
+            }
+        };
         drop(ring);
 
         let live = self.live();
@@ -769,15 +888,7 @@ impl Monitor {
             .routes
             .iter()
             .filter(|(_, accumulator)| accumulator.requests > 0)
-            .map(|(key, accumulator)| RouteStats {
-                method: key.method.clone(),
-                route: key.route.clone(),
-                requests: accumulator.requests,
-                errors_4xx: accumulator.errors_4xx,
-                errors_5xx: accumulator.errors_5xx,
-                p50_ms: accumulator.latency.quantile(0.5),
-                p95_ms: accumulator.latency.quantile(0.95),
-            })
+            .map(|(key, accumulator)| accumulator.route_stats(key))
             .collect();
         routes.sort_by(|a, b| b.requests.cmp(&a.requests).then(a.route.cmp(&b.route)));
         let mut db_operations: Vec<DbOperationStats> = window
@@ -807,18 +918,13 @@ impl Monitor {
             in_flight: current.gauges.in_flight,
             pools,
             sse,
-            traffic: TrafficSummary {
-                requests: total.requests,
-                errors_4xx: total.errors_4xx,
-                errors_5xx: total.errors_5xx,
-                p50_ms: total.latency.quantile(0.5),
-                p95_ms: total.latency.quantile(0.95),
-                p99_ms: total.latency.quantile(0.99),
-            },
+            traffic: total.summary(),
+            recent,
             routes,
             db_operations,
             outbox,
             projectors,
+            tasks: self.task_statuses(now),
             history,
         }
     }
@@ -893,6 +999,20 @@ impl Delta {
             total.add(accumulator);
         }
         total
+    }
+
+    /// `window_seconds` 由调用方填。
+    fn recent_traffic(&self) -> RecentTraffic {
+        RecentTraffic {
+            window_seconds: 0,
+            traffic: self.route_total().summary(),
+            most_failing: self
+                .routes
+                .iter()
+                .filter(|(_, accumulator)| accumulator.errors_5xx > 0)
+                .max_by_key(|(_, accumulator)| accumulator.errors_5xx)
+                .map(|(key, accumulator)| accumulator.route_stats(key)),
+        }
     }
 
     fn db_total(&self) -> Histogram {
@@ -1018,6 +1138,65 @@ mod tests {
         assert_eq!(per_interval, vec![1, 2]);
         assert_eq!(report.history[1].pool_in_use, 2);
         assert_eq!(report.traffic.requests, 3, "窗口内全部请求");
+    }
+
+    /// 「最近」只看 5 分钟:一小时窗口里早就过去的错误,不算现在不正常。
+    #[test]
+    fn recent_traffic_forgets_older_requests() {
+        let monitor = Monitor::new();
+        let request = |route, status| {
+            monitor.record_request(RequestOutcome {
+                method: "GET",
+                route,
+                status,
+                elapsed: Duration::from_millis(1),
+            });
+        };
+        request("/old", 500);
+        monitor.sample(&[]);
+        for snapshot in monitor.ring.lock().unwrap().iter_mut() {
+            snapshot.at -= TimeDuration::minutes(6);
+        }
+        request("/new", 500);
+        request("/new", 500);
+        request("/other", 500);
+        request("/fine", 200);
+        let report = monitor.report(InstanceRole::Combined, vec![], vec![]);
+        assert_eq!(report.traffic.errors_5xx, 4);
+        assert_eq!(report.recent.traffic.requests, 4);
+        assert_eq!(report.recent.traffic.errors_5xx, 3);
+        let worst = report.recent.most_failing.unwrap();
+        assert_eq!((worst.route.as_str(), worst.errors_5xx), ("/new", 2));
+    }
+
+    #[test]
+    fn tasks_remember_restarts_for_a_day() {
+        let monitor = Monitor::new();
+        monitor.task_registered("quiet");
+        monitor.task_ran("worker", Some(7));
+        monitor.task_failed("worker");
+        let of = |name: &str| {
+            let report = monitor.report(InstanceRole::App, vec![], vec![]);
+            report
+                .tasks
+                .into_iter()
+                .find(|task| task.name == name)
+                .unwrap()
+        };
+        assert!(of("quiet").running && of("quiet").last_run_at.is_none());
+        assert!(!of("worker").running);
+        monitor.task_restarted("worker");
+        let worker = of("worker");
+        assert!(worker.running);
+        assert_eq!((worker.restarts, worker.last_count), (1, Some(7)));
+        monitor
+            .tasks
+            .lock()
+            .unwrap()
+            .get_mut("worker")
+            .unwrap()
+            .restarts[0] -= TimeDuration::hours(25);
+        assert_eq!(of("worker").restarts, 0);
     }
 
     #[test]

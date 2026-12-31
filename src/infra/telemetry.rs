@@ -127,6 +127,13 @@ impl Default for MetricsSampler {
     }
 }
 
+// ── 后台任务 ──
+
+/// 后台任务干完了一轮活(监控页「后台任务」的「上次」)。`name` = 在 `Supervisor` 里登记的名字,`count` = 处理了多少条。
+pub fn task_ran(name: &'static str, count: Option<u64>) {
+    monitor::global().task_ran(name, count);
+}
+
 // ── outbox relay ──
 
 /// relay 启动:失败计数先登记为 0(从没失败过时显示 0 而不是"无数据"),监控页上占一行。
@@ -144,6 +151,7 @@ pub fn outbox_polled(source: &'static str, batch: usize) {
     metrics::gauge!(OUTBOX_LAST_POLL, "source" => source).set(now_seconds);
     metrics::histogram!(OUTBOX_BATCH_SIZE, "source" => source).record(batch as f64);
     monitor::global().outbox_polled(source, batch);
+    task_ran("outbox_relay", Some(batch as u64));
 }
 
 /// 本轮成功发布了 `count` 条。

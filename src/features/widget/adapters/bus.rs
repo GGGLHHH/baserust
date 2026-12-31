@@ -32,6 +32,7 @@ use crate::features::widget::memory_event_bus::MemoryEventBus;
 use crate::features::widget::ports::{EventBus, EventSubscription};
 use crate::features::widget::widget_event::WidgetEvent;
 use crate::infra::pg::PoolTuning;
+use crate::infra::telemetry;
 use crate::kernel::app_error::AppError;
 use crate::kernel::tenant_id::TenantId;
 
@@ -114,6 +115,7 @@ impl BrokerEventBus {
             // 坏 payload(未来版本混发 / 人为发的):跳过,不断流。
             if let Some(event) = decode(serde_json::from_slice(&payload?)) {
                 self.local.publish(event).await;
+                telemetry::task_ran("widget_event_receiver", None);
             }
         }
         Ok(())

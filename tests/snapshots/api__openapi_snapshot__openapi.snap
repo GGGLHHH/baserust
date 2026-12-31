@@ -86,6 +86,41 @@ expression: spec
         ],
         "type": "object"
       },
+      "Assessment": {
+        "description": "结论。",
+        "properties": {
+          "issues": {
+            "description": "重的在前。",
+            "items": {
+              "$ref": "#/components/schemas/Issue"
+            },
+            "type": "array"
+          },
+          "parts": {
+            "items": {
+              "$ref": "#/components/schemas/PartStatus"
+            },
+            "type": "array"
+          },
+          "status": {
+            "$ref": "#/components/schemas/HealthStatus"
+          },
+          "tightest": {
+            "description": "离各自的提醒线最近的资源,近的在前,最多两个。",
+            "items": {
+              "$ref": "#/components/schemas/ResourceUse"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "status",
+          "issues",
+          "parts",
+          "tightest"
+        ],
+        "type": "object"
+      },
       "AuthChannel": {
         "description": "认证渠道闭集(`public` 前台 / `admin` 后台)。同 `AuthEventType` 头注:存储值不变,只加读侧\n强类型;无 `#[serde(other)]` 兜底,原因同上(唯一写者是本仓 emit)。",
         "enum": [
@@ -305,6 +340,58 @@ expression: spec
         ],
         "type": "object"
       },
+      "BackupRun": {
+        "description": "一次备份的结果。",
+        "properties": {
+          "at": {
+            "description": "什么时候开始的。",
+            "format": "date-time",
+            "type": "string"
+          },
+          "bytes": {
+            "description": "这一份有多大。没变的文件和上一份共用,实际多占的比它小。失败时没有。",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "duration_secs": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "error": {
+            "description": "失败的原因。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scope": {
+            "$ref": "#/components/schemas/BackupScope"
+          },
+          "succeeded": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "at",
+          "scope",
+          "succeeded",
+          "duration_secs"
+        ],
+        "type": "object"
+      },
+      "BackupScope": {
+        "description": "备份了什么。",
+        "enum": [
+          "full",
+          "database_only"
+        ],
+        "type": "string"
+      },
       "ChangePasswordRequest": {
         "description": "修改密码。",
         "properties": {
@@ -387,6 +474,74 @@ expression: spec
         "required": [
           "kind",
           "message"
+        ],
+        "type": "object"
+      },
+      "ContainerState": {
+        "description": "容器在不在跑。",
+        "enum": [
+          "running",
+          "unhealthy",
+          "restarting",
+          "stopped"
+        ],
+        "type": "string"
+      },
+      "ContainerStatus": {
+        "properties": {
+          "cpu_percent": {
+            "description": "按单核计,多核可超过 100。",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "memory_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "memory_limit_bytes": {
+            "description": "内存上限。空 = 不限。",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "compose 里的服务名(如 `pg`)。",
+            "type": "string"
+          },
+          "out_of_memory": {
+            "description": "上次是不是因为内存超限被杀的。",
+            "type": "boolean"
+          },
+          "restarts": {
+            "description": "这个容器建好以来,docker 因为它异常退出而重启过几次。重新部署会从 0 算起。",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "started_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/ContainerState"
+          }
+        },
+        "required": [
+          "name",
+          "state",
+          "started_at",
+          "restarts",
+          "out_of_memory"
         ],
         "type": "object"
       },
@@ -657,6 +812,92 @@ expression: spec
         ],
         "type": "object"
       },
+      "DatabaseReport": {
+        "description": "数据库的状况。",
+        "properties": {
+          "at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "cache_hit_ratio": {
+            "description": "读数据时不用碰磁盘的比例(0~1),从数据库启动累计。",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "connections": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "largest_tables": {
+            "description": "大的在前。",
+            "items": {
+              "$ref": "#/components/schemas/TableSize"
+            },
+            "type": "array"
+          },
+          "lock_waiters": {
+            "description": "在等锁的请求数。",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "longest_transaction_secs": {
+            "description": "最久没结束的事务开了多久(不算备份)。",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "max_connections": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sees_all_sessions": {
+            "description": "看不看得见别的账号的会话。`false` = 数据库账号还没拿到权限(重新部署一次就有),等锁和长事务看不全。",
+            "type": "boolean"
+          },
+          "size_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "statements": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/StatementReport",
+                "description": "空 = 数据库没开语句统计。"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "waiting": {
+            "description": "在等锁的,等得久的在前。",
+            "items": {
+              "$ref": "#/components/schemas/LockWait"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "at",
+          "sees_all_sessions",
+          "connections",
+          "max_connections",
+          "lock_waiters",
+          "size_bytes",
+          "waiting",
+          "largest_tables"
+        ],
+        "type": "object"
+      },
       "DbOperationStats": {
         "description": "单个数据库操作的统计(来自仓储方法上的 `pg.*` span)。",
         "properties": {
@@ -702,6 +943,51 @@ expression: spec
         ],
         "type": "object"
       },
+      "DependenciesReport": {
+        "description": "数据库和依赖页的数据。",
+        "properties": {
+          "database": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DatabaseReport",
+                "description": "空 = 没配 ops 数据库,或者还没查到。"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "database_growth_bytes": {
+            "description": "数据库最近 7 天涨了多少字节。数据还不够时为空。",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "nats": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/NatsUsage"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "redis": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RedisUsage"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
       "DependencyCheck": {
         "description": "单项依赖检查。",
         "properties": {
@@ -722,6 +1008,10 @@ expression: spec
           },
           "ok": {
             "type": "boolean"
+          },
+          "required": {
+            "description": "挂了之后本进程还能不能接请求:`false` = 能,只是有些功能降级。",
+            "type": "boolean"
           }
         },
         "required": [
@@ -730,6 +1020,79 @@ expression: spec
           "latency_ms"
         ],
         "type": "object"
+      },
+      "DiskGrowth": {
+        "properties": {
+          "bytes": {
+            "description": "变小了是负数。",
+            "format": "int64",
+            "type": "integer"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/DiskUsageKind"
+          }
+        },
+        "required": [
+          "kind",
+          "bytes"
+        ],
+        "type": "object"
+      },
+      "DiskSpace": {
+        "description": "一块磁盘。",
+        "properties": {
+          "available_bytes": {
+            "description": "还能写多少。比「总量 − 已用」小一点:文件系统给 root 留了一部分。",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "used_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "total_bytes",
+          "used_bytes",
+          "available_bytes"
+        ],
+        "type": "object"
+      },
+      "DiskUsage": {
+        "properties": {
+          "bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/DiskUsageKind"
+          }
+        },
+        "required": [
+          "kind",
+          "bytes"
+        ],
+        "type": "object"
+      },
+      "DiskUsageKind": {
+        "description": "磁盘上的东西,按来源分。",
+        "enum": [
+          "backups",
+          "uploads",
+          "database",
+          "images",
+          "logs",
+          "other"
+        ],
+        "type": "string"
       },
       "ErrorBody": {
         "description": "统一错误响应体。pub + ToSchema:让这个契约出现在 OpenAPI,前端 codegen 能看到错误形状。",
@@ -781,6 +1144,128 @@ expression: spec
         ],
         "type": "string"
       },
+      "Gauge": {
+        "description": "读数的种类。**闭集**:一种一条曲线,存储里按名字存,改名 = 旧数据断开。",
+        "enum": [
+          "host_cpu_percent",
+          "host_memory_percent",
+          "host_disk_percent",
+          "host_disk_used_bytes",
+          "host_network_received_bytes",
+          "host_network_sent_bytes",
+          "disk_backups_bytes",
+          "disk_uploads_bytes",
+          "disk_database_bytes",
+          "disk_images_bytes",
+          "disk_logs_bytes",
+          "disk_other_bytes",
+          "database_connections",
+          "database_lock_waiters",
+          "database_bytes",
+          "redis_memory_bytes"
+        ],
+        "type": "string"
+      },
+      "GaugeGroup": {
+        "description": "看哪一组读数。",
+        "enum": [
+          "server",
+          "database"
+        ],
+        "type": "string"
+      },
+      "GaugePoint": {
+        "description": "这一格里的最大值。",
+        "properties": {
+          "at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "value": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "at",
+          "value"
+        ],
+        "type": "object"
+      },
+      "GaugeSeries": {
+        "properties": {
+          "gauge": {
+            "$ref": "#/components/schemas/Gauge"
+          },
+          "points": {
+            "description": "时间升序;没有数据的时间段不出点。",
+            "items": {
+              "$ref": "#/components/schemas/GaugePoint"
+            },
+            "type": "array"
+          },
+          "previous": {
+            "description": "用来对比的上一段,时间已经挪到和 `points` 对齐。",
+            "items": {
+              "$ref": "#/components/schemas/GaugePoint"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "gauge",
+          "points",
+          "previous"
+        ],
+        "type": "object"
+      },
+      "GaugesReport": {
+        "description": "一组读数的曲线。",
+        "properties": {
+          "group": {
+            "$ref": "#/components/schemas/GaugeGroup"
+          },
+          "markers": {
+            "items": {
+              "$ref": "#/components/schemas/Marker"
+            },
+            "type": "array"
+          },
+          "range": {
+            "$ref": "#/components/schemas/HistoryRange"
+          },
+          "series": {
+            "description": "每种读数一条,没有数据的也在。",
+            "items": {
+              "$ref": "#/components/schemas/GaugeSeries"
+            },
+            "type": "array"
+          },
+          "step_secs": {
+            "description": "曲线上一个点代表的秒数。",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "range",
+          "group",
+          "step_secs",
+          "markers",
+          "series"
+        ],
+        "type": "object"
+      },
+      "HealthStatus": {
+        "description": "结论。从轻到重。",
+        "enum": [
+          "ok",
+          "warning",
+          "critical"
+        ],
+        "type": "string"
+      },
       "HistoryInstance": {
         "properties": {
           "db_operations": {
@@ -791,6 +1276,13 @@ expression: spec
           },
           "points": {
             "description": "时间升序;没有数据的时间段(进程没跑)不出点。",
+            "items": {
+              "$ref": "#/components/schemas/HistoryPoint"
+            },
+            "type": "array"
+          },
+          "previous": {
+            "description": "用来对比的上一段(一小时:前一天的同一小时)。时间已经挪到和 `points` 对齐;没有数据的不出点。",
             "items": {
               "$ref": "#/components/schemas/HistoryPoint"
             },
@@ -813,6 +1305,7 @@ expression: spec
           "role",
           "traffic",
           "points",
+          "previous",
           "routes",
           "db_operations"
         ],
@@ -927,6 +1420,7 @@ expression: spec
       "HistoryRange": {
         "description": "历史时间范围。",
         "enum": [
+          "1h",
           "24h",
           "7d",
           "30d",
@@ -950,6 +1444,13 @@ expression: spec
           "instances": {
             "items": {
               "$ref": "#/components/schemas/HistoryInstance"
+            },
+            "type": "array"
+          },
+          "markers": {
+            "description": "这段时间里发过版、重启过没有,时间升序。",
+            "items": {
+              "$ref": "#/components/schemas/Marker"
             },
             "type": "array"
           },
@@ -978,7 +1479,109 @@ expression: spec
           "step_secs",
           "persistent",
           "details_from",
+          "markers",
           "instances"
+        ],
+        "type": "object"
+      },
+      "HostReport": {
+        "description": "服务器最近一次的读数。",
+        "properties": {
+          "at": {
+            "description": "什么时候采的。",
+            "format": "date-time",
+            "type": "string"
+          },
+          "backup_disk": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DiskSpace",
+                "description": "备份在另一块盘上时,那块盘。"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "backup_time": {
+            "description": "每天几点备份(`HH:MM`)。空 = 没开定时备份。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "booted_at": {
+            "description": "什么时候开的机。",
+            "format": "date-time",
+            "type": "string"
+          },
+          "containers": {
+            "description": "本项目的容器。",
+            "items": {
+              "$ref": "#/components/schemas/ContainerStatus"
+            },
+            "type": "array"
+          },
+          "cpu_count": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cpu_percent": {
+            "description": "上一次采样到现在的平均占用(0~100)。第一次采样没有。",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "disk": {
+            "$ref": "#/components/schemas/DiskSpace",
+            "description": "数据所在的磁盘。"
+          },
+          "disk_usage": {
+            "description": "数据所在的磁盘被什么占了。统计一遍要扫目录,每小时才更新一次。",
+            "items": {
+              "$ref": "#/components/schemas/DiskUsage"
+            },
+            "type": "array"
+          },
+          "memory_total_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "memory_used_bytes": {
+            "description": "真正被占着的(不含随时能腾出来的缓存)。",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "network_received_bytes": {
+            "description": "每秒收多少字节。第一次采样没有。",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "network_sent_bytes": {
+            "description": "每秒发多少字节。第一次采样没有。",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "at",
+          "booted_at",
+          "cpu_count",
+          "memory_total_bytes",
+          "memory_used_bytes",
+          "disk",
+          "containers"
         ],
         "type": "object"
       },
@@ -1043,6 +1646,10 @@ expression: spec
             "description": "拉取这个进程的报告是否成功(app 汇总 idm 时可能失败)。失败时其余字段为空值。",
             "type": "boolean"
           },
+          "recent": {
+            "$ref": "#/components/schemas/RecentTraffic",
+            "description": "最近几分钟的请求:判断「现在正不正常」看它,不看整个窗口。"
+          },
           "role": {
             "$ref": "#/components/schemas/InstanceRole"
           },
@@ -1071,6 +1678,13 @@ expression: spec
               "string",
               "null"
             ]
+          },
+          "tasks": {
+            "description": "后台任务,按名字升序。",
+            "items": {
+              "$ref": "#/components/schemas/TaskStatus"
+            },
+            "type": "array"
           },
           "traffic": {
             "$ref": "#/components/schemas/TrafficSummary"
@@ -1138,6 +1752,127 @@ expression: spec
           "ip",
           "failures",
           "total"
+        ],
+        "type": "object"
+      },
+      "Issue": {
+        "description": "一件要处理的事。文案由前端按 `code` 拼。",
+        "properties": {
+          "code": {
+            "$ref": "#/components/schemas/IssueCode"
+          },
+          "days_left": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "limit": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "part": {
+            "$ref": "#/components/schemas/Part"
+          },
+          "since": {
+            "description": "从什么时候开始的。",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/HealthStatus"
+          },
+          "subject": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "value": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "code",
+          "status",
+          "part"
+        ],
+        "type": "object"
+      },
+      "IssueCode": {
+        "description": "是件什么事。",
+        "enum": [
+          "instance_unreachable",
+          "dependency_down",
+          "error_rate_high",
+          "response_slow",
+          "pool_nearly_full",
+          "connections_high",
+          "lock_waiting",
+          "transaction_too_long",
+          "backlog_high",
+          "outbox_stalled",
+          "task_stopped",
+          "task_restarted",
+          "host_report_stale",
+          "disk_nearly_full",
+          "disk_filling_up",
+          "memory_high",
+          "cpu_high",
+          "container_down",
+          "container_restarted",
+          "container_out_of_memory",
+          "backup_failed",
+          "backup_overdue"
+        ],
+        "type": "string"
+      },
+      "LockWait": {
+        "description": "一个在等锁的请求。",
+        "properties": {
+          "blocked_by": {
+            "description": "挡住它的那个事务最近执行的语句。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "blocker_transaction_secs": {
+            "description": "挡住它的事务开了多久。",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "query": {
+            "type": "string"
+          },
+          "waited_secs": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "query",
+          "waited_secs"
         ],
         "type": "object"
       },
@@ -1235,6 +1970,38 @@ expression: spec
           "password"
         ],
         "type": "object"
+      },
+      "Marker": {
+        "description": "曲线上的一个标记。",
+        "properties": {
+          "at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/MarkerKind"
+          },
+          "label": {
+            "description": "发版 / 退回:版本名;进程启动:哪个进程;开机:空。",
+            "type": "string"
+          }
+        },
+        "required": [
+          "at",
+          "kind",
+          "label"
+        ],
+        "type": "object"
+      },
+      "MarkerKind": {
+        "description": "发生了什么。",
+        "enum": [
+          "release",
+          "rollback",
+          "process_started",
+          "host_booted"
+        ],
+        "type": "string"
       },
       "MemberRolesRequest": {
         "description": "全量设成员的租户角色(原子替换;只能是租户角色,平台角色 → 422)。",
@@ -1344,6 +2111,10 @@ expression: spec
       "MonitoringReport": {
         "description": "整体报告:每个进程一份。",
         "properties": {
+          "assessment": {
+            "$ref": "#/components/schemas/Assessment",
+            "description": "结论:正不正常、有哪几件事要处理。"
+          },
           "generated_at": {
             "format": "date-time",
             "type": "string"
@@ -1357,6 +2128,7 @@ expression: spec
         },
         "required": [
           "generated_at",
+          "assessment",
           "instances"
         ],
         "type": "object"
@@ -1435,6 +2207,32 @@ expression: spec
           "name",
           "roles",
           "current"
+        ],
+        "type": "object"
+      },
+      "NatsUsage": {
+        "description": "NATS(JetStream)用了多少。",
+        "properties": {
+          "consumers": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "storage_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "streams": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "storage_bytes",
+          "streams",
+          "consumers"
         ],
         "type": "object"
       },
@@ -2175,6 +2973,38 @@ expression: spec
         ],
         "type": "object"
       },
+      "Part": {
+        "description": "系统的各个部分。",
+        "enum": [
+          "app",
+          "idm",
+          "database",
+          "redis",
+          "nats",
+          "object_storage",
+          "server",
+          "containers",
+          "tasks",
+          "backups"
+        ],
+        "type": "string"
+      },
+      "PartStatus": {
+        "description": "某一部分的状态 = 它名下最重的那件事。",
+        "properties": {
+          "part": {
+            "$ref": "#/components/schemas/Part"
+          },
+          "status": {
+            "$ref": "#/components/schemas/HealthStatus"
+          }
+        },
+        "required": [
+          "part",
+          "status"
+        ],
+        "type": "object"
+      },
       "Perm": {
         "description": "权限词表的**唯一真相**(封闭集)。handler 用变体 `Permission::WidgetWrite`,拼错=编译错。\nwire 串(TOML / JWT scope)经 `rename` 映射;未知串 → 反序列化失败 → 启动期挡住(fail-fast)。\n加权限 = 加一个变体 + `rename`,别处不动。",
         "enum": [
@@ -2587,6 +3417,74 @@ expression: spec
         ],
         "type": "object"
       },
+      "RecentTraffic": {
+        "description": "最近几分钟的请求。",
+        "properties": {
+          "most_failing": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RouteStats",
+                "description": "5xx 最多的接口。没有 5xx 时为空。"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "traffic": {
+            "$ref": "#/components/schemas/TrafficSummary"
+          },
+          "window_secs": {
+            "description": "统计了多长时间(秒);进程刚启动时比平时短。",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "window_secs",
+          "traffic"
+        ],
+        "type": "object"
+      },
+      "RedisUsage": {
+        "description": "Redis 用了多少。",
+        "properties": {
+          "evicted_keys": {
+            "description": "内存满了被挤掉的键数,从 Redis 启动累计。",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "hit_ratio": {
+            "description": "查缓存时查到了的比例(0~1),从 Redis 启动累计。还没有人查过时为空。",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "memory_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "memory_limit_bytes": {
+            "description": "空 = 不限。",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "memory_bytes",
+          "evicted_keys"
+        ],
+        "type": "object"
+      },
       "RegisterRequest": {
         "description": "注册请求(公开)。username 必填、唯一;email 可选;password 至少 3 位。",
         "properties": {
@@ -2618,6 +3516,48 @@ expression: spec
         },
         "required": [
           "new_password"
+        ],
+        "type": "object"
+      },
+      "ResourceKind": {
+        "description": "哪种资源。",
+        "enum": [
+          "disk",
+          "memory",
+          "cpu",
+          "connection_pool",
+          "database_connections"
+        ],
+        "type": "string"
+      },
+      "ResourceUse": {
+        "description": "一种资源用了多少。",
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/ResourceKind"
+          },
+          "limit": {
+            "description": "到几成要注意(0~1)。",
+            "format": "double",
+            "type": "number"
+          },
+          "ratio": {
+            "description": "用掉的比例(0~1)。",
+            "format": "double",
+            "type": "number"
+          },
+          "subject": {
+            "description": "连接池:哪个库。",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "kind",
+          "ratio",
+          "limit"
         ],
         "type": "object"
       },
@@ -2714,6 +3654,54 @@ expression: spec
         },
         "required": [
           "phone"
+        ],
+        "type": "object"
+      },
+      "ServerReport": {
+        "description": "服务器页的数据。",
+        "properties": {
+          "backups": {
+            "description": "最近的备份,新的在前。",
+            "items": {
+              "$ref": "#/components/schemas/BackupRun"
+            },
+            "type": "array"
+          },
+          "configured": {
+            "description": "`false` = 这套部署没有服务器报告(本地开发)。",
+            "type": "boolean"
+          },
+          "disk_days_left": {
+            "description": "照最近 7 天的速度,磁盘还有几天写满。空 = 没在涨,或者数据还不够。",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "disk_growth": {
+            "description": "磁盘上各样东西最近 7 天涨了多少。",
+            "items": {
+              "$ref": "#/components/schemas/DiskGrowth"
+            },
+            "type": "array"
+          },
+          "report": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/HostReport",
+                "description": "空 = 收集脚本还没跑过。"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "configured",
+          "disk_growth",
+          "backups"
         ],
         "type": "object"
       },
@@ -2853,6 +3841,57 @@ expression: spec
         ],
         "type": "object"
       },
+      "StatementReport": {
+        "description": "最近一段时间最花时间的语句。",
+        "properties": {
+          "statements": {
+            "items": {
+              "$ref": "#/components/schemas/StatementStats"
+            },
+            "type": "array"
+          },
+          "window_secs": {
+            "description": "统计了多长时间(秒),最多一小时;进程刚启动时比较短。",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "window_secs",
+          "statements"
+        ],
+        "type": "object"
+      },
+      "StatementStats": {
+        "properties": {
+          "calls": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mean_ms": {
+            "format": "double",
+            "type": "number"
+          },
+          "query": {
+            "description": "语句的样子,参数是 `$1`、`$2`。",
+            "type": "string"
+          },
+          "share": {
+            "description": "占全部语句总耗时的比例(0~1)。",
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "query",
+          "calls",
+          "mean_ms",
+          "share"
+        ],
+        "type": "object"
+      },
       "SwitchTenantRequest": {
         "description": "切换当前租户(`POST /auth/switch-tenant`)。只能切到自己是**有效成员**的租户(成员 active + 租户 active)。",
         "properties": {
@@ -2863,6 +3902,82 @@ expression: spec
         },
         "required": [
           "tenant_id"
+        ],
+        "type": "object"
+      },
+      "TableSize": {
+        "properties": {
+          "bytes": {
+            "description": "连索引一起。",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "description": "带 schema,如 `idm.sessions`。",
+            "type": "string"
+          },
+          "rows": {
+            "description": "估计的行数(数据库统计信息里的)。还没统计过时为空。",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "bytes"
+        ],
+        "type": "object"
+      },
+      "TaskStatus": {
+        "description": "一个后台任务(清理、投影、采样……)。同名的几个合成一行。",
+        "properties": {
+          "last_count": {
+            "description": "最近一次处理了多少条。",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "last_restart_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_run_at": {
+            "description": "最近一次干完活的时间。空 = 启动以来还没干过,或者这个任务不上报。",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "restarts": {
+            "description": "最近 24 小时出错重启过几次。",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "running": {
+            "description": "`false` = 出错停下了,正等着重启。",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name",
+          "running",
+          "restarts"
         ],
         "type": "object"
       },
@@ -5452,6 +6567,122 @@ expression: spec
         ]
       }
     },
+    "/api/v1/admin/monitoring/dependencies": {
+      "get": {
+        "operationId": "get_monitoring_dependencies",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DependenciesReport"
+                }
+              }
+            },
+            "description": "数据库和其他依赖最近一次的状况"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "未认证"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "无 ops:read 权限(系统所有者独占)"
+          }
+        },
+        "security": [
+          {
+            "oauth2": [
+              "ops:read"
+            ]
+          }
+        ],
+        "summary": "数据库和其他依赖:连接数、谁在等锁、最花时间的语句、最大的表,以及 Redis、NATS 的占用。每 15 秒查一次。",
+        "tags": [
+          "monitoring"
+        ]
+      }
+    },
+    "/api/v1/admin/monitoring/gauges": {
+      "get": {
+        "operationId": "get_monitoring_gauges",
+        "parameters": [
+          {
+            "description": "时间范围,默认 24h。",
+            "in": "query",
+            "name": "range",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/HistoryRange"
+            }
+          },
+          {
+            "description": "哪一组,默认 server。",
+            "in": "query",
+            "name": "group",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/GaugeGroup"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GaugesReport"
+                }
+              }
+            },
+            "description": "一组读数的曲线"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "未认证"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "无 ops:read 权限(系统所有者独占)"
+          }
+        },
+        "security": [
+          {
+            "oauth2": [
+              "ops:read"
+            ]
+          }
+        ],
+        "summary": "服务器和数据库读数的曲线(每格取最大值),带上一段时间的对比。",
+        "tags": [
+          "monitoring"
+        ]
+      }
+    },
     "/api/v1/admin/monitoring/history": {
       "get": {
         "operationId": "get_monitoring_history",
@@ -5650,6 +6881,54 @@ expression: spec
           }
         ],
         "summary": "日志:WARN 及以上的日志、失败请求(5xx)和慢请求(≥1 秒),按时间倒序分页。保留 15 天。",
+        "tags": [
+          "monitoring"
+        ]
+      }
+    },
+    "/api/v1/admin/monitoring/server": {
+      "get": {
+        "operationId": "get_monitoring_server",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerReport"
+                }
+              }
+            },
+            "description": "服务器最近一次的状况"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "未认证"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "无 ops:read 权限(系统所有者独占)"
+          }
+        },
+        "security": [
+          {
+            "oauth2": [
+              "ops:read"
+            ]
+          }
+        ],
+        "summary": "服务器:资源占用、磁盘被什么占了、容器、备份。数据由服务器上的收集脚本每分钟写一份。",
         "tags": [
           "monitoring"
         ]

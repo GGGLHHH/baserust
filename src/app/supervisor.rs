@@ -11,6 +11,8 @@ use tokio::sync::watch;
 use tokio::task::{self, JoinSet};
 use tokio::time::{self, Instant};
 
+use crate::infra::monitor;
+
 /// 重启前的等待:从这里起,每次失败翻倍。
 const RESTART_MIN: Duration = Duration::from_secs(1);
 /// 重启等待的上限。
@@ -66,6 +68,7 @@ async fn supervise<Start, Task>(
     Task: Future<Output = ()> + Send + 'static,
 {
     let mut wait = RESTART_MIN;
+    monitor::global().task_registered(name);
     loop {
         let started = Instant::now();
         // 单独 spawn:panic 被 JoinHandle 接住,不会连看管循环一起带走。
@@ -76,6 +79,7 @@ async fn supervise<Start, Task>(
         if started.elapsed() >= HEALTHY_AFTER {
             wait = RESTART_MIN;
         }
+        monitor::global().task_failed(name);
         // panic 的原始信息由 panic hook 打到 stderr,这里只说是哪个任务、多久后重启。
         match outcome {
             Ok(()) => tracing::error!(task = name, restart_in = ?wait, "后台任务提前结束,稍后重启"),
@@ -88,6 +92,7 @@ async fn supervise<Start, Task>(
             _ = shutdown.wait_for(|stopping| *stopping) => return,
         }
         wait = (wait * 2).min(RESTART_MAX);
+        monitor::global().task_restarted(name);
     }
 }
 

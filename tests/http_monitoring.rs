@@ -4,18 +4,26 @@
 //!
 //! covers: GET /api/v1/admin/monitoring
 //! covers: GET /api/v1/admin/monitoring/history
+//! covers: GET /api/v1/admin/monitoring/gauges
+//! covers: GET /api/v1/admin/monitoring/server
+//! covers: GET /api/v1/admin/monitoring/dependencies
 //! covers: GET /api/v1/admin/monitoring/logs
 //! covers: POST /api/v1/public/client-errors
 
 use crate::http_support;
 
 use std::sync::Arc;
+use std::{env, fs};
 use uuid::Uuid;
 
 use baserust::app::Mount;
 use baserust::app::monitoring::MonitoringSetup;
+use baserust::app::monitoring_watch::MonitoringWatch;
+use baserust::app::probes::Probes;
 use baserust::infra::config::Config;
+use baserust::infra::monitor::gauge::{Gauge, GaugeReading};
 use baserust::infra::monitor::histogram::Histogram;
+use baserust::infra::monitor::marker::{Marker, MarkerKind};
 use baserust::infra::monitor::store::{
     LogEntry, MemoryOpsStore, MinuteRecord, OpsStore, PeriodTotals, RouteTotals, Service, Severity,
     minute_start,
@@ -23,6 +31,7 @@ use baserust::infra::monitor::store::{
 use http_support::{ADMIN, OWNER, PASSWORD, SUPERADMIN, TestServer, expect, expect_json, mint};
 use reqwest::StatusCode;
 use serde_json::Value;
+use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
 
 const MONITORING: &str = "/api/v1/admin/monitoring";
@@ -159,6 +168,7 @@ async fn app_aggregates_idm_instance() {
         .map(|i| i["role"].as_str().unwrap())
         .collect();
     assert_eq!(roles, ["app", "idm"], "{report}");
+    assert_eq!(report["assessment"]["issues"], serde_json::json!([]));
     assert_eq!(report["instances"][1]["reachable"], true, "{report}");
 }
 
@@ -184,10 +194,17 @@ async fn unreachable_idm_is_reported_not_fatal() {
         "{report}"
     );
     assert_eq!(report["instances"][0]["reachable"], true);
+    let assessment = &report["assessment"];
+    assert_eq!(assessment["status"], "critical", "{assessment}");
+    assert_eq!(assessment["issues"][0]["code"], "instance_unreachable");
+    assert_eq!(assessment["issues"][0]["subject"], "idm");
 }
 
 const HISTORY: &str = "/api/v1/admin/monitoring/history";
 const LOGS: &str = "/api/v1/admin/monitoring/logs";
+const GAUGES: &str = "/api/v1/admin/monitoring/gauges";
+const SERVER: &str = "/api/v1/admin/monitoring/server";
+const DEPENDENCIES: &str = "/api/v1/admin/monitoring/dependencies";
 
 fn minute(instance: &str, at: OffsetDateTime, requests: u64, errors_5xx: u64) -> MinuteRecord {
     let mut latency = Histogram::default();
@@ -249,7 +266,7 @@ async fn history_and_logs_require_ops_read() {
     let server = TestServer::start().await;
     let admin = server.login_admin(ADMIN, PASSWORD).await;
     let platform_admin_client = platform_admin(&server);
-    for path in [HISTORY, LOGS] {
+    for path in [HISTORY, GAUGES, SERVER, DEPENDENCIES, LOGS] {
         expect(server.anonymous().get(path).await, StatusCode::UNAUTHORIZED).await;
         expect(admin.get(path).await, StatusCode::FORBIDDEN).await;
         expect(platform_admin_client.get(path).await, StatusCode::FORBIDDEN).await;
@@ -303,6 +320,140 @@ async fn history_aggregates_stored_minutes() {
         StatusCode::BAD_REQUEST,
     )
     .await;
+}
+
+/// 一小时:一分钟一个点;对比的是前一天的同一小时,时间挪到和现在对齐。发版带来的进程启动不另外标。
+#[tokio::test]
+async fn the_last_hour_is_compared_with_yesterday() {
+    let store = Arc::new(MemoryOpsStore::new());
+    let base = minute_start(OffsetDateTime::now_utc()) - Duration::minutes(10);
+    for (at, requests) in [(base, 5), (base - Duration::DAY, 7)] {
+        store
+            .record_minute(&minute("combined", at, requests, 0))
+            .await
+            .unwrap();
+        store
+            .record_gauges(
+                at,
+                &[GaugeReading {
+                    gauge: Gauge::HostCpuPercent,
+                    value: requests as f64,
+                }],
+            )
+            .await
+            .unwrap();
+    }
+    let marker = |minutes, kind| Marker {
+        at: base + Duration::minutes(minutes),
+        kind,
+        label: "x".into(),
+    };
+    store
+        .record_markers(&[
+            marker(1, MarkerKind::Release),
+            marker(2, MarkerKind::ProcessStarted),
+        ])
+        .await
+        .unwrap();
+    let server = server_with(store).await;
+    let owner = server.login_admin(OWNER, PASSWORD).await;
+
+    let history = expect_json(
+        owner.get(&format!("{HISTORY}?range=1h")).await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(history["step_secs"], 60);
+    let me = &history["instances"][0];
+    assert_eq!(me["points"][0]["requests"], 5);
+    assert_eq!(me["previous"][0]["requests"], 7);
+    assert_eq!(me["points"][0]["at"], me["previous"][0]["at"]);
+    assert_eq!(me["traffic"]["requests"], 5, "合计不含对比的那段");
+    assert_eq!(history["markers"].as_array().unwrap().len(), 1);
+    assert_eq!(history["markers"][0]["kind"], "release");
+
+    let gauges = expect_json(
+        owner.get(&format!("{GAUGES}?range=1h&group=server")).await,
+        StatusCode::OK,
+    )
+    .await;
+    let cpu = gauges["series"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|series| series["gauge"] == "host_cpu_percent")
+        .unwrap();
+    assert_eq!(cpu["points"].as_array().unwrap().len(), 1, "{cpu}");
+    assert_eq!(cpu["points"][0]["value"], 5.0);
+    assert_eq!(cpu["previous"][0]["value"], 7.0);
+    assert_eq!(gauges["markers"].as_array().unwrap().len(), 1);
+}
+
+/// 服务器页:没配目录时说明没有;配了就把报告、备份原样带出来,并据此下结论。
+#[tokio::test]
+async fn server_report_comes_from_the_host_directory() {
+    let server = TestServer::start().await;
+    let owner = server.login_admin(OWNER, PASSWORD).await;
+    let report = expect_json(owner.get(SERVER).await, StatusCode::OK).await;
+    assert_eq!(report["configured"], false);
+    let dependencies = expect_json(owner.get(DEPENDENCIES).await, StatusCode::OK).await;
+    assert!(dependencies["database"].is_null(), "内存模式没有数据库");
+
+    let directory = env::temp_dir().join(format!("http-host-{}", Uuid::now_v7()));
+    fs::create_dir_all(&directory).unwrap();
+    let now = OffsetDateTime::now_utc().format(&Rfc3339).unwrap();
+    fs::write(
+        directory.join("host.json"),
+        serde_json::json!({
+            "at": now, "booted_at": now, "cpu_count": 4, "cpu_percent": 3.0,
+            "memory_total_bytes": 100, "memory_used_bytes": 50,
+            "network_received_bytes": 1, "network_sent_bytes": 2,
+            "disk": { "total_bytes": 100, "used_bytes": 86, "available_bytes": 14 },
+            "disk_usage": [{ "kind": "backups", "bytes": 38 }],
+            "containers": [{
+                "name": "pg", "state": "stopped", "started_at": now, "restarts": 0, "out_of_memory": false,
+                "cpu_percent": null, "memory_bytes": null, "memory_limit_bytes": null
+            }],
+            "backup_time": "03:30"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        directory.join("backups.jsonl"),
+        format!(r#"{{"at":"{now}","scope":"full","succeeded":false,"duration_secs":7,"error":"no space"}}"#),
+    )
+    .unwrap();
+    let watch = MonitoringWatch::new(Some(directory), None);
+    watch
+        .refresh(
+            &MemoryOpsStore::new(),
+            &Probes::default(),
+            OffsetDateTime::now_utc(),
+        )
+        .await;
+    let server = TestServer::start_with(|state| {
+        state.monitoring = MonitoringSetup::default().with_watch(watch);
+    })
+    .await;
+    let owner = server.login_admin(OWNER, PASSWORD).await;
+
+    let report = expect_json(owner.get(SERVER).await, StatusCode::OK).await;
+    assert_eq!(report["report"]["containers"][0]["state"], "stopped");
+    assert_eq!(report["backups"][0]["error"], "no space");
+    let monitoring = expect_json(owner.get(MONITORING).await, StatusCode::OK).await;
+    let codes: Vec<&str> = monitoring["assessment"]["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|issue| issue["code"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        codes,
+        ["container_down", "disk_nearly_full", "backup_failed"],
+        "重的在前"
+    );
+    assert_eq!(monitoring["assessment"]["tightest"][0]["kind"], "disk");
 }
 
 /// 日志:时间倒序、级别 / 关键字 / 请求 id 过滤、offset 分页带总数;参数越界 422。

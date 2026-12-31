@@ -10,6 +10,7 @@ pub mod client_errors;
 pub mod hidden_accounts;
 pub mod mock_data;
 pub mod monitoring;
+pub mod monitoring_watch;
 pub mod policy_repo;
 pub mod probes;
 pub mod router;
