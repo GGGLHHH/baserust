@@ -34,7 +34,7 @@ x-logging: &logging
 services:
   nginx:
     logging: *logging
-    image: nginx:1.31.10-alpine
+    image: nginx:1.31.11-alpine
     depends_on:
       app:
         condition: service_healthy
@@ -316,7 +316,7 @@ services:
   # -m 8222 开监控端口,healthz 供 healthcheck(app fail-fast 连接,依赖它先 healthy)。
   nats:
     logging: *logging
-    image: nats:2.15.3-alpine
+    image: nats:2.15.4-alpine
     command: ["-js", "-m", "8222"]
     ports:
       - "${DEV_BIND:-127.0.0.1}:${NATS_PORT:-2224}:4222"

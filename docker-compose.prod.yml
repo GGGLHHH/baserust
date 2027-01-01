@@ -36,7 +36,7 @@ x-no-admin-credentials: &no-admin-credentials
 services:
   nginx:
     logging: *logging
-    image: nginx:1.31.10-alpine
+    image: nginx:1.31.11-alpine
     restart: unless-stopped
     mem_limit: ${NGINX_MEM_LIMIT:-320m}   # baserust-stack 的静态资源缓存(内存盘,最多 64 MB)也算在里面
     # 默认 10 秒:SIGQUIT 之后 nginx 等在途请求走完才退,略放宽;SSE 这类长连接到点照样被掐断。
@@ -319,7 +319,7 @@ services:
 
   nats:
     logging: *logging
-    image: nats:2.15.3-alpine
+    image: nats:2.15.4-alpine
     restart: unless-stopped
     mem_limit: ${NATS_MEM_LIMIT:-1g}
     stop_grace_period: 30s   # JetStream 落盘收尾
