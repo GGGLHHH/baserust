@@ -16,13 +16,15 @@ use super::active_users::Audience;
 use super::database_report::DatabaseReport;
 use super::histogram::Histogram;
 use super::host_report::{BackupRun, BackupScope, ContainerState, HostRecords, HostReport};
-use super::report::{InstanceReport, InstanceRole, SideTraffic};
+use super::report::{InstanceReport, InstanceRole, RouteStats, SideTraffic};
 
 /// 5xx 比例:超过就要注意 / 算异常。
 const ERROR_RATE_WARNING: f64 = 0.01;
 const ERROR_RATE_CRITICAL: f64 = 0.05;
 /// 几分钟里的 5xx 不到这么多次,不下结论:请求少的时候一次出错比例就很高。
 const ERRORS_NEEDED: u64 = 3;
+/// 几分钟里没等到结果的请求不到这么多个,不下结论:总有人自己关页面。
+const UNANSWERED_NEEDED: u64 = 5;
 /// 95% 的请求快于它才算正常(毫秒)。
 pub(super) const SLOW_MS: f64 = 1000.0;
 /// 慢到这个程度,多数人已经不等了。
@@ -109,6 +111,9 @@ pub enum IssueCode {
     ErrorRateHigh,
     /// 响应慢。`subject` = 进程,`value` / `limit` = 毫秒。
     ResponseSlow,
+    /// 有人等不到结果。`subject` = 进程,`value` = 几个请求,`detail` = 最多的接口。一个页面卡死时,别的请求都很快,
+    /// 错误率和响应时间都看不出来。
+    RequestsUnanswered,
     /// 页面打开慢。`value` / `limit` = 毫秒。
     PagesSlow,
     /// 连接池快满。`subject` = 库,`value` / `limit` = 连接数。
@@ -486,6 +491,10 @@ fn push_instance_issues(issues: &mut Vec<Issue>, instance: &InstanceReport, now:
     }
 }
 
+fn name_of(route: Option<&RouteStats>) -> Option<String> {
+    route.map(|route| format!("{} {}", route.method, route.route))
+}
+
 fn push_traffic_issues(issues: &mut Vec<Issue>, role: InstanceRole, side: &SideTraffic) {
     let part = part_of(role);
     let role = role.as_str();
@@ -503,13 +512,24 @@ fn push_traffic_issues(issues: &mut Vec<Issue>, role: InstanceRole, side: &SideT
                 .about(role)
                 .measured(error_rate, ERROR_RATE_WARNING)
                 .since(side.failing_since)
-                .because(
-                    side.recent
-                        .most_failing
-                        .as_ref()
-                        .map(|route| format!("{} {}", route.method, route.route)),
-                ),
+                .because(name_of(side.recent.most_failing.as_ref())),
         );
+    }
+    let unanswered = side.recent.unanswered;
+    if unanswered >= UNANSWERED_NEEDED {
+        let share = unanswered as f64 / traffic.requests.max(1) as f64;
+        let status = if share > ERROR_RATE_CRITICAL {
+            HealthStatus::Critical
+        } else {
+            HealthStatus::Warning
+        };
+        let mut issue = Issue::new(IssueCode::RequestsUnanswered, status, part)
+            .on(side.audience)
+            .about(role)
+            .since(side.unanswered_since)
+            .because(name_of(side.recent.most_unanswered.as_ref()));
+        issue.value = Some(unanswered as f64);
+        issues.push(issue);
     }
     let p95 = traffic.p95_ms.unwrap_or_default();
     if traffic.requests >= REQUESTS_NEEDED && p95 > SLOW_MS {

@@ -14,6 +14,7 @@ use super::active_users::Audience;
 use super::assessment::SLOW_MS;
 use super::histogram::Histogram;
 use super::lock_or_reset;
+use super::logs::SLOW_REQUEST;
 use super::report::{
     DbOperationStats, DependencyCheck, HistoryPoint, InstanceReport, InstanceRole, OutboxStatus,
     PoolStatus, ProcessStatus, ProjectorStatus, RecentTraffic, RouteStats, SideTraffic, SseStatus,
@@ -36,6 +37,11 @@ const CAPACITY: usize = (RETENTION.as_secs() / SAMPLE_INTERVAL.as_secs()) as usi
 
 /// 没匹配上任何路由的请求(404 扫描等)统一记成这个,防止任意 URL 把统计表撑爆。
 pub const UNMATCHED_ROUTE: &str = "unmatched";
+
+/// 客户端没等到结果就断开了(HTTP 没有这个状态码,沿用 nginx 的写法)。
+pub const CLIENT_CLOSED_REQUEST: u16 = 499;
+/// 我们自己超时放弃的。
+const REQUEST_TIMEOUT: u16 = 408;
 
 /// 进程全局单例。
 #[must_use]
@@ -60,6 +66,8 @@ struct RouteAccumulator {
     requests: u64,
     errors_4xx: u64,
     errors_5xx: u64,
+    /// 等了很久([`SLOW_REQUEST`])也没有结果的:客户端走了,或者我们超时放弃了。
+    unanswered: u64,
     latency: Histogram,
 }
 
@@ -69,6 +77,7 @@ impl RouteAccumulator {
             requests: self.requests.saturating_sub(earlier.requests),
             errors_4xx: self.errors_4xx.saturating_sub(earlier.errors_4xx),
             errors_5xx: self.errors_5xx.saturating_sub(earlier.errors_5xx),
+            unanswered: self.unanswered.saturating_sub(earlier.unanswered),
             latency: self.latency.since(&earlier.latency),
         }
     }
@@ -100,6 +109,7 @@ impl RouteAccumulator {
         self.requests += other.requests;
         self.errors_4xx += other.errors_4xx;
         self.errors_5xx += other.errors_5xx;
+        self.unanswered += other.unanswered;
         self.latency.add(&other.latency);
     }
 }
@@ -507,6 +517,14 @@ impl Monitor {
         };
         let accumulator = live.routes.entry((audience, key)).or_default();
         accumulator.requests += 1;
+        let gave_up = status == CLIENT_CLOSED_REQUEST;
+        if gave_up && elapsed < SLOW_REQUEST {
+            // 一闪而过就换了页:不是出错,也不知道本来要多久。
+            return;
+        }
+        if gave_up || status == REQUEST_TIMEOUT {
+            accumulator.unanswered += 1;
+        }
         match status {
             400..=499 => accumulator.errors_4xx += 1,
             500..=599 => accumulator.errors_5xx += 1,
@@ -902,6 +920,7 @@ impl Monitor {
                     recent: recent_of(Some(audience)),
                     routes: window.route_stats(Some(audience)),
                     failing_since: since_when(&moments, |total| total.errors_5xx > 0),
+                    unanswered_since: since_when(&moments, |total| total.unanswered > 0),
                     slow_since: since_when(&moments, |total| {
                         total.latency.quantile(0.95).unwrap_or_default() > SLOW_MS
                     }),
@@ -1107,6 +1126,13 @@ impl Delta {
                 .into_iter()
                 .filter(|(_, accumulator)| accumulator.errors_5xx > 0)
                 .max_by_key(|(_, accumulator)| accumulator.errors_5xx)
+                .map(|(key, accumulator)| accumulator.route_stats(key)),
+            unanswered: self.route_total(side).unanswered,
+            most_unanswered: self
+                .routes_of(side)
+                .into_iter()
+                .filter(|(_, accumulator)| accumulator.unanswered > 0)
+                .max_by_key(|(_, accumulator)| accumulator.unanswered)
                 .map(|(key, accumulator)| accumulator.route_stats(key)),
         }
     }

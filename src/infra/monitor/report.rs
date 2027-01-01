@@ -210,6 +210,12 @@ pub struct RecentTraffic {
     /// 5xx 最多的接口。没有 5xx 时为空。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub most_failing: Option<RouteStats>,
+    /// 等了一秒以上也没有结果的:用户等不及走了,或者服务端超时。
+    #[serde(default)]
+    pub unanswered: u64,
+    /// 没等到结果最多的接口。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub most_unanswered: Option<RouteStats>,
 }
 
 /// 一个进程里前台或后台的请求。
@@ -221,6 +227,9 @@ pub struct SideTraffic {
     /// 这一轮 5xx 从什么时候开始;最近没有就为空。
     #[serde(default, with = "time::serde::rfc3339::option")]
     pub failing_since: Option<OffsetDateTime>,
+    /// 这一轮没等到结果从什么时候开始。
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub unanswered_since: Option<OffsetDateTime>,
     /// 这一轮变慢从什么时候开始。
     #[serde(default, with = "time::serde::rfc3339::option")]
     pub slow_since: Option<OffsetDateTime>,

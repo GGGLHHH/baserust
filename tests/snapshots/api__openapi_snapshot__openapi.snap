@@ -1911,6 +1911,7 @@ expression: spec
           "dependency_down",
           "error_rate_high",
           "response_slow",
+          "requests_unanswered",
           "pages_slow",
           "pool_nearly_full",
           "connections_high",
@@ -3764,8 +3765,25 @@ expression: spec
               }
             ]
           },
+          "most_unanswered": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RouteStats",
+                "description": "没等到结果最多的接口。"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "traffic": {
             "$ref": "#/components/schemas/TrafficSummary"
+          },
+          "unanswered": {
+            "description": "等了一秒以上也没有结果的:用户等不及走了,或者服务端超时。",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
           },
           "window_secs": {
             "description": "统计了多长时间(秒);进程刚启动时比平时短。",
@@ -4151,6 +4169,14 @@ expression: spec
           },
           "slow_since": {
             "description": "这一轮变慢从什么时候开始。",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "unanswered_since": {
+            "description": "这一轮没等到结果从什么时候开始。",
             "format": "date-time",
             "type": [
               "string",

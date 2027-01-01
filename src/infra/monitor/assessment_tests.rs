@@ -103,6 +103,7 @@ fn side(audience: Audience, traffic: TrafficSummary) -> SideTraffic {
         },
         routes: Vec::new(),
         failing_since: None,
+        unanswered_since: None,
         slow_since: None,
     }
 }
@@ -190,6 +191,32 @@ fn an_error_issue_says_where_and_since_when() {
     assert_eq!(issue.since, Some(NOW - Duration::seconds(600)));
     assert_eq!(issue.value, Some(0.5));
     assert_eq!(issue.audience, Some(Audience::Frontend));
+}
+
+/// 一个页面卡死、别的都很快:错误率和响应时间正常,但有人等不到结果。
+#[test]
+fn a_stuck_page_is_noticed_while_everything_else_is_fast() {
+    let of = |requests, unanswered| {
+        let mut app = instance(InstanceRole::App);
+        let traffic = TrafficSummary {
+            requests,
+            p95_ms: Some(10.0),
+            ..Default::default()
+        };
+        let mut admin = side(Audience::Admin, traffic);
+        admin.recent.unanswered = unanswered;
+        app.sides = vec![admin];
+        codes(&assess(&[app], None))
+    };
+    assert_eq!(of(100, 4), [], "总有人自己关页面");
+    assert_eq!(
+        of(100, 5),
+        [(IssueCode::RequestsUnanswered, HealthStatus::Warning)]
+    );
+    assert_eq!(
+        of(99, 5),
+        [(IssueCode::RequestsUnanswered, HealthStatus::Critical)]
+    );
 }
 
 /// 后台请求少:和前台混在一起算,它全挂了也才 1%。
