@@ -421,11 +421,13 @@ pub struct PageActivity {
     pub errors: u64,
 }
 
-/// 全部页面在一格里的合计。
+/// 某一边的全部页面在一格里的合计。
 #[derive(Clone, Debug, PartialEq)]
 pub struct PageRow {
     /// 格子的起点。
     pub bucket: OffsetDateTime,
+    /// 空 = 认不出在哪边的页面。
+    pub audience: Option<Audience>,
     pub load: Histogram,
     pub errors: u64,
 }
@@ -500,7 +502,7 @@ pub trait OpsStore: Send + Sync {
     async fn markers(&self, range: TimeRange) -> anyhow::Result<Vec<Marker>>;
     /// 记几个页面的访问:落进 `at` 所在的分钟和小时,同一格里相加。`pages` 里页面不能重复。
     async fn record_pages(&self, at: OffsetDateTime, pages: &[PageActivity]) -> anyhow::Result<()>;
-    /// `[from, to)` 内全部页面的合计,按 `step` 分格(格子同 [`Self::series`]),时间升序。
+    /// `[from, to)` 内全部页面的合计,前台后台分开,按 `step` 分格(格子同 [`Self::series`]),按时间、哪一边升序(认不出的在前)。
     async fn page_series(
         &self,
         tier: Tier,
@@ -604,7 +606,8 @@ impl OpsStore for MemoryOpsStore {
     async fn record_minute(&self, record: &MinuteRecord) -> anyhow::Result<()> {
         let mut inner = self.lock();
         inner.minutes.push_back(record.clone());
-        while inner.minutes.len() > Self::MINUTES {
+        // 一分钟三份:整个进程、前台、后台。
+        while inner.minutes.len() > Self::MINUTES * 3 {
             inner.minutes.pop_front();
         }
         Ok(())
@@ -825,16 +828,18 @@ impl OpsStore for MemoryOpsStore {
     ) -> anyhow::Result<Vec<PageRow>> {
         let TimeRange { from, to } = range;
         let inner = self.lock();
-        let mut out: BTreeMap<OffsetDateTime, PageRow> = BTreeMap::new();
-        for ((minute, _), visited) in &inner.pages {
+        let mut out: BTreeMap<(OffsetDateTime, Option<Audience>), PageRow> = BTreeMap::new();
+        for ((minute, page), visited) in &inner.pages {
             let bucket = tier.bucket_of(*minute);
             if bucket < from || bucket >= to {
                 continue;
             }
             let cells = (bucket - from).whole_nanoseconds() / step.whole_nanoseconds().max(1);
             let cell = from + step * i32::try_from(cells)?;
-            let row = out.entry(cell).or_insert_with(|| PageRow {
+            let audience = Audience::of_page(page);
+            let row = out.entry((cell, audience)).or_insert_with(|| PageRow {
                 bucket: cell,
+                audience,
                 load: Histogram::default(),
                 errors: 0,
             });

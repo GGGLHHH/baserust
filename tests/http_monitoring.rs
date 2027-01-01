@@ -470,6 +470,70 @@ async fn server_report_comes_from_the_host_directory() {
     assert_eq!(monitoring["assessment"]["tightest"][0]["kind"], "disk");
 }
 
+/// 请求算在发出它的页面那一边:公共接口从后台页面调,记在后台。历史里两边各一条曲线、各一张接口表。
+#[tokio::test]
+async fn requests_are_split_by_the_page_that_sent_them() {
+    let store = Arc::new(MemoryOpsStore::new());
+    let at = minute_start(OffsetDateTime::now_utc()) - Duration::minutes(10);
+    for (instance, requests, errors) in [
+        ("combined", 12, 2),
+        ("combined/frontend", 10, 0),
+        ("combined/admin", 2, 2),
+    ] {
+        store
+            .record_minute(&minute(instance, at, requests, errors))
+            .await
+            .unwrap();
+    }
+    let server = server_with(store).await;
+    let owner = server.login_admin(OWNER, PASSWORD).await;
+    expect(owner.get("/api/v1/frontend/auth/me").await, StatusCode::OK).await;
+    let visitor = server.login(USER, PASSWORD).await;
+    expect(
+        visitor.get("/api/v1/frontend/auth/me").await,
+        StatusCode::OK,
+    )
+    .await;
+
+    let report = expect_json(owner.get(MONITORING).await, StatusCode::OK).await;
+    for side in report["instances"][0]["sides"].as_array().unwrap() {
+        let seen = routes(side);
+        let of = |route: &str| seen.iter().any(|row| row.route == route);
+        assert!(of("/api/v1/frontend/auth/me"), "{side}");
+        assert_eq!(
+            of("/api/v1/admin/auth/login"),
+            side["audience"] == "admin",
+            "{side}"
+        );
+    }
+
+    let history = expect_json(
+        owner.get(&format!("{HISTORY}?range=1h")).await,
+        StatusCode::OK,
+    )
+    .await;
+    let instances = history["instances"].as_array().unwrap();
+    assert_eq!(instances.len(), 1, "两边的那份不算进程:{history}");
+    assert_eq!(instances[0]["points"][0]["requests"], 12);
+    let sides: Vec<Value> = instances[0]["sides"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|side| {
+            json!([
+                side["audience"],
+                side["points"][0]["requests"],
+                side["points"][0]["errors_5xx"],
+                side["routes"][0]["requests"]
+            ])
+        })
+        .collect();
+    assert_eq!(
+        sides,
+        [json!(["frontend", 10, 0, 10]), json!(["admin", 2, 2, 2])]
+    );
+}
+
 /// 在线人数:登录用户按前台、后台分开数,没登录的、系统所有者不算;读数能画成曲线。
 #[tokio::test]
 async fn online_users_are_counted_per_side_without_the_owner() {

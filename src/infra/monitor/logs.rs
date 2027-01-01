@@ -307,6 +307,7 @@ pub fn record_access(request_id: Option<String>, outcome: RequestOutcome<'_>) {
     let RequestOutcome {
         method,
         route,
+        audience,
         status,
         elapsed,
     } = outcome;
@@ -344,12 +345,13 @@ pub fn record_access(request_id: Option<String>, outcome: RequestOutcome<'_>) {
         route: Some(route.to_owned()),
         status: Some(status),
         duration_ms: Some(duration_ms),
-        attributes: Map::new(),
+        attributes: Map::from_iter([("audience".to_owned(), audience.as_str().into())]),
     });
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::active_users::Audience;
     use super::*;
 
     #[test]
@@ -358,6 +360,7 @@ mod tests {
         record_access(
             None,
             RequestOutcome {
+                audience: Audience::Frontend,
                 method: "GET",
                 route: "/ok",
                 status: 200,
@@ -367,6 +370,7 @@ mod tests {
         record_access(
             Some("r1".into()),
             RequestOutcome {
+                audience: Audience::Frontend,
                 method: "GET",
                 route: "/boom",
                 status: 503,
@@ -376,6 +380,7 @@ mod tests {
         record_access(
             None,
             RequestOutcome {
+                audience: Audience::Frontend,
                 method: "POST",
                 route: "/slow",
                 status: 200,

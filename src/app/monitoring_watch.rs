@@ -1,7 +1,7 @@
 //! 监控页要用、又不能每个请求现查的东西:服务器报告、数据库状况、Redis / NATS 的占用。[`MonitoringWatch`] 定时取一遍,
 //! 留着最近一份给接口用,同时把读数存成曲线。只在提供监控页的进程里跑(app / 单进程)。
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -12,7 +12,7 @@ use tokio::time as tokio_time;
 use utoipa::ToSchema;
 
 use crate::app::probes::{NatsUsage, Probes, RedisUsage};
-use crate::infra::monitor::active_users::{ONLINE_WINDOW, OnlineUsers};
+use crate::infra::monitor::active_users::{Audience, ONLINE_WINDOW, OnlineUsers};
 use crate::infra::monitor::assessment::{self, Assessment, CPU_REPORTS_NEEDED, Evidence};
 use crate::infra::monitor::database_report::{DatabaseInspector, DatabaseReport};
 use crate::infra::monitor::gauge::{Gauge, GaugeReading};
@@ -73,8 +73,8 @@ struct Latest {
     database: Option<DatabaseReport>,
     redis: Option<RedisUsage>,
     nats: Option<NatsUsage>,
-    /// 最近一小时打开页面用的时间;没有人访问时为空。
-    pages: Option<Histogram>,
+    /// 最近一小时打开页面用的时间,前台后台分开;没有人访问的那边不在里面。
+    pages: BTreeMap<Audience, Histogram>,
     online: Option<OnlineUsers>,
 }
 
@@ -134,7 +134,7 @@ impl MonitoringWatch {
             instances,
             host: latest.host.as_ref(),
             database: latest.database.as_ref(),
-            pages: latest.pages.as_ref(),
+            pages: &latest.pages,
             recent_cpu: &recent_cpu,
             disk_days_left: latest.trend.disk_days_left,
         })
@@ -242,11 +242,13 @@ impl MonitoringWatch {
         };
         match store.page_totals(Tier::Minute, last_hour).await {
             Ok(pages) => {
-                let mut load = Histogram::default();
-                for page in &pages {
-                    load.add(&page.load);
+                let mut sides: BTreeMap<Audience, Histogram> = BTreeMap::new();
+                for page in pages.iter().filter(|page| page.load.total() > 0) {
+                    if let Some(audience) = Audience::of_page(&page.page) {
+                        sides.entry(audience).or_default().add(&page.load);
+                    }
                 }
-                self.latest().pages = (load.total() > 0).then_some(load);
+                self.latest().pages = sides;
             }
             Err(error) => {
                 tracing::warn!(target: logs::STORE_TARGET, %error, "监控:读取页面访问失败");

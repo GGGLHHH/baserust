@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
 use utoipa::{IntoParams, ToSchema};
 
-use super::active_users::OnlineUsers;
+use super::active_users::{Audience, OnlineUsers};
 use super::assessment::Assessment;
 use super::gauge::Gauge;
 use super::marker::Marker;
@@ -96,6 +96,9 @@ pub struct InstanceReport {
     pub recent: RecentTraffic,
     /// 按接口(路由模板)统计,按请求数降序。
     pub routes: Vec<RouteStats>,
+    /// 前台、后台分开的请求。
+    #[serde(default)]
+    pub sides: Vec<SideTraffic>,
     /// 按数据库操作(仓储方法)统计,按调用次数降序。
     pub db_operations: Vec<DbOperationStats>,
     pub outbox: Vec<OutboxStatus>,
@@ -128,6 +131,7 @@ impl InstanceReport {
             traffic: TrafficSummary::default(),
             recent: RecentTraffic::default(),
             routes: Vec::new(),
+            sides: Vec::new(),
             db_operations: Vec::new(),
             outbox: Vec::new(),
             projectors: Vec::new(),
@@ -206,6 +210,20 @@ pub struct RecentTraffic {
     /// 5xx 最多的接口。没有 5xx 时为空。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub most_failing: Option<RouteStats>,
+}
+
+/// 一个进程里前台或后台的请求。
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct SideTraffic {
+    pub audience: Audience,
+    pub recent: RecentTraffic,
+    pub routes: Vec<RouteStats>,
+    /// 这一轮 5xx 从什么时候开始;最近没有就为空。
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub failing_since: Option<OffsetDateTime>,
+    /// 这一轮变慢从什么时候开始。
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub slow_since: Option<OffsetDateTime>,
 }
 
 /// 单个接口的统计。
@@ -400,6 +418,24 @@ pub struct HistoryReport {
     pub instances: Vec<HistoryInstance>,
 }
 
+/// 一个进程里前台或后台的请求曲线。点的规则同 [`HistoryInstance`]。
+#[derive(Clone, Debug, Serialize, ToSchema)]
+pub struct HistorySide {
+    pub audience: Audience,
+    pub points: Vec<TrafficPoint>,
+    pub previous: Vec<TrafficPoint>,
+    pub routes: Vec<RouteStats>,
+}
+
+#[derive(Clone, Debug, Serialize, ToSchema)]
+pub struct TrafficPoint {
+    #[serde(with = "time::serde::rfc3339")]
+    pub at: OffsetDateTime,
+    pub requests: u64,
+    pub errors_5xx: u64,
+    pub p95_ms: Option<f64>,
+}
+
 #[derive(Clone, Debug, Serialize, ToSchema)]
 pub struct HistoryInstance {
     pub role: InstanceRole,
@@ -408,6 +444,8 @@ pub struct HistoryInstance {
     pub points: Vec<HistoryPoint>,
     /// 用来对比的上一段(一小时:前一天的同一小时)。时间已经挪到和 `points` 对齐;没有数据的不出点。
     pub previous: Vec<HistoryPoint>,
+    /// 前台、后台分开的请求。还没有数据的(升级之前的历史)不出现。
+    pub sides: Vec<HistorySide>,
     pub routes: Vec<RouteStats>,
     pub db_operations: Vec<DbOperationStats>,
 }
@@ -496,8 +534,17 @@ pub struct PagesReport {
     pub points: Vec<PagePoint>,
     /// 用来对比的上一段,时间已经挪到和 `points` 对齐。
     pub previous: Vec<PagePoint>,
+    /// 前台、后台分开。
+    pub sides: Vec<PagesSide>,
     /// 各页面,访问多的在前。
     pub pages: Vec<PageStats>,
+}
+
+#[derive(Clone, Debug, Serialize, ToSchema)]
+pub struct PagesSide {
+    pub audience: Audience,
+    pub points: Vec<PagePoint>,
+    pub previous: Vec<PagePoint>,
 }
 
 #[derive(Clone, Debug, Serialize, ToSchema)]
@@ -515,6 +562,8 @@ pub struct PagePoint {
 pub struct PageStats {
     /// 路由模板;认不出来的都在 `other` 里。
     pub page: String,
+    /// 在哪一边;`other` 说不清,为空。
+    pub audience: Option<Audience>,
     pub visits: u64,
     pub p75_ms: Option<f64>,
     pub errors: u64,

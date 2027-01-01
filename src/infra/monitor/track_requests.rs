@@ -7,6 +7,7 @@ use axum::extract::{MatchedPath, Request};
 use axum::middleware::Next;
 use axum::response::Response;
 
+use super::active_users::Audience;
 use super::logs;
 use super::monitor::{self, RequestOutcome, UNMATCHED_ROUTE};
 
@@ -42,6 +43,12 @@ pub async fn track_requests(request: Request, next: Next) -> Response {
         .get("x-request-id")
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
+    // 鉴权中间件认过了;没经过它的(单独测这一层)算前台。
+    let audience = request
+        .extensions()
+        .get::<Audience>()
+        .copied()
+        .unwrap_or(Audience::Frontend);
     let monitor = monitor::global();
     let _in_flight = monitor.request_started();
     let started = Instant::now();
@@ -51,6 +58,7 @@ pub async fn track_requests(request: Request, next: Next) -> Response {
     let outcome = RequestOutcome {
         method: &method,
         route: &route,
+        audience,
         status,
         elapsed,
     };

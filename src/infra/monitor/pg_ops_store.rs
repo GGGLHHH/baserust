@@ -878,10 +878,12 @@ impl OpsStore for PgOpsStore {
         range: TimeRange,
         step: Duration,
     ) -> anyhow::Result<Vec<PageRow>> {
-        // 表名来自 `page_table`(常量),其余是绑定参数。
+        // 表名来自 `page_table`(常量),其余是绑定参数。哪一边的规则同 `Audience::of_page`。
         let rows = sqlx::query(AssertSqlSafe(format!(
-            "select date_bin(make_interval(secs => $3), bucket, $1) as bucket, {}, {} from {} \
-             where bucket >= $1 and bucket < $2 group by 1 order by 1",
+            "select date_bin(make_interval(secs => $3), bucket, $1) as bucket, \
+                    case when page = '/admin' or page like '/admin/%' then 'admin' \
+                         when page like '/%' then 'frontend' end as audience, {}, {} from {} \
+             where bucket >= $1 and bucket < $2 group by 1, 2 order by 1, 2 desc nulls first",
             bucket_totals("load_buckets"),
             total("errors"),
             page_table(tier),
@@ -895,8 +897,10 @@ impl OpsStore for PgOpsStore {
             .iter()
             .map(|row| {
                 let load_buckets: Vec<i64> = row.try_get("load_buckets")?;
+                let audience: Option<String> = row.try_get("audience")?;
                 Ok(PageRow {
                     bucket: row.try_get("bucket")?,
+                    audience: audience.and_then(|name| name.parse().ok()),
                     load: Histogram::from_counts(&load_buckets),
                     errors: non_negative_u64(row.try_get("errors")?),
                 })

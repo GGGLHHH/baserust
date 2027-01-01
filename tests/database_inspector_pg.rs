@@ -130,5 +130,14 @@ async fn statements_are_ranked() {
     assert!(slow.calls >= 3 && slow.mean_ms >= 50.0, "{slow:?}");
     let shares: Vec<f64> = report.statements.iter().map(|one| one.share).collect();
     assert!(shares.is_sorted_by(|a, b| a >= b), "{shares:?}");
-    assert!(shares.iter().sum::<f64>() <= 1.0001);
+    assert!(shares.iter().sum::<f64>() + report.monitoring.share <= 1.0001);
+    // 监控自己的(刚才那几次检查)合在一起,不和别的语句抢位置。
+    assert!(report.monitoring.calls > 0 && report.monitoring.share > 0.0);
+    assert!(
+        report
+            .statements
+            .iter()
+            .all(|one| !one.query.contains("pg_stat_")),
+        "{report:?}"
+    );
 }

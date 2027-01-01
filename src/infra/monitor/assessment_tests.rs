@@ -1,8 +1,8 @@
 use super::super::database_report::LockWait;
 use super::super::host_report::{ContainerStatus, DiskSpace};
 use super::super::report::{
-    DependencyCheck, OutboxStatus, PoolStatus, ProjectorStatus, RouteStats, TaskStatus,
-    TrafficSummary,
+    DependencyCheck, OutboxStatus, PoolStatus, ProjectorStatus, RecentTraffic, RouteStats,
+    TaskStatus, TrafficSummary,
 };
 use super::*;
 
@@ -76,7 +76,7 @@ fn assess(instances: &[InstanceReport], host: Option<&HostRecords>) -> Assessmen
         instances,
         host,
         database: None,
-        pages: None,
+        pages: &BTreeMap::new(),
         recent_cpu: &[],
         disk_days_left: None,
     })
@@ -94,34 +94,27 @@ fn host_codes(report: HostReport) -> Vec<(IssueCode, HealthStatus)> {
     codes(&assess(&[], Some(&records(report))))
 }
 
-fn point(seconds_ago: i64, errors_5xx: u64) -> HistoryPoint {
-    HistoryPoint {
-        at: NOW - Duration::seconds(seconds_ago),
-        requests: 10,
-        errors_4xx: 0,
-        errors_5xx,
-        p95_ms: None,
-        in_flight: 0,
-        db_calls: 0,
-        db_p95_ms: None,
-        pool_in_use: 0,
-        pool_max: 0,
-        sse_connections: 0,
-        outbox_published: 0,
-        projector_processed: 0,
-        projector_pending: 0,
-        rss_bytes: None,
-        cpu_percent: None,
+fn side(audience: Audience, traffic: TrafficSummary) -> SideTraffic {
+    SideTraffic {
+        audience,
+        recent: RecentTraffic {
+            traffic,
+            ..Default::default()
+        },
+        routes: Vec::new(),
+        failing_since: None,
+        slow_since: None,
     }
 }
 
 fn with_errors(requests: u64, errors_5xx: u64) -> InstanceReport {
     let mut failing = instance(InstanceRole::App);
-    failing.recent.traffic = TrafficSummary {
+    let traffic = TrafficSummary {
         requests,
         errors_5xx,
         ..Default::default()
     };
+    failing.sides = vec![side(Audience::Frontend, traffic)];
     failing
 }
 
@@ -181,7 +174,7 @@ fn error_rate_needs_enough_errors() {
 #[test]
 fn an_error_issue_says_where_and_since_when() {
     let mut failing = with_errors(10, 5);
-    failing.recent.most_failing = Some(RouteStats {
+    failing.sides[0].recent.most_failing = Some(RouteStats {
         method: "POST".into(),
         route: "/x".into(),
         requests: 5,
@@ -190,30 +183,49 @@ fn an_error_issue_says_where_and_since_when() {
         p50_ms: None,
         p95_ms: None,
     });
-    // 隔了 5 分钟以上的那次是另一回事
-    failing.history = vec![
-        point(1000, 1),
-        point(600, 1),
-        point(450, 0),
-        point(300, 2),
-        point(0, 1),
-    ];
+    failing.sides[0].failing_since = Some(NOW - Duration::seconds(600));
     let assessment = assess(&[failing], None);
     let issue = &assessment.issues[0];
     assert_eq!(issue.detail.as_deref(), Some("POST /x"));
     assert_eq!(issue.since, Some(NOW - Duration::seconds(600)));
     assert_eq!(issue.value, Some(0.5));
+    assert_eq!(issue.audience, Some(Audience::Frontend));
+}
+
+/// 后台请求少:和前台混在一起算,它全挂了也才 1%。
+#[test]
+fn a_broken_admin_is_not_hidden_by_the_frontend() {
+    let mut app = with_errors(990, 0);
+    let broken = TrafficSummary {
+        requests: 10,
+        errors_5xx: 10,
+        ..Default::default()
+    };
+    app.sides.push(side(Audience::Admin, broken));
+    let assessment = assess(&[app], None);
+    let [issue] = assessment.issues.as_slice() else {
+        panic!("{:?}", assessment.issues);
+    };
+    assert_eq!(
+        (issue.code, issue.status, issue.audience),
+        (
+            IssueCode::ErrorRateHigh,
+            HealthStatus::Critical,
+            Some(Audience::Admin)
+        )
+    );
 }
 
 #[test]
 fn slow_responses_need_enough_requests() {
     let of = |requests, p95| {
         let mut slow = instance(InstanceRole::App);
-        slow.recent.traffic = TrafficSummary {
+        let traffic = TrafficSummary {
             requests,
             p95_ms: Some(p95),
             ..Default::default()
         };
+        slow.sides = vec![side(Audience::Admin, traffic)];
         codes(&assess(&[slow], None))
     };
     assert_eq!(of(19, 5000.0), []);
@@ -353,7 +365,7 @@ fn disk_thresholds_and_forecast() {
             instances: &[],
             host: Some(&host),
             database: None,
-            pages: None,
+            pages: &BTreeMap::new(),
             recent_cpu: &[],
             disk_days_left: days_left,
         }))
@@ -396,7 +408,7 @@ fn memory_and_cpu() {
             instances: &[],
             host: Some(&host),
             database: None,
-            pages: None,
+            pages: &BTreeMap::new(),
             recent_cpu,
             disk_days_left: None,
         }))
@@ -535,7 +547,7 @@ fn the_database() {
             instances: &[],
             host: None,
             database: Some(&report),
-            pages: None,
+            pages: &BTreeMap::new(),
             recent_cpu: &[],
             disk_days_left: None,
         })
@@ -568,7 +580,7 @@ fn slow_pages_need_enough_visits() {
             instances: &[],
             host: None,
             database: None,
-            pages: Some(&load),
+            pages: &BTreeMap::from([(Audience::Frontend, load)]),
             recent_cpu: &[],
             disk_days_left: None,
         })

@@ -121,6 +121,14 @@ expression: spec
         ],
         "type": "object"
       },
+      "Audience": {
+        "description": "在用哪一边。请求算在发出它的页面那一边:后台页面也调公共接口,只看接口地址会算错。",
+        "enum": [
+          "frontend",
+          "admin"
+        ],
+        "type": "string"
+      },
       "AuthChannel": {
         "description": "认证渠道闭集(`public` 前台 / `admin` 后台)。同 `AuthEventType` 头注:存储值不变,只加读侧\n强类型;无 `#[serde(other)]` 兜底,原因同上(唯一写者是本仓 emit)。",
         "enum": [
@@ -1317,6 +1325,13 @@ expression: spec
             },
             "type": "array"
           },
+          "sides": {
+            "description": "前台、后台分开的请求。还没有数据的(升级之前的历史)不出现。",
+            "items": {
+              "$ref": "#/components/schemas/HistorySide"
+            },
+            "type": "array"
+          },
           "traffic": {
             "$ref": "#/components/schemas/TrafficSummary"
           }
@@ -1326,6 +1341,7 @@ expression: spec
           "traffic",
           "points",
           "previous",
+          "sides",
           "routes",
           "db_operations"
         ],
@@ -1502,6 +1518,39 @@ expression: spec
           "details_from",
           "markers",
           "instances"
+        ],
+        "type": "object"
+      },
+      "HistorySide": {
+        "description": "一个进程里前台或后台的请求曲线。点的规则同 [`HistoryInstance`]。",
+        "properties": {
+          "audience": {
+            "$ref": "#/components/schemas/Audience"
+          },
+          "points": {
+            "items": {
+              "$ref": "#/components/schemas/TrafficPoint"
+            },
+            "type": "array"
+          },
+          "previous": {
+            "items": {
+              "$ref": "#/components/schemas/TrafficPoint"
+            },
+            "type": "array"
+          },
+          "routes": {
+            "items": {
+              "$ref": "#/components/schemas/RouteStats"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "audience",
+          "points",
+          "previous",
+          "routes"
         ],
         "type": "object"
       },
@@ -1687,6 +1736,13 @@ expression: spec
             "minimum": 0,
             "type": "integer"
           },
+          "sides": {
+            "description": "前台、后台分开的请求。",
+            "items": {
+              "$ref": "#/components/schemas/SideTraffic"
+            },
+            "type": "array"
+          },
           "sse": {
             "items": {
               "$ref": "#/components/schemas/SseStatus"
@@ -1779,6 +1835,17 @@ expression: spec
       "Issue": {
         "description": "一件要处理的事。文案由前端按 `code` 拼。",
         "properties": {
+          "audience": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Audience",
+                "description": "前台还是后台的事;和哪边无关的为空。"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "code": {
             "$ref": "#/components/schemas/IssueCode"
           },
@@ -2127,6 +2194,31 @@ expression: spec
           "roles",
           "status",
           "holds_platform_role"
+        ],
+        "type": "object"
+      },
+      "MonitoringCost": {
+        "description": "监控自己花了数据库多少时间。",
+        "properties": {
+          "calls": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mean_ms": {
+            "format": "double",
+            "type": "number"
+          },
+          "share": {
+            "description": "占全部语句总耗时的比例(0~1)。",
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "calls",
+          "mean_ms",
+          "share"
         ],
         "type": "object"
       },
@@ -2517,6 +2609,17 @@ expression: spec
       },
       "PageStats": {
         "properties": {
+          "audience": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Audience",
+                "description": "在哪一边;`other` 说不清,为空。"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "errors": {
             "format": "int64",
             "minimum": 0,
@@ -3146,6 +3249,13 @@ expression: spec
           "range": {
             "$ref": "#/components/schemas/HistoryRange"
           },
+          "sides": {
+            "description": "前台、后台分开。",
+            "items": {
+              "$ref": "#/components/schemas/PagesSide"
+            },
+            "type": "array"
+          },
           "step_secs": {
             "description": "曲线上一个点代表的秒数。",
             "format": "int64",
@@ -3165,7 +3275,33 @@ expression: spec
           "markers",
           "points",
           "previous",
+          "sides",
           "pages"
+        ],
+        "type": "object"
+      },
+      "PagesSide": {
+        "properties": {
+          "audience": {
+            "$ref": "#/components/schemas/Audience"
+          },
+          "points": {
+            "items": {
+              "$ref": "#/components/schemas/PagePoint"
+            },
+            "type": "array"
+          },
+          "previous": {
+            "items": {
+              "$ref": "#/components/schemas/PagePoint"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "audience",
+          "points",
+          "previous"
         ],
         "type": "object"
       },
@@ -3990,6 +4126,45 @@ expression: spec
         ],
         "type": "string"
       },
+      "SideTraffic": {
+        "description": "一个进程里前台或后台的请求。",
+        "properties": {
+          "audience": {
+            "$ref": "#/components/schemas/Audience"
+          },
+          "failing_since": {
+            "description": "这一轮 5xx 从什么时候开始;最近没有就为空。",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "recent": {
+            "$ref": "#/components/schemas/RecentTraffic"
+          },
+          "routes": {
+            "items": {
+              "$ref": "#/components/schemas/RouteStats"
+            },
+            "type": "array"
+          },
+          "slow_since": {
+            "description": "这一轮变慢从什么时候开始。",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "audience",
+          "recent",
+          "routes"
+        ],
+        "type": "object"
+      },
       "SortOrder": {
         "description": "排序方向(线格式)。默认 `Desc`(最新/最大在前)。",
         "enum": [
@@ -4041,7 +4216,12 @@ expression: spec
       "StatementReport": {
         "description": "最近一段时间最花时间的语句。",
         "properties": {
+          "monitoring": {
+            "$ref": "#/components/schemas/MonitoringCost",
+            "description": "监控自己的语句合在一起。"
+          },
           "statements": {
+            "description": "耗时多的在前,不含监控自己的。",
             "items": {
               "$ref": "#/components/schemas/StatementStats"
             },
@@ -4056,7 +4236,8 @@ expression: spec
         },
         "required": [
           "window_secs",
-          "statements"
+          "statements",
+          "monitoring"
         ],
         "type": "object"
       },
@@ -4226,6 +4407,37 @@ expression: spec
           "status",
           "created_at",
           "updated_at"
+        ],
+        "type": "object"
+      },
+      "TrafficPoint": {
+        "properties": {
+          "at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "errors_5xx": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "p95_ms": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "requests": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "at",
+          "requests",
+          "errors_5xx"
         ],
         "type": "object"
       },

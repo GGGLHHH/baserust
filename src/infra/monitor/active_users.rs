@@ -18,14 +18,35 @@ use super::store::UnknownLabel;
 /// 多久没有请求就不算在线。
 pub const ONLINE_WINDOW: Duration = Duration::minutes(5);
 
-/// 在用哪一边。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// 在用哪一边。请求算在发出它的页面那一边:后台页面也调公共接口,只看接口地址会算错。
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, ToSchema,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum Audience {
     Frontend,
     Admin,
 }
 
 impl Audience {
+    pub const ALL: [Audience; 2] = [Audience::Frontend, Audience::Admin];
+
+    /// 页面(路由模板)在哪一边;认不出来的页面都记成 `other`,说不清在哪边。
+    #[must_use]
+    pub fn of_page(page: &str) -> Option<Self> {
+        match page.strip_prefix("/admin") {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => Some(Audience::Admin),
+            _ => page.starts_with('/').then_some(Audience::Frontend),
+        }
+    }
+
+    /// 某个进程在这一边的指标,存储里用的进程名,如 `app/admin`。和整个进程的那份(`app`)并排存,不用另建表;
+    /// 不认识这种名字的旧版本会跳过它们。
+    #[must_use]
+    pub fn instance_name(self, instance: &str) -> String {
+        format!("{instance}/{}", self.as_str())
+    }
+
     /// 存储里的名字。
     #[must_use]
     pub fn as_str(self) -> &'static str {
@@ -85,5 +106,23 @@ impl ActiveUsers {
                 last_seen_at,
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pages_belong_to_a_side() {
+        for (page, side) in [
+            ("/admin", Some(Audience::Admin)),
+            ("/admin/users/$userId", Some(Audience::Admin)),
+            ("/administer", Some(Audience::Frontend)),
+            ("/", Some(Audience::Frontend)),
+            ("other", None),
+        ] {
+            assert_eq!(Audience::of_page(page), side, "{page}");
+        }
     }
 }

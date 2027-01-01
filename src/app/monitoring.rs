@@ -30,13 +30,13 @@ use crate::infra::http::audit::CurrentUser;
 use crate::infra::http::error::{ApiError, ErrorBody};
 use crate::infra::http::extract::{Json, Query};
 use crate::infra::http::pagination::Page;
-use crate::infra::monitor::active_users::ActiveUsers;
+use crate::infra::monitor::active_users::{ActiveUsers, Audience};
 use crate::infra::monitor::marker::{self, Marker, MarkerKind};
 use crate::infra::monitor::report::{
     DbOperationStats, DependencyCheck, GaugeGroup, GaugePoint, GaugeSeries, GaugesQuery,
     GaugesReport, HistoryInstance, HistoryPoint, HistoryQuery, HistoryRange, HistoryReport,
-    InstanceReport, InstanceRole, LogRecordView, LogsQuery, MonitoringReport, PagePoint, PageStats,
-    PagesReport, RouteStats, TrafficSummary,
+    HistorySide, InstanceReport, InstanceRole, LogRecordView, LogsQuery, MonitoringReport,
+    PagePoint, PageStats, PagesReport, PagesSide, RouteStats, TrafficPoint, TrafficSummary,
 };
 use crate::infra::monitor::store::{
     self, InstanceDbOperationTotals, InstanceRouteTotals, LogEntry, LogPage, LogQuery,
@@ -612,19 +612,40 @@ pub async fn build_pages(
     now: OffsetDateTime,
 ) -> anyhow::Result<PagesReport> {
     let current = curve_range(range, now)?;
-    let point = |row: PageRow, shift: TimeDuration| PagePoint {
+    let point = |row: &PageRow, shift: TimeDuration| PagePoint {
         at: row.bucket + shift,
         visits: row.load.total(),
         p75_ms: row.load.quantile(PAGE_QUANTILE),
         errors: row.errors,
     };
     // 一条接一条查,原因见 `build_history`。
-    let points = store
+    let rows = store
         .page_series(range.tier(), current, range.step())
         .await?;
     let before = store
         .page_series(range.tier(), compared_range(range, current), range.step())
         .await?;
+    let sides = Audience::ALL
+        .map(|audience| {
+            let of = |rows: &[PageRow], shift: TimeDuration| -> Vec<PagePoint> {
+                rows.iter()
+                    .filter(|row| row.audience == Some(audience))
+                    .map(|row| point(row, shift))
+                    .collect()
+            };
+            PagesSide {
+                audience,
+                points: of(&rows, TimeDuration::ZERO),
+                previous: of(&before, range.compared_with()),
+            }
+        })
+        .into();
+    let whole = |rows: &[PageRow], shift: TimeDuration| -> Vec<PagePoint> {
+        both_sides(rows)
+            .iter()
+            .map(|row| point(row, shift))
+            .collect()
+    };
     let mut pages: Vec<PageStats> = store
         .page_totals(range.tier(), current)
         .await?
@@ -633,6 +654,7 @@ pub async fn build_pages(
             visits: page.load.total(),
             p75_ms: page.load.quantile(PAGE_QUANTILE),
             errors: page.errors,
+            audience: Audience::of_page(&page.page),
             page: page.page,
         })
         .collect();
@@ -644,16 +666,26 @@ pub async fn build_pages(
         to: current.to,
         step_seconds: range.step().whole_seconds().max(1) as u64,
         markers: marker::without_consequences(store.markers(current).await?),
-        points: points
-            .into_iter()
-            .map(|row| point(row, TimeDuration::ZERO))
-            .collect(),
-        previous: before
-            .into_iter()
-            .map(|row| point(row, range.compared_with()))
-            .collect(),
+        points: whole(&rows, TimeDuration::ZERO),
+        previous: whole(&before, range.compared_with()),
+        sides,
         pages,
     })
+}
+
+/// 同一格的前台、后台(和认不出的)合成一行。
+fn both_sides(rows: &[PageRow]) -> Vec<PageRow> {
+    let mut cells: BTreeMap<OffsetDateTime, PageRow> = BTreeMap::new();
+    for row in rows {
+        cells
+            .entry(row.bucket)
+            .and_modify(|total| {
+                total.load.add(&row.load);
+                total.errors += row.errors;
+            })
+            .or_insert_with(|| row.clone());
+    }
+    cells.into_values().collect()
 }
 
 /// 一组读数的曲线。
@@ -783,6 +815,12 @@ pub async fn build_history(
             });
     }
 
+    let traffic_point = |at: OffsetDateTime, totals: &PeriodTotals| TrafficPoint {
+        at,
+        requests: totals.requests,
+        errors_5xx: totals.errors_5xx,
+        p95_ms: totals.latency.quantile(0.95),
+    };
     let mut names: Vec<String> = per_instance.keys().cloned().collect();
     let detail_names = routes.keys().chain(db_operations.keys());
     for detail_name in detail_names {
@@ -792,9 +830,36 @@ pub async fn build_history(
     }
     let mut instances = Vec::new();
     for name in names {
+        // 前台、后台各自的那份(`app/admin`)跟着它的进程走,见下面的 `sides`。
         let Ok(role) = name.parse::<InstanceRole>() else {
             continue;
         };
+        let sides = Audience::ALL
+            .into_iter()
+            .filter_map(|audience| {
+                let side = audience.instance_name(&name);
+                let rows = per_instance.get(&side)?;
+                Some(HistorySide {
+                    audience,
+                    points: rows
+                        .iter()
+                        .map(|row| traffic_point(row.bucket, &row.totals))
+                        .collect(),
+                    previous: previous
+                        .get(&side)
+                        .into_iter()
+                        .flatten()
+                        .map(|point| TrafficPoint {
+                            at: point.at,
+                            requests: point.requests,
+                            errors_5xx: point.errors_5xx,
+                            p95_ms: point.p95_ms,
+                        })
+                        .collect(),
+                    routes: most_requested(routes.get(&side).cloned().unwrap_or_default()),
+                })
+            })
+            .collect();
         let rows = per_instance.remove(&name).unwrap_or_default();
         let mut total = PeriodTotals::default();
         let mut points = Vec::with_capacity(rows.len());
@@ -802,8 +867,7 @@ pub async fn build_history(
             total.merge(totals);
             points.push(point_of(*bucket, totals));
         }
-        let mut instance_routes = routes.remove(&name).unwrap_or_default();
-        instance_routes.sort_by(|a, b| b.requests.cmp(&a.requests).then(a.route.cmp(&b.route)));
+        let instance_routes = most_requested(routes.remove(&name).unwrap_or_default());
         let mut instance_db_operations = db_operations.remove(&name).unwrap_or_default();
         instance_db_operations.sort_by(|a, b| b.calls.cmp(&a.calls).then(a.name.cmp(&b.name)));
         instances.push(HistoryInstance {
@@ -811,6 +875,7 @@ pub async fn build_history(
             traffic: traffic_of(&total),
             points,
             previous: previous.remove(&name).unwrap_or_default(),
+            sides,
             routes: instance_routes,
             db_operations: instance_db_operations,
         });
@@ -826,6 +891,11 @@ pub async fn build_history(
         markers,
         instances,
     })
+}
+
+fn most_requested(mut routes: Vec<RouteStats>) -> Vec<RouteStats> {
+    routes.sort_by(|a, b| b.requests.cmp(&a.requests).then(a.route.cmp(&b.route)));
+    routes
 }
 
 // ── 后台任务(随服务优雅退出而停)──
@@ -868,8 +938,12 @@ pub async fn run_minute_flusher(
             store::minute_start(now) - TimeDuration::minutes(1)
         };
         setup.store_active_users().await;
-        let record = monitor::global().take_minute(instance, bucket, &probes.pool_stats());
-        if let Err(error) = setup.store.record_minute(&record).await {
+        let records = monitor::global().take_minute(instance, bucket, &probes.pool_stats());
+        let mut stored = Ok(());
+        for record in &records {
+            stored = stored.and(setup.store.record_minute(record).await);
+        }
+        if let Err(error) = stored {
             tracing::warn!(target: logs::STORE_TARGET, error = %error, "监控:写分钟数据失败(这一分钟丢失)");
         } else {
             telemetry::task_ran("monitoring_minute_flusher", None);

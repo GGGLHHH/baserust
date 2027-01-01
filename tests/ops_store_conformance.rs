@@ -390,6 +390,7 @@ async fn page_contract(store: &dyn OpsStore, fixture: &Fixture) {
         (0, vec![visited("/b", 2, 0), visited("/a", 1, 3)]),
         (0, vec![visited("/b", 1, 1)]),
         (2, vec![visited("/b", 5, 0)]),
+        (4, vec![visited("/admin/b", 2, 0), visited("other", 1, 0)]),
         (60, vec![visited("/c", 7, 0)]),
     ] {
         store
@@ -401,7 +402,9 @@ async fn page_contract(store: &dyn OpsStore, fixture: &Fixture) {
         from: fixture.hour,
         to: fixture.hour + Duration::HOUR,
     };
-    let series = async |tier, step| -> Vec<(i64, u64, u64)> {
+    let (frontend, admin) = (Some(Audience::Frontend), Some(Audience::Admin));
+    let whole = [(0, None, 1, 0), (0, frontend, 9, 4), (0, admin, 2, 0)];
+    let series = async |tier, step| -> Vec<(i64, Option<Audience>, u64, u64)> {
         store
             .page_series(tier, hour, step)
             .await
@@ -409,23 +412,30 @@ async fn page_contract(store: &dyn OpsStore, fixture: &Fixture) {
             .iter()
             .map(|row| {
                 let minute = (row.bucket - fixture.hour).whole_minutes();
-                (minute, row.load.total(), row.errors)
+                (minute, row.audience, row.load.total(), row.errors)
             })
             .collect()
     };
     assert_eq!(
         series(Tier::Minute, Duration::MINUTE).await,
-        [(0, 4, 4), (2, 5, 0)]
+        [
+            (0, frontend, 4, 4),
+            (2, frontend, 5, 0),
+            (4, None, 1, 0),
+            (4, admin, 2, 0)
+        ]
     );
-    assert_eq!(
-        series(Tier::Minute, Duration::minutes(5)).await,
-        [(0, 9, 4)]
-    );
-    assert_eq!(series(Tier::Hour, Duration::HOUR).await, [(0, 9, 4)]);
+    assert_eq!(series(Tier::Minute, Duration::minutes(5)).await, whole);
+    assert_eq!(series(Tier::Hour, Duration::HOUR).await, whole);
     for tier in [Tier::Minute, Tier::Hour] {
         assert_eq!(
             store.page_totals(tier, hour).await.unwrap(),
-            [visited("/a", 1, 3), visited("/b", 8, 1)],
+            [
+                visited("/a", 1, 3),
+                visited("/admin/b", 2, 0),
+                visited("/b", 8, 1),
+                visited("other", 1, 0)
+            ],
             "{tier:?}"
         );
     }

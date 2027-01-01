@@ -5,16 +5,18 @@
 //! 「异常」= 用户已经受影响,或者马上会;「要注意」= 现在没事,放着不管会出事。
 
 use std::cmp::Reverse;
+use std::collections::BTreeMap;
 use std::iter;
 
 use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
 use utoipa::ToSchema;
 
+use super::active_users::Audience;
 use super::database_report::DatabaseReport;
 use super::histogram::Histogram;
 use super::host_report::{BackupRun, BackupScope, ContainerState, HostRecords, HostReport};
-use super::report::{HistoryPoint, InstanceReport, InstanceRole};
+use super::report::{InstanceReport, InstanceRole, SideTraffic};
 
 /// 5xx 比例:超过就要注意 / 算异常。
 const ERROR_RATE_WARNING: f64 = 0.01;
@@ -22,13 +24,11 @@ const ERROR_RATE_CRITICAL: f64 = 0.05;
 /// 几分钟里的 5xx 不到这么多次,不下结论:请求少的时候一次出错比例就很高。
 const ERRORS_NEEDED: u64 = 3;
 /// 95% 的请求快于它才算正常(毫秒)。
-const SLOW_MS: f64 = 1000.0;
+pub(super) const SLOW_MS: f64 = 1000.0;
 /// 慢到这个程度,多数人已经不等了。
 const SLOW_CRITICAL_MS: f64 = 5000.0;
 /// 请求不到这么多,不判断快慢。
 const REQUESTS_NEEDED: u64 = 20;
-/// 出错(变慢)的时刻隔了这么久没再出现,就算另一回事。
-const SAME_INCIDENT: Duration = Duration::minutes(5);
 /// 页面打开:75% 的访问快于它才算正常(毫秒)。
 const PAGE_SLOW_MS: f64 = 2500.0;
 /// 最近一小时打开页面不到这么多次,不判断快慢。
@@ -155,6 +155,9 @@ pub struct Issue {
     pub code: IssueCode,
     pub status: HealthStatus,
     pub part: Part,
+    /// 前台还是后台的事;和哪边无关的为空。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audience: Option<Audience>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subject: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -180,6 +183,7 @@ impl Issue {
             code,
             status,
             part,
+            audience: None,
             subject: None,
             value: None,
             limit: None,
@@ -187,6 +191,11 @@ impl Issue {
             since: None,
             detail: None,
         }
+    }
+
+    fn on(mut self, audience: Audience) -> Self {
+        self.audience = Some(audience);
+        self
     }
 
     fn about(mut self, subject: impl Into<String>) -> Self {
@@ -251,8 +260,8 @@ pub struct Evidence<'a> {
     pub host: Option<&'a HostRecords>,
     /// 空 = 没配 ops 数据库,或者还没查到。
     pub database: Option<&'a DatabaseReport>,
-    /// 最近一小时打开页面用的时间(全部页面合在一起)。空 = 没有人访问,或者前端没上报。
-    pub pages: Option<&'a Histogram>,
+    /// 最近一小时打开页面用的时间,前台后台分开。空 = 没有人访问,或者前端没上报。
+    pub pages: &'a BTreeMap<Audience, Histogram>,
     /// 最近几份服务器报告里的 CPU 占用,新的在后。
     pub recent_cpu: &'a [f64],
     /// 照最近几天的速度,磁盘还有几天写满。空 = 没在涨,或者数据还不够。
@@ -277,15 +286,17 @@ impl Assessment {
         for instance in evidence.instances {
             push_instance_issues(&mut issues, instance, evidence.now);
         }
-        if let Some(pages) = evidence.pages
-            && pages.total() >= VISITS_NEEDED
-            && let Some(p75) = pages.quantile(0.75)
-            && p75 > PAGE_SLOW_MS
-        {
-            issues.push(
-                Issue::new(IssueCode::PagesSlow, HealthStatus::Warning, Part::Web)
-                    .measured(p75, PAGE_SLOW_MS),
-            );
+        for (audience, load) in evidence.pages {
+            if load.total() >= VISITS_NEEDED
+                && let Some(p75) = load.quantile(0.75)
+                && p75 > PAGE_SLOW_MS
+            {
+                issues.push(
+                    Issue::new(IssueCode::PagesSlow, HealthStatus::Warning, Part::Web)
+                        .on(*audience)
+                        .measured(p75, PAGE_SLOW_MS),
+                );
+            }
         }
         if let Some(database) = evidence.database {
             push_database_issues(&mut issues, database);
@@ -347,7 +358,7 @@ fn parts_of(evidence: &Evidence<'_>) -> Vec<Part> {
             parts.push(part);
         }
     };
-    if evidence.pages.is_some() {
+    if !evidence.pages.is_empty() {
         add(Part::Web);
     }
     for instance in evidence.instances {
@@ -408,7 +419,10 @@ fn push_instance_issues(issues: &mut Vec<Issue>, instance: &InstanceReport, now:
             );
         }
     }
-    push_traffic_issues(issues, instance);
+    // 前台后台分开看:后台请求少,和前台混在一起,它全挂了也显不出来。
+    for side in &instance.sides {
+        push_traffic_issues(issues, instance.role, side);
+    }
     for pool in &instance.pools {
         let limit = f64::from(pool.max) * POOL_WARNING;
         if pool.max > 0 && f64::from(pool.in_use) >= limit {
@@ -472,10 +486,10 @@ fn push_instance_issues(issues: &mut Vec<Issue>, instance: &InstanceReport, now:
     }
 }
 
-fn push_traffic_issues(issues: &mut Vec<Issue>, instance: &InstanceReport) {
-    let part = part_of(instance.role);
-    let role = instance.role.as_str();
-    let traffic = &instance.recent.traffic;
+fn push_traffic_issues(issues: &mut Vec<Issue>, role: InstanceRole, side: &SideTraffic) {
+    let part = part_of(role);
+    let role = role.as_str();
+    let traffic = &side.recent.traffic;
     let error_rate = traffic.errors_5xx as f64 / traffic.requests.max(1) as f64;
     if traffic.errors_5xx >= ERRORS_NEEDED && error_rate > ERROR_RATE_WARNING {
         let status = if error_rate > ERROR_RATE_CRITICAL {
@@ -485,12 +499,12 @@ fn push_traffic_issues(issues: &mut Vec<Issue>, instance: &InstanceReport) {
         };
         issues.push(
             Issue::new(IssueCode::ErrorRateHigh, status, part)
+                .on(side.audience)
                 .about(role)
                 .measured(error_rate, ERROR_RATE_WARNING)
-                .since(since_when(&instance.history, |point| point.errors_5xx > 0))
+                .since(side.failing_since)
                 .because(
-                    instance
-                        .recent
+                    side.recent
                         .most_failing
                         .as_ref()
                         .map(|route| format!("{} {}", route.method, route.route)),
@@ -509,11 +523,10 @@ fn push_traffic_issues(issues: &mut Vec<Issue>, instance: &InstanceReport) {
                 },
                 part,
             )
+            .on(side.audience)
             .about(role)
             .measured(p95, SLOW_MS)
-            .since(since_when(&instance.history, |point| {
-                point.p95_ms.unwrap_or_default() > SLOW_MS
-            })),
+            .since(side.slow_since),
         );
     }
 }
@@ -559,21 +572,6 @@ fn push_database_issues(issues: &mut Vec<Issue>, report: &DatabaseReport) {
             .since(Some(report.at - Duration::seconds_f64(transaction))),
         );
     }
-}
-
-/// 这一轮从什么时候开始:从最近往回找,中间隔了 [`SAME_INCIDENT`] 没出现就停。
-fn since_when(
-    history: &[HistoryPoint],
-    happened: impl Fn(&HistoryPoint) -> bool,
-) -> Option<OffsetDateTime> {
-    let mut started: Option<OffsetDateTime> = None;
-    for point in history.iter().rev().filter(|point| happened(point)) {
-        if started.is_some_and(|later| later - point.at > SAME_INCIDENT) {
-            break;
-        }
-        started = Some(point.at);
-    }
-    started
 }
 
 fn push_host_issues(issues: &mut Vec<Issue>, records: &HostRecords, evidence: &Evidence<'_>) {

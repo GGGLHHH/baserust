@@ -3,7 +3,7 @@
 //! 看得见别的账号的会话,要有 `pg_read_all_stats`(建库脚本 `scripts/initdb/00-roles-schemas.sh` 授予);没有时照常返回,
 //! 只是语句和等锁的详情是空的([`DatabaseReport::sees_all_sessions`])。最花时间的语句要数据库开了 `pg_stat_statements`。
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,11 @@ use super::lock_or_reset;
 const DETAILS_EVERY: Duration = Duration::minutes(1);
 /// 「最花时间的语句」统计最近多久。
 const STATEMENTS_WINDOW: Duration = Duration::hours(1);
+/// 语句正文最多留多少个字符。
+const STATEMENT_LENGTH: i32 = 10_000;
+/// 监控自己的语句:ops 账号发的,而且碰的是这些表或系统视图。只看账号不够,派生项目会用 ops 账号干别的。
+/// 漏了新表不要紧,那条语句会单独列出来。
+const MONITORING_RELATIONS: &str = r"\m(metric_(minute|hour)|route_(hour|day)|db_op_(hour|day)|log_record(_hour)?|gauge_(minute|hour)|marker|page_(minute|hour)|active_user|pg_stat_\w+|pg_class|pg_locks|pg_extension)\M";
 /// 列几条语句 / 几张表 / 几个等锁的。
 const STATEMENTS_SHOWN: usize = 10;
 const TABLES_SHOWN: i64 = 10;
@@ -77,7 +82,19 @@ pub struct StatementReport {
     /// 统计了多长时间(秒),最多一小时;进程刚启动时比较短。
     #[serde(rename = "window_secs")]
     pub window_seconds: u64,
+    /// 耗时多的在前,不含监控自己的。
     pub statements: Vec<StatementStats>,
+    /// 监控自己的语句合在一起。
+    pub monitoring: MonitoringCost,
+}
+
+/// 监控自己花了数据库多少时间。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct MonitoringCost {
+    pub calls: u64,
+    pub mean_ms: f64,
+    /// 占全部语句总耗时的比例(0~1)。
+    pub share: f64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
@@ -129,6 +146,8 @@ struct StatementSample {
 #[derive(Default)]
 struct StatementHistory {
     samples: VecDeque<StatementSample>,
+    /// ops 账号的各条语句是不是监控自己的。正文要从文件里读,认过一次就记着。
+    monitoring: HashMap<i64, bool>,
 }
 
 impl StatementHistory {
@@ -275,9 +294,9 @@ impl DatabaseInspector {
 
     async fn waiting(&self) -> anyhow::Result<Vec<LockWait>> {
         let rows = sqlx::query(
-            r"select left(regexp_replace(waiting.query, '\s+', ' ', 'g'), 300) as query,
+            r"select regexp_replace(waiting.query, '\s+', ' ', 'g') as query,
                      extract(epoch from now() - coalesce(wanted.since, waiting.query_start))::double precision as waited,
-                     left(regexp_replace(holder.query, '\s+', ' ', 'g'), 300) as blocked_by,
+                     regexp_replace(holder.query, '\s+', ' ', 'g') as blocked_by,
                      extract(epoch from now() - holder.xact_start)::double precision as blocker_transaction
               from pg_stat_activity waiting
               left join lateral (select min(waitstart) as since from pg_locks where pid = waiting.pid and not granted) wanted on true
@@ -352,41 +371,60 @@ impl DatabaseInspector {
         };
         // schema 名来自系统表并经过 quote_ident。`false` = 不要语句正文:几千条正文很大,只给要显示的几条取。
         let rows = sqlx::query(AssertSqlSafe(format!(
-            "select queryid, sum(calls)::bigint as calls, sum(total_exec_time)::double precision as total_ms \
+            "select queryid, sum(calls)::bigint as calls, sum(total_exec_time)::double precision as total_ms, \
+                    bool_and(userid = (select oid from pg_roles where rolname = current_user)) as is_own \
              from {schema}.pg_stat_statements(false) \
              where dbid = (select oid from pg_database where datname = current_database()) and queryid is not null \
              group by queryid"
         )))
         .fetch_all(&self.pool)
         .await?;
-        let usage: sqlx::Result<HashMap<i64, Usage>> = rows
-            .iter()
-            .map(|row| {
-                Ok((
-                    row.try_get("queryid")?,
-                    Usage {
-                        calls: row.try_get("calls")?,
-                        total_ms: row.try_get("total_ms")?,
-                    },
-                ))
-            })
-            .collect();
+        let mut usage: HashMap<i64, Usage> = HashMap::new();
+        let mut own: Vec<i64> = Vec::new();
+        for row in &rows {
+            let id: i64 = row.try_get("queryid")?;
+            if row.try_get("is_own")? {
+                own.push(id);
+            }
+            usage.insert(
+                id,
+                Usage {
+                    calls: row.try_get("calls")?,
+                    total_ms: row.try_get("total_ms")?,
+                },
+            );
+        }
+        let monitoring = self.monitoring_statements(&schema, &own).await?;
         let sample = StatementSample {
             at: OffsetDateTime::now_utc(),
-            usage: usage?,
+            usage,
         };
         let (used, window) =
             lock_or_reset(&self.statements, StatementHistory::default).advance(sample);
         let all_ms: f64 = used.values().map(|usage| usage.total_ms).sum();
-        let mut costly: Vec<(i64, Usage)> = used.into_iter().collect();
+        let share = |usage: Usage| {
+            if all_ms > 0.0 {
+                usage.total_ms / all_ms
+            } else {
+                0.0
+            }
+        };
+        let (own, mut costly): (Vec<_>, Vec<_>) = used
+            .into_iter()
+            .partition(|(id, _)| monitoring.contains(id));
+        let own = own.iter().fold(Usage::default(), |sum, (_, usage)| Usage {
+            calls: sum.calls + usage.calls,
+            total_ms: sum.total_ms + usage.total_ms,
+        });
         costly.sort_by(|a, b| b.1.total_ms.total_cmp(&a.1.total_ms).then(a.0.cmp(&b.0)));
         costly.truncate(STATEMENTS_SHOWN);
         let ids: Vec<i64> = costly.iter().map(|(id, _)| *id).collect();
         let rows = sqlx::query(AssertSqlSafe(format!(
-            r"select queryid, min(left(regexp_replace(query, '\s+', ' ', 'g'), 500)) as query
+            r"select queryid, min(left(regexp_replace(query, '\s+', ' ', 'g'), $2)) as query
               from {schema}.pg_stat_statements(true) where queryid = any($1) group by queryid"
         )))
         .bind(&ids)
+        .bind(STATEMENT_LENGTH)
         .fetch_all(&self.pool)
         .await?;
         let mut queries: HashMap<i64, String> = HashMap::new();
@@ -402,14 +440,56 @@ impl DatabaseInspector {
                     query: queries.remove(&id).unwrap_or_default(),
                     calls: usage.calls.max(0) as u64,
                     mean_ms: usage.total_ms / usage.calls.max(1) as f64,
-                    share: if all_ms > 0.0 {
-                        usage.total_ms / all_ms
-                    } else {
-                        0.0
-                    },
+                    share: share(usage),
                 })
                 .collect(),
+            monitoring: MonitoringCost {
+                calls: own.calls.max(0) as u64,
+                mean_ms: own.total_ms / own.calls.max(1) as f64,
+                share: share(own),
+            },
         }))
+    }
+
+    /// `own`(ops 账号的语句)里哪些是监控自己的。
+    async fn monitoring_statements(
+        &self,
+        schema: &str,
+        own: &[i64],
+    ) -> anyhow::Result<HashSet<i64>> {
+        let unknown: Vec<i64> = {
+            let history = lock_or_reset(&self.statements, StatementHistory::default);
+            own.iter()
+                .filter(|id| !history.monitoring.contains_key(id))
+                .copied()
+                .collect()
+        };
+        if !unknown.is_empty() {
+            // schema 名的来历见 `statements`。
+            let rows = sqlx::query(AssertSqlSafe(format!(
+                "select queryid, coalesce(bool_or(query ~* $2), false) as is_monitoring \
+                 from {schema}.pg_stat_statements(true) where queryid = any($1) group by queryid"
+            )))
+            .bind(&unknown)
+            .bind(MONITORING_RELATIONS)
+            .fetch_all(&self.pool)
+            .await?;
+            let mut history = lock_or_reset(&self.statements, StatementHistory::default);
+            for row in &rows {
+                history
+                    .monitoring
+                    .insert(row.try_get("queryid")?, row.try_get("is_monitoring")?);
+            }
+        }
+        let mut history = lock_or_reset(&self.statements, StatementHistory::default);
+        // 被数据库挤出统计的不再记着。
+        history.monitoring.retain(|id, _| own.contains(id));
+        Ok(history
+            .monitoring
+            .iter()
+            .filter(|(_, is_monitoring)| **is_monitoring)
+            .map(|(id, _)| *id)
+            .collect())
     }
 }
 
