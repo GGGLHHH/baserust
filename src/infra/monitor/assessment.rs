@@ -268,8 +268,6 @@ pub struct Assessment {
     pub parts: Vec<PartStatus>,
     /// 离各自的提醒线最近的资源,近的在前,最多两个。
     pub tightest: Vec<ResourceUse>,
-    /// 最近几分钟请求太少:错误率、响应时间再难看也不据此下结论。
-    pub too_few_requests: bool,
 }
 
 impl Assessment {
@@ -319,10 +317,6 @@ impl Assessment {
             issues,
             parts,
             tightest: tightest(evidence),
-            too_few_requests: evidence
-                .instances
-                .iter()
-                .all(|instance| instance.recent.traffic.requests < REQUESTS_NEEDED),
         }
     }
 }

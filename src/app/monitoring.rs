@@ -30,6 +30,7 @@ use crate::infra::http::audit::CurrentUser;
 use crate::infra::http::error::{ApiError, ErrorBody};
 use crate::infra::http::extract::{Json, Query};
 use crate::infra::http::pagination::Page;
+use crate::infra::monitor::active_users::ActiveUsers;
 use crate::infra::monitor::marker::{self, Marker, MarkerKind};
 use crate::infra::monitor::report::{
     DbOperationStats, DependencyCheck, GaugeGroup, GaugePoint, GaugeSeries, GaugesQuery,
@@ -69,6 +70,7 @@ pub struct MonitoringSetup {
     remote_idm: Option<RemoteInstance>,
     store: Arc<dyn OpsStore>,
     watch: Arc<MonitoringWatch>,
+    active_users: Arc<ActiveUsers>,
 }
 
 impl Default for MonitoringSetup {
@@ -79,6 +81,7 @@ impl Default for MonitoringSetup {
             remote_idm: None,
             store: Arc::new(MemoryOpsStore::new()),
             watch: Arc::default(),
+            active_users: Arc::default(),
         }
     }
 }
@@ -102,6 +105,7 @@ impl MonitoringSetup {
             remote_idm,
             store: Arc::new(MemoryOpsStore::new()),
             watch: Arc::default(),
+            active_users: Arc::default(),
         }
     }
 
@@ -123,6 +127,23 @@ impl MonitoringSetup {
     #[must_use]
     pub fn watch(&self) -> Option<Arc<MonitoringWatch>> {
         (self.role != InstanceRole::Idm).then(|| self.watch.clone())
+    }
+
+    /// 谁在用(鉴权中间件往里记)。
+    #[must_use]
+    pub fn active_users(&self) -> &ActiveUsers {
+        &self.active_users
+    }
+
+    /// 把这段时间谁来过写进存储。写失败就丢:还在用的人,下一分钟又会记上。
+    pub async fn store_active_users(&self) {
+        if let Err(error) = self
+            .store
+            .record_active_users(&self.active_users.take())
+            .await
+        {
+            tracing::warn!(target: logs::STORE_TARGET, %error, "监控:写在线用户失败");
+        }
     }
 
     /// 本进程在监控页上的身份。
@@ -239,6 +260,7 @@ pub async fn get_monitoring(
     Ok(Json(MonitoringReport {
         generated_at: now,
         assessment: state.monitoring.watch.assess(&instances, now),
+        online: state.monitoring.watch.online(),
         instances,
     }))
 }
@@ -845,6 +867,7 @@ pub async fn run_minute_flusher(
         } else {
             store::minute_start(now) - TimeDuration::minutes(1)
         };
+        setup.store_active_users().await;
         let record = monitor::global().take_minute(instance, bucket, &probes.pool_stats());
         if let Err(error) = setup.store.record_minute(&record).await {
             tracing::warn!(target: logs::STORE_TARGET, error = %error, "监控:写分钟数据失败(这一分钟丢失)");

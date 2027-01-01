@@ -13,6 +13,7 @@ use axum::http::header::{AUTHORIZATION, COOKIE};
 use axum::middleware::Next;
 use axum::response::Response;
 use axum_extra::extract::cookie::Cookie;
+use time::OffsetDateTime;
 
 use super::auth_surface::AuthSurface;
 use crate::app::app_state::AppState;
@@ -36,6 +37,11 @@ pub async fn authenticate(
     // 建 span 时从这里塞的 `AuthUser` 读出来(见 app::router)。
     let verified = token.and_then(|token| state.token_verifier.verify_with_scope(token).ok());
     if let Some(verified) = verified {
+        state.monitoring.active_users().record(
+            surface.into(),
+            verified.user.id,
+            OffsetDateTime::now_utc(),
+        );
         request.extensions_mut().insert(verified.user);
         request.extensions_mut().insert(TokenScope(verified.scope));
         if let Some(tenant) = verified.tenant {

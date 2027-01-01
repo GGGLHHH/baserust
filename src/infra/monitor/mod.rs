@@ -12,6 +12,7 @@
 //! 全项目的**锁中毒策略**(状态可丢弃 → 丢弃中毒状态、换新、清标记;绝不读中毒数据、不 panic)
 //! 写在 [`lock_or_reset()`] 上;保护可丢弃状态的 `Mutex` 都经它取锁。
 
+pub mod active_users;
 pub mod assessment;
 pub mod database_report;
 mod db_timing_layer;

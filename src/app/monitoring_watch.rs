@@ -12,6 +12,7 @@ use tokio::time as tokio_time;
 use utoipa::ToSchema;
 
 use crate::app::probes::{NatsUsage, Probes, RedisUsage};
+use crate::infra::monitor::active_users::{ONLINE_WINDOW, OnlineUsers};
 use crate::infra::monitor::assessment::{self, Assessment, CPU_REPORTS_NEEDED, Evidence};
 use crate::infra::monitor::database_report::{DatabaseInspector, DatabaseReport};
 use crate::infra::monitor::gauge::{Gauge, GaugeReading};
@@ -22,6 +23,7 @@ use crate::infra::monitor::report::InstanceReport;
 use crate::infra::monitor::store::{OpsStore, Tier};
 use crate::infra::monitor::{SAMPLE_INTERVAL, lock_or_reset, logs};
 use crate::infra::telemetry;
+use crate::kernel::hidden_accounts::HiddenAccounts;
 use crate::kernel::time_range::TimeRange;
 
 /// 看最近多久的涨幅。
@@ -73,6 +75,7 @@ struct Latest {
     nats: Option<NatsUsage>,
     /// 最近一小时打开页面用的时间;没有人访问时为空。
     pages: Option<Histogram>,
+    online: Option<OnlineUsers>,
 }
 
 /// 最近 7 天的涨幅。
@@ -88,6 +91,8 @@ struct Trend {
 pub struct MonitoringWatch {
     host_directory: Option<PathBuf>,
     inspector: Option<DatabaseInspector>,
+    /// 在线人数里不能出现的账号从哪查。没有就不数人。
+    hidden_accounts: Option<Arc<dyn HiddenAccounts>>,
     latest: Mutex<Latest>,
 }
 
@@ -98,8 +103,21 @@ impl MonitoringWatch {
         Self {
             host_directory,
             inspector,
+            hidden_accounts: None,
             latest: Mutex::default(),
         }
+    }
+
+    /// 数在线人数,不数隐藏账号。
+    #[must_use]
+    pub fn with_online_users(mut self, hidden_accounts: Arc<dyn HiddenAccounts>) -> Self {
+        self.hidden_accounts = Some(hidden_accounts);
+        self
+    }
+
+    #[must_use]
+    pub fn online(&self) -> Option<OnlineUsers> {
+        self.latest().online
     }
 
     fn latest(&self) -> MutexGuard<'_, Latest> {
@@ -204,6 +222,20 @@ impl MonitoringWatch {
                 }
             }
         }
+        let online = self.count_online(store, now).await;
+        if let Some(OnlineUsers { frontend, admin }) = online {
+            readings.extend([
+                GaugeReading {
+                    gauge: Gauge::OnlineFrontendUsers,
+                    value: frontend as f64,
+                },
+                GaugeReading {
+                    gauge: Gauge::OnlineAdminUsers,
+                    value: admin as f64,
+                },
+            ]);
+        }
+        self.latest().online = online;
         let last_hour = TimeRange {
             from: now - Duration::HOUR,
             to: now,
@@ -233,6 +265,24 @@ impl MonitoringWatch {
         }
         if let Err(error) = stored {
             tracing::warn!(target: logs::STORE_TARGET, %error, "监控:写读数失败");
+        }
+    }
+
+    /// 查不到隐藏账号的名单就不数:宁可没有数,也不把系统所有者数进去。
+    async fn count_online(&self, store: &dyn OpsStore, now: OffsetDateTime) -> Option<OnlineUsers> {
+        let hidden = match self.hidden_accounts.as_ref()?.hidden_account_ids().await {
+            Ok(hidden) => hidden,
+            Err(error) => {
+                tracing::warn!(%error, "监控:查不到隐藏账号,先不数在线人数");
+                return None;
+            }
+        };
+        match store.online_users(now - ONLINE_WINDOW, &hidden).await {
+            Ok(online) => Some(online),
+            Err(error) => {
+                tracing::warn!(target: logs::STORE_TARGET, %error, "监控:读取在线人数失败");
+                None
+            }
         }
     }
 

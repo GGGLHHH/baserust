@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
 use utoipa::{IntoParams, ToSchema};
 
+use super::active_users::OnlineUsers;
 use super::assessment::Assessment;
 use super::gauge::Gauge;
 use super::marker::Marker;
@@ -56,6 +57,8 @@ pub struct MonitoringReport {
     pub generated_at: OffsetDateTime,
     /// 结论:正不正常、有哪几件事要处理。
     pub assessment: Assessment,
+    /// 在线人数:最近 5 分钟有请求的登录用户,不含系统所有者。空 = 还没数过,或者刚才没数成。
+    pub online: Option<OnlineUsers>,
     pub instances: Vec<InstanceReport>,
 }
 
@@ -283,6 +286,7 @@ pub struct HistoryPoint {
     pub errors_4xx: u64,
     pub errors_5xx: u64,
     pub p95_ms: Option<f64>,
+    /// 并发数:这一格里同时在处理的请求最多有几个。
     pub in_flight: i64,
     pub db_calls: u64,
     pub db_p95_ms: Option<f64>,
@@ -417,6 +421,8 @@ pub enum GaugeGroup {
     Server,
     /// 数据库:连接数。
     Database,
+    /// 在线人数:前台、后台。
+    Users,
 }
 
 impl GaugeGroup {
@@ -431,6 +437,7 @@ impl GaugeGroup {
                 Gauge::HostNetworkSentBytes,
             ],
             GaugeGroup::Database => &[Gauge::DatabaseConnections],
+            GaugeGroup::Users => &[Gauge::OnlineFrontendUsers, Gauge::OnlineAdminUsers],
         }
     }
 }

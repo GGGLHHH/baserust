@@ -30,9 +30,11 @@ use baserust::infra::monitor::store::{
     LogEntry, MemoryOpsStore, MinuteRecord, OpsStore, PeriodTotals, RouteTotals, Service, Severity,
     minute_start,
 };
-use http_support::{ADMIN, OWNER, PASSWORD, SUPERADMIN, TestServer, expect, expect_json, mint};
+use http_support::{
+    ADMIN, OWNER, PASSWORD, SUPERADMIN, TestServer, USER, expect, expect_json, mint,
+};
 use reqwest::StatusCode;
-use serde_json::Value;
+use serde_json::{Value, json};
 use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
 
@@ -466,6 +468,60 @@ async fn server_report_comes_from_the_host_directory() {
         "重的在前"
     );
     assert_eq!(monitoring["assessment"]["tightest"][0]["kind"], "disk");
+}
+
+/// 在线人数:登录用户按前台、后台分开数,没登录的、系统所有者不算;读数能画成曲线。
+#[tokio::test]
+async fn online_users_are_counted_per_side_without_the_owner() {
+    let mut setup = None;
+    let server = TestServer::start_with(|state| {
+        state.monitoring = MonitoringSetup::default().with_watch(
+            MonitoringWatch::new(None, None).with_online_users(state.hidden_accounts.clone()),
+        );
+        setup = Some(state.monitoring.clone());
+    })
+    .await;
+    let setup = setup.unwrap();
+    let owner = server.login_admin(OWNER, PASSWORD).await;
+    let report = expect_json(owner.get(MONITORING).await, StatusCode::OK).await;
+    assert_eq!(report["online"], Value::Null, "还没数过");
+
+    for identifier in [USER, ADMIN] {
+        let visitor = server.login(identifier, PASSWORD).await;
+        for _ in 0..2 {
+            expect(
+                visitor.get("/api/v1/frontend/auth/me").await,
+                StatusCode::OK,
+            )
+            .await;
+        }
+    }
+    let admin = server.login_admin(ADMIN, PASSWORD).await;
+    expect(admin.get("/api/v1/admin/auth/me").await, StatusCode::OK).await;
+    server.anonymous().get("/api/v1/frontend/auth/me").await;
+    setup.store_active_users().await;
+    let now = OffsetDateTime::now_utc();
+    let refresh = async |at| {
+        let watch = setup.watch().unwrap();
+        watch.refresh(setup.store(), &Probes::default(), at).await;
+        expect_json(owner.get(MONITORING).await, StatusCode::OK).await["online"].clone()
+    };
+    assert_eq!(refresh(now).await, json!({ "frontend": 2, "admin": 1 }));
+
+    let gauges = expect_json(
+        owner.get(&format!("{GAUGES}?group=users&range=1h")).await,
+        StatusCode::OK,
+    )
+    .await;
+    let latest = |nth: usize| gauges["series"][nth]["points"][0]["value"].clone();
+    assert_eq!((latest(0), latest(1)), (json!(2.0), json!(1.0)));
+
+    let later = now + Duration::minutes(6);
+    assert_eq!(
+        refresh(later).await,
+        json!({ "frontend": 0, "admin": 0 }),
+        "5 分钟没有请求就不算"
+    );
 }
 
 /// 日志:时间倒序、级别 / 关键字 / 请求 id 过滤、offset 分页带总数;参数越界 422。

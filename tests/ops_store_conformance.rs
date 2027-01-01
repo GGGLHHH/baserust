@@ -7,6 +7,7 @@
 //! 测试开头自己跑一遍 `migrations/ops`(幂等),新库也能直接跑。
 //! 每次运行用随机的实例名和 1990 年代的随机时间窗,与真实数据、别的运行互不干扰;结束时删掉本次造的行。
 
+use baserust::infra::monitor::active_users::{ActiveUser, Audience, OnlineUsers};
 use baserust::infra::monitor::gauge::{Gauge, GaugeReading};
 use baserust::infra::monitor::histogram::Histogram;
 use baserust::infra::monitor::marker::{Marker, MarkerKind};
@@ -433,6 +434,51 @@ async fn page_contract(store: &dyn OpsStore, fixture: &Fixture) {
     assert_eq!(store.page_totals(Tier::Minute, hour).await.unwrap(), []);
 }
 
+/// 在线人数:前台后台分开数、一个人一边只算一次、窗口边界算在内、不数排除的人;晚到的旧时间不把人往回拨。
+async fn active_user_contract(store: &dyn OpsStore, fixture: &Fixture) {
+    let [both, admin_only, hidden, gone] = [(); 4].map(|()| Uuid::now_v7());
+    let seen = |audience, user_id, minutes| ActiveUser {
+        audience,
+        user_id,
+        last_seen_at: fixture.hour + Duration::minutes(minutes),
+    };
+    store
+        .record_active_users(&[
+            seen(Audience::Frontend, both, 3),
+            seen(Audience::Admin, both, 5),
+            seen(Audience::Admin, admin_only, 9),
+            seen(Audience::Admin, hidden, 9),
+            seen(Audience::Frontend, gone, 4),
+        ])
+        .await
+        .unwrap();
+    store
+        .record_active_users(&[
+            seen(Audience::Frontend, both, 8),
+            seen(Audience::Admin, admin_only, 1),
+        ])
+        .await
+        .unwrap();
+    store.record_active_users(&[]).await.unwrap();
+
+    // 库里可能有别的(更新的)数据,只看这几个人:先数全部,再把他们排除掉,差就是他们。
+    let counted = async |excluded: &[Uuid]| -> OnlineUsers {
+        let since = fixture.hour + Duration::minutes(5);
+        store.online_users(since, excluded).await.unwrap()
+    };
+    let with = counted(&[hidden]).await;
+    let without = counted(&[hidden, both, admin_only, gone]).await;
+    assert_eq!(with.frontend - without.frontend, 1);
+    assert_eq!(with.admin - without.admin, 2);
+
+    let purged = store.purge(OffsetDateTime::now_utc()).await.unwrap();
+    assert!(purged.active_users >= 5, "{purged:?}");
+    assert_eq!(
+        counted(&[hidden]).await,
+        counted(&[hidden, both, admin_only, gone]).await
+    );
+}
+
 /// 写进去的各分钟:距 `now` 多久、多少次请求。请求数是 2 的幂,从合计就看得出留下了哪几行。
 const AGES: [(Duration, u64); 6] = [
     (Retention::MINUTE, 1),
@@ -501,6 +547,7 @@ async fn memory_store_conforms() {
     contract(&store, &fixture()).await;
     gauge_contract(&store, &fixture()).await;
     page_contract(&store, &fixture()).await;
+    active_user_contract(&store, &fixture()).await;
 }
 
 #[tokio::test]
@@ -560,6 +607,7 @@ mod pg {
         contract(&store, &fixture).await;
         gauge_contract(&store, &fixture).await;
         page_contract(&store, &fixture).await;
+        active_user_contract(&store, &fixture).await;
         // 和上面的契约放在同一个用例里先后跑:两处都数「这次清掉多少条」,并发跑会互相抢。
         large_backlog_is_purged_in_one_run(&store, &fixture).await;
         // 兜底清理(正常已被 purge 删掉;小时表 / 明细表的 1990 年数据也一并清)

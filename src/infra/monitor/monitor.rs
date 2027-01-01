@@ -294,6 +294,8 @@ pub struct ConsumerBacklog {
 pub struct Monitor {
     started_at: OffsetDateTime,
     in_flight: AtomicI64,
+    /// 上次采样以来在途请求最多有几个。高峰常常不到一秒,只在采样那一刻看一眼会漏掉。
+    in_flight_peak: AtomicI64,
     /// `live` 已经换过几代(锁中毒重置的次数),只在持 `live` 锁时递增。
     live_resets: AtomicU64,
     live: Mutex<Live>,
@@ -405,6 +407,7 @@ impl Monitor {
         Self {
             started_at,
             in_flight: AtomicI64::new(0),
+            in_flight_peak: AtomicI64::new(0),
             live_resets: AtomicU64::new(0),
             live: Mutex::new(Live::new(generation)),
             sse: Mutex::new(BTreeMap::new()),
@@ -475,7 +478,8 @@ impl Monitor {
 
     /// 请求开始:在途数 +1,返回的守卫丢弃时 -1。
     pub fn request_started(&self) -> InFlightGuard<'_> {
-        self.in_flight.fetch_add(1, Ordering::Relaxed);
+        let in_flight = self.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
+        self.in_flight_peak.fetch_max(in_flight, Ordering::Relaxed);
         InFlightGuard(&self.in_flight)
     }
 
@@ -718,7 +722,13 @@ impl Monitor {
     /// 存一份累计快照(采样任务每 [`SAMPLE_INTERVAL`] 调一次)。
     pub fn sample(&self, pools: &[PoolStatus]) {
         let process = self.process_status(CpuUsage::Refresh);
-        let snapshot = self.snapshot(OffsetDateTime::now_utc(), pools, &process);
+        let mut snapshot = self.snapshot(OffsetDateTime::now_utc(), pools, &process);
+        let gauges = &mut snapshot.gauges;
+        // 还没处理完的请求算进下一段的高峰。
+        let peak = self
+            .in_flight_peak
+            .swap(gauges.in_flight, Ordering::Relaxed);
+        gauges.in_flight = gauges.in_flight.max(peak);
         self.minute_for(&snapshot).0.peak.observe(&snapshot.gauges);
         let (mut ring, alignment) = self.ring_for(&snapshot);
         // Rebased:这份快照已经是基线;Stale:过时快照,不进缓冲。
@@ -1309,6 +1319,23 @@ mod tests {
                 .in_flight,
             0
         );
+    }
+
+    /// 两次采样之间的高峰要留下来,而且只算进那一格。
+    #[test]
+    fn concurrency_peaks_between_samples_are_kept() {
+        let monitor = Monitor::new();
+        let first = monitor.request_started();
+        drop([monitor.request_started(), monitor.request_started()]);
+        monitor.sample(&[]);
+        drop(first);
+        monitor.sample(&[]);
+        monitor.sample(&[]);
+        let report = monitor.report(InstanceRole::Combined, vec![], vec![]);
+        let peaks: Vec<i64> = report.history.iter().map(|point| point.in_flight).collect();
+        assert_eq!(peaks, [3, 1, 0]);
+        let minute = monitor.take_minute("app", OffsetDateTime::now_utc(), &[]);
+        assert_eq!(minute.totals.in_flight_max, 3);
     }
 
     /// 让 `mutex` 中毒:另起一个线程持锁时 panic。

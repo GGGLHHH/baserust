@@ -6,7 +6,9 @@ use serde_json::Value;
 use sqlx::postgres::PgRow;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool, Postgres, QueryBuilder, Row};
 use time::{Duration, OffsetDateTime};
+use uuid::Uuid;
 
+use super::active_users::{ActiveUser, Audience, OnlineUsers};
 use super::gauge::{Gauge, GaugeReading, GaugeRow};
 use super::histogram::{Histogram, SLOTS};
 use super::marker::Marker;
@@ -951,6 +953,54 @@ impl OpsStore for PgOpsStore {
         })
     }
 
+    async fn record_active_users(&self, users: &[ActiveUser]) -> anyhow::Result<()> {
+        if users.is_empty() {
+            return Ok(());
+        }
+        let audiences: Vec<&str> = users.iter().map(|user| user.audience.as_str()).collect();
+        let ids: Vec<Uuid> = users.iter().map(|user| user.user_id).collect();
+        let times: Vec<OffsetDateTime> = users.iter().map(|user| user.last_seen_at).collect();
+        // 按主键排好再写:几个进程同时写同一批人,加锁的先后一致,不会互相等。
+        sqlx::query(
+            "insert into active_user (audience, user_id, last_seen_at) \
+             select * from unnest($1::text[], $2::uuid[], $3::timestamptz[]) as seen (audience, user_id, last_seen_at) \
+             order by audience, user_id \
+             on conflict (audience, user_id) do update \
+             set last_seen_at = greatest(active_user.last_seen_at, excluded.last_seen_at)",
+        )
+        .bind(&audiences)
+        .bind(&ids)
+        .bind(&times)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn online_users(
+        &self,
+        since: OffsetDateTime,
+        excluded: &[Uuid],
+    ) -> anyhow::Result<OnlineUsers> {
+        let rows = sqlx::query(
+            "select audience, count(*) as users from active_user \
+             where last_seen_at >= $1 and user_id <> all($2) group by audience",
+        )
+        .bind(since)
+        .bind(excluded)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut online = OnlineUsers::default();
+        for row in &rows {
+            let audience: String = row.try_get("audience")?;
+            let users = non_negative_u64(row.try_get("users")?);
+            match audience.parse()? {
+                Audience::Frontend => online.frontend = users,
+                Audience::Admin => online.admin = users,
+            }
+        }
+        Ok(online)
+    }
+
     async fn purge(&self, now: OffsetDateTime) -> anyhow::Result<PurgeCounts> {
         let minutes = self
             .delete_expired("metric_minute", "bucket", now - Retention::MINUTE)
@@ -982,7 +1032,11 @@ impl OpsStore for PgOpsStore {
         let page_hours = self
             .delete_expired("page_hour", "bucket", now - Retention::HOUR)
             .await?;
+        let active_users = self
+            .delete_expired("active_user", "last_seen_at", now - Retention::ACTIVE_USERS)
+            .await?;
         Ok(PurgeCounts {
+            active_users,
             pages: page_minutes + page_hours,
             gauges: gauge_minutes + gauge_hours,
             markers,

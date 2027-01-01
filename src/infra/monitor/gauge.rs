@@ -42,10 +42,14 @@ pub enum Gauge {
     DatabaseBytes,
     /// Redis 用了多少内存。
     RedisMemoryBytes,
+    /// 前台在线的登录用户数。
+    OnlineFrontendUsers,
+    /// 后台在线的登录用户数。
+    OnlineAdminUsers,
 }
 
 impl Gauge {
-    pub const ALL: [Gauge; 16] = [
+    pub const ALL: [Gauge; 18] = [
         Gauge::HostCpuPercent,
         Gauge::HostMemoryPercent,
         Gauge::HostDiskPercent,
@@ -62,6 +66,8 @@ impl Gauge {
         Gauge::DatabaseLockWaiters,
         Gauge::DatabaseBytes,
         Gauge::RedisMemoryBytes,
+        Gauge::OnlineFrontendUsers,
+        Gauge::OnlineAdminUsers,
     ];
 
     /// 存储里的名字(与 serde 同名)。
@@ -84,6 +90,8 @@ impl Gauge {
             Gauge::DatabaseLockWaiters => "database_lock_waiters",
             Gauge::DatabaseBytes => "database_bytes",
             Gauge::RedisMemoryBytes => "redis_memory_bytes",
+            Gauge::OnlineFrontendUsers => "online_frontend_users",
+            Gauge::OnlineAdminUsers => "online_admin_users",
         }
     }
 }

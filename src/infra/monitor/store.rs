@@ -13,7 +13,9 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
 use utoipa::ToSchema;
+use uuid::Uuid;
 
+use super::active_users::{ActiveUser, Audience, OnlineUsers};
 use super::gauge::{Gauge, GaugeReading, GaugeRow};
 use super::histogram::Histogram;
 use super::lock_or_reset;
@@ -32,6 +34,8 @@ impl Retention {
     pub const DETAIL: Duration = Duration::days(30);
     /// 日志。
     pub const LOGS: Duration = Duration::days(15);
+    /// 谁最近来过。只用来数在线人数。
+    pub const ACTIVE_USERS: Duration = Duration::DAY;
 }
 
 /// 一个时间段(一分钟 / 一小时)的进程级汇总:计数类为增量,读数类为段内最大值。
@@ -436,6 +440,7 @@ pub struct PurgeCounts {
     pub gauges: u64,
     pub markers: u64,
     pub pages: u64,
+    pub active_users: u64,
 }
 
 impl PurgeCounts {
@@ -449,6 +454,7 @@ impl PurgeCounts {
             + self.gauges
             + self.markers
             + self.pages
+            + self.active_users
     }
 }
 
@@ -503,6 +509,14 @@ pub trait OpsStore: Send + Sync {
     ) -> anyhow::Result<Vec<PageRow>>;
     /// `[from, to)` 内各页面的合计,按页面名升序。
     async fn page_totals(&self, tier: Tier, range: TimeRange) -> anyhow::Result<Vec<PageActivity>>;
+    /// 记谁最近来过:每人每边只留最近的时间。`users` 里同一个人同一边不能重复。
+    async fn record_active_users(&self, users: &[ActiveUser]) -> anyhow::Result<()>;
+    /// 从 `since` 起来过的人数,不数 `excluded`。
+    async fn online_users(
+        &self,
+        since: OffsetDateTime,
+        excluded: &[Uuid],
+    ) -> anyhow::Result<OnlineUsers>;
     /// 分页查日志,返回本页与总数。
     async fn logs(&self, query: &LogQuery) -> anyhow::Result<LogPage>;
     /// 删掉超过保留期的数据。
@@ -544,6 +558,7 @@ struct MemoryInner {
     markers: BTreeMap<(OffsetDateTime, &'static str, String), Marker>,
     /// 键 = (整分, 页面)。
     pages: BTreeMap<(OffsetDateTime, String), PageActivity>,
+    active_users: BTreeMap<(Audience, Uuid), OffsetDateTime>,
 }
 
 impl MemoryInner {
@@ -871,6 +886,35 @@ impl OpsStore for MemoryOpsStore {
         Ok(LogPage { logs: page, total })
     }
 
+    async fn record_active_users(&self, users: &[ActiveUser]) -> anyhow::Result<()> {
+        let mut inner = self.lock();
+        for user in users {
+            inner
+                .active_users
+                .entry((user.audience, user.user_id))
+                .and_modify(|last_seen| *last_seen = user.last_seen_at.max(*last_seen))
+                .or_insert(user.last_seen_at);
+        }
+        Ok(())
+    }
+
+    async fn online_users(
+        &self,
+        since: OffsetDateTime,
+        excluded: &[Uuid],
+    ) -> anyhow::Result<OnlineUsers> {
+        let mut online = OnlineUsers::default();
+        for ((audience, user_id), last_seen) in &self.lock().active_users {
+            if *last_seen >= since && !excluded.contains(user_id) {
+                match audience {
+                    Audience::Frontend => online.frontend += 1,
+                    Audience::Admin => online.admin += 1,
+                }
+            }
+        }
+        Ok(online)
+    }
+
     async fn purge(&self, now: OffsetDateTime) -> anyhow::Result<PurgeCounts> {
         let mut inner = self.lock();
         let minutes_before = inner.minutes.len();
@@ -893,7 +937,12 @@ impl OpsStore for MemoryOpsStore {
         inner
             .pages
             .retain(|(minute, _), _| *minute >= now - Retention::MINUTE);
+        let active_before = inner.active_users.len();
+        inner
+            .active_users
+            .retain(|_, last_seen| *last_seen >= now - Retention::ACTIVE_USERS);
         Ok(PurgeCounts {
+            active_users: (active_before - inner.active_users.len()) as u64,
             pages: (pages_before - inner.pages.len()) as u64,
             gauges: (gauges_before - inner.gauges.len()) as u64,
             markers: (markers_before - inner.markers.len()) as u64,

@@ -111,18 +111,13 @@ expression: spec
               "$ref": "#/components/schemas/ResourceUse"
             },
             "type": "array"
-          },
-          "too_few_requests": {
-            "description": "最近几分钟请求太少:错误率、响应时间再难看也不据此下结论。",
-            "type": "boolean"
           }
         },
         "required": [
           "status",
           "issues",
           "parts",
-          "tightest",
-          "too_few_requests"
+          "tightest"
         ],
         "type": "object"
       },
@@ -1174,7 +1169,9 @@ expression: spec
           "database_connections",
           "database_lock_waiters",
           "database_bytes",
-          "redis_memory_bytes"
+          "redis_memory_bytes",
+          "online_frontend_users",
+          "online_admin_users"
         ],
         "type": "string"
       },
@@ -1182,7 +1179,8 @@ expression: spec
         "description": "看哪一组读数。",
         "enum": [
           "server",
-          "database"
+          "database",
+          "users"
         ],
         "type": "string"
       },
@@ -1370,6 +1368,7 @@ expression: spec
             "type": "integer"
           },
           "in_flight": {
+            "description": "并发数:这一格里同时在处理的请求最多有几个。",
             "format": "int64",
             "type": "integer"
           },
@@ -2147,6 +2146,17 @@ expression: spec
               "$ref": "#/components/schemas/InstanceReport"
             },
             "type": "array"
+          },
+          "online": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/OnlineUsers",
+                "description": "在线人数:最近 5 分钟有请求的登录用户,不含系统所有者。空 = 还没数过,或者刚才没数成。"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -2334,6 +2344,26 @@ expression: spec
           "failed"
         ],
         "type": "string"
+      },
+      "OnlineUsers": {
+        "description": "在线人数。不含隐藏账号(系统所有者)。",
+        "properties": {
+          "admin": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "frontend": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "frontend",
+          "admin"
+        ],
+        "type": "object"
       },
       "OutboxStatus": {
         "description": "outbox relay(把发件箱里的事件发到 JetStream)。",

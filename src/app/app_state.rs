@@ -693,7 +693,8 @@ impl AppState {
         let watch = MonitoringWatch::new(
             config.host_report_dir.clone(),
             ops_pool.map(DatabaseInspector::new),
-        );
+        )
+        .with_online_users(hidden_accounts.clone());
 
         Ok(AssembledApp {
             state: Self::new(AppComponents {

@@ -229,12 +229,6 @@ fn slow_responses_need_enough_requests() {
 }
 
 #[test]
-fn says_when_there_are_too_few_requests_to_judge() {
-    assert!(assess(&[with_errors(19, 0)], None).too_few_requests);
-    assert!(!assess(&[with_errors(19, 0), with_errors(20, 0)], None).too_few_requests);
-}
-
-#[test]
 fn one_broken_dependency_is_reported_once() {
     let check = |name: &str, required| DependencyCheck {
         name: name.into(),
