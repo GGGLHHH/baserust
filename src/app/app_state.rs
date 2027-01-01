@@ -14,6 +14,7 @@ use crate::app::adapters::{
     InProcessProfileDirectory, InProcessUserDirectory, MemberSearchAdapter, SearchIndexAdapter,
 };
 use crate::app::monitoring::MonitoringSetup;
+use crate::app::monitoring_watch::MonitoringWatch;
 use crate::app::probes::{ProbePool, Probes};
 use crate::app::router::Mount;
 use crate::app::seed::{self, IdmSeedRepos, SeedData};
@@ -44,6 +45,7 @@ use crate::infra::config::{
     Config, DEVELOPMENT_JWT_PRIVATE_KEY_PEM, DEVELOPMENT_JWT_PUBLIC_KEY_PEM, SmsProvider,
 };
 use crate::infra::jet_stream_publisher::{DurableConsumer, JetStreamPublisher};
+use crate::infra::monitor::database_report::DatabaseInspector;
 use crate::infra::monitor::pg_ops_store::PgOpsStore;
 use crate::infra::monitor::store::{MemoryOpsStore, OpsStore};
 use crate::infra::outbox::{EventPublisher, OutboxRelay, OutboxSource};
@@ -52,6 +54,7 @@ use crate::infra::redis_cache_store::RedisCacheStore;
 use crate::infra::redis_client::RedisClient;
 use crate::infra::s3_object_store::{PresignUrlStyle, S3ObjectStore, S3Settings};
 use crate::infra::table_retention::{RetainedTable, TableRetention};
+use crate::infra::telemetry;
 use crate::kernel::account_platform_roles::AccountPlatformRoles;
 use crate::kernel::authorization::Policy;
 use crate::kernel::cache::{Cache, CacheStore};
@@ -635,6 +638,7 @@ impl AppState {
             AuthRetentionJob::new(
                 Arc::new(PgAuthEventRepo::new(pool.clone())) as Arc<dyn AuthEventRepo>
             )
+            .on_finished(|deleted| telemetry::task_ran("auth_event_retention", Some(deleted)))
         });
 
         // 保留期清理由持有该 schema 的进程做;app 的发件箱走 system 池(后台任务,spec §4.4)。
@@ -682,7 +686,15 @@ impl AppState {
         .into_iter()
         .filter_map(|(name, pool)| pool.clone().map(|pool| ProbePool { name, pool }))
         .collect();
-        let probes = Probes::new(probe_pools, probe_nats, redis.clone());
+        let mut probes = Probes::new(probe_pools, probe_nats, redis.clone());
+        if let Some(endpoint) = &config.s3_endpoint {
+            probes = probes.with_object_storage(endpoint);
+        }
+        let watch = MonitoringWatch::new(
+            config.host_report_dir.clone(),
+            ops_pool.map(DatabaseInspector::new),
+        )
+        .with_online_users(hidden_accounts.clone());
 
         Ok(AssembledApp {
             state: Self::new(AppComponents {
@@ -699,7 +711,9 @@ impl AppState {
                 cache: Cache::new(cache_store),
                 redis,
                 probes,
-                monitoring: MonitoringSetup::new(config, mount).with_store(ops_store),
+                monitoring: MonitoringSetup::new(config, mount)
+                    .with_store(ops_store)
+                    .with_watch(watch),
                 cookie_secure: config.app_environment.is_production(),
                 policy,
                 token_verifier,

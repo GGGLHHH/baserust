@@ -6,12 +6,16 @@ use serde_json::Value;
 use sqlx::postgres::PgRow;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool, Postgres, QueryBuilder, Row};
 use time::{Duration, OffsetDateTime};
+use uuid::Uuid;
 
+use super::active_users::{ActiveUser, Audience, OnlineUsers};
+use super::gauge::{Gauge, GaugeReading, GaugeRow};
 use super::histogram::{Histogram, SLOTS};
+use super::marker::Marker;
 use super::store::{
     DbOperationTotals, InstanceDbOperationTotals, InstanceRouteTotals, LogEntry, LogPage, LogQuery,
-    MinuteRecord, OpsStore, PeriodTotals, PurgeCounts, Retention, RouteTotals, SeriesRow, Service,
-    Severity, StoredLog, Tier, hour_start,
+    MinuteRecord, OpsStore, PageActivity, PageRow, PeriodTotals, PurgeCounts, Retention,
+    RouteTotals, SeriesRow, Service, Severity, StoredLog, Tier, hour_start, minute_start,
 };
 use crate::infra::offset_window::{OffsetWindow, ScanFrom, total_from_page};
 use crate::infra::page_gathering::{
@@ -137,6 +141,13 @@ async fn upsert_totals(
         .execute(connection)
         .await
         .map(|_| ())
+}
+
+fn page_table(tier: Tier) -> &'static str {
+    match tier {
+        Tier::Minute => "page_minute",
+        Tier::Hour => "page_hour",
+    }
 }
 
 /// `sum(列)`,别名就是列名。
@@ -723,6 +734,207 @@ impl OpsStore for PgOpsStore {
         Ok(totals?)
     }
 
+    async fn record_gauges(
+        &self,
+        at: OffsetDateTime,
+        readings: &[GaugeReading],
+    ) -> anyhow::Result<()> {
+        if readings.is_empty() {
+            return Ok(());
+        }
+        let names: Vec<&str> = readings
+            .iter()
+            .map(|reading| reading.gauge.as_str())
+            .collect();
+        let values: Vec<f64> = readings.iter().map(|reading| reading.value).collect();
+        let mut transaction = self.pool.begin().await?;
+        for (table, bucket) in [
+            ("gauge_minute", minute_start(at)),
+            ("gauge_hour", hour_start(at)),
+        ] {
+            // 表名只来自上面两个常量。
+            sqlx::query(AssertSqlSafe(format!(
+                "insert into {table} (gauge, bucket, value) \
+                 select gauge, $1, value from unnest($2::text[], $3::double precision[]) as reading (gauge, value) \
+                 order by gauge \
+                 on conflict (gauge, bucket) do update set value = greatest({table}.value, excluded.value)"
+            )))
+            .bind(bucket)
+            .bind(&names)
+            .bind(&values)
+            .execute(&mut *transaction)
+            .await?;
+        }
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    async fn gauge_series(
+        &self,
+        tier: Tier,
+        range: TimeRange,
+        step: Duration,
+        gauges: &[Gauge],
+    ) -> anyhow::Result<Vec<GaugeRow>> {
+        let table = match tier {
+            Tier::Minute => "gauge_minute",
+            Tier::Hour => "gauge_hour",
+        };
+        let names: Vec<&str> = gauges.iter().map(|gauge| gauge.as_str()).collect();
+        // 表名来自上面的 match(常量),其余是绑定参数。
+        let rows = sqlx::query(AssertSqlSafe(format!(
+            r#"select gauge, date_bin(make_interval(secs => $3), bucket, $1) as bucket, max(value) as value
+               from {table} where gauge = any($4) and bucket >= $1 and bucket < $2
+               group by 1, 2 order by gauge collate "C", 2"#
+        )))
+        .bind(range.from)
+        .bind(range.to)
+        .bind(step.as_seconds_f64())
+        .bind(&names)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                let name: String = row.try_get("gauge")?;
+                Ok(GaugeRow {
+                    gauge: name.parse()?,
+                    bucket: row.try_get("bucket")?,
+                    value: row.try_get("value")?,
+                })
+            })
+            .collect()
+    }
+
+    async fn record_markers(&self, markers: &[Marker]) -> anyhow::Result<()> {
+        if markers.is_empty() {
+            return Ok(());
+        }
+        let times: Vec<OffsetDateTime> = markers.iter().map(|marker| marker.at).collect();
+        let kinds: Vec<&str> = markers.iter().map(|marker| marker.kind.as_str()).collect();
+        let labels: Vec<&str> = markers.iter().map(|marker| marker.label.as_str()).collect();
+        sqlx::query(
+            "insert into marker (at, kind, label) \
+             select * from unnest($1::timestamptz[], $2::text[], $3::text[]) on conflict do nothing",
+        )
+        .bind(&times)
+        .bind(&kinds)
+        .bind(&labels)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn markers(&self, range: TimeRange) -> anyhow::Result<Vec<Marker>> {
+        let rows = sqlx::query(
+            r#"select at, kind, label from marker where at >= $1 and at < $2
+               order by at, kind collate "C", label collate "C""#,
+        )
+        .bind(range.from)
+        .bind(range.to)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                let kind: String = row.try_get("kind")?;
+                Ok(Marker {
+                    at: row.try_get("at")?,
+                    kind: kind.parse()?,
+                    label: row.try_get("label")?,
+                })
+            })
+            .collect()
+    }
+
+    async fn record_pages(&self, at: OffsetDateTime, pages: &[PageActivity]) -> anyhow::Result<()> {
+        let mut transaction = self.pool.begin().await?;
+        for (table, bucket) in [
+            ("page_minute", minute_start(at)),
+            ("page_hour", hour_start(at)),
+        ] {
+            // 表名只来自上面两个常量。
+            let sql = format!(
+                "insert into {table} (page, bucket, load_buckets, errors) values ($1, $2, $3, $4) \
+                 on conflict (page, bucket) do update set \
+                   load_buckets = add_buckets({table}.load_buckets, excluded.load_buckets), \
+                   errors = {table}.errors + excluded.errors"
+            );
+            for visited in pages {
+                sqlx::query(AssertSqlSafe(sql.clone()))
+                    .bind(&visited.page)
+                    .bind(bucket)
+                    .bind(visited.load.counts())
+                    .bind(saturating_i64(visited.errors))
+                    .execute(&mut *transaction)
+                    .await?;
+            }
+        }
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    async fn page_series(
+        &self,
+        tier: Tier,
+        range: TimeRange,
+        step: Duration,
+    ) -> anyhow::Result<Vec<PageRow>> {
+        // 表名来自 `page_table`(常量),其余是绑定参数。哪一边的规则同 `Audience::of_page`。
+        let rows = sqlx::query(AssertSqlSafe(format!(
+            "select date_bin(make_interval(secs => $3), bucket, $1) as bucket, \
+                    case when page = '/admin' or page like '/admin/%' then 'admin' \
+                         when page like '/%' then 'frontend' end as audience, {}, {} from {} \
+             where bucket >= $1 and bucket < $2 group by 1, 2 order by 1, 2 desc nulls first",
+            bucket_totals("load_buckets"),
+            total("errors"),
+            page_table(tier),
+        )))
+        .bind(range.from)
+        .bind(range.to)
+        .bind(step.as_seconds_f64())
+        .fetch_all(&self.pool)
+        .await?;
+        let series: sqlx::Result<Vec<PageRow>> = rows
+            .iter()
+            .map(|row| {
+                let load_buckets: Vec<i64> = row.try_get("load_buckets")?;
+                let audience: Option<String> = row.try_get("audience")?;
+                Ok(PageRow {
+                    bucket: row.try_get("bucket")?,
+                    audience: audience.and_then(|name| name.parse().ok()),
+                    load: Histogram::from_counts(&load_buckets),
+                    errors: non_negative_u64(row.try_get("errors")?),
+                })
+            })
+            .collect();
+        Ok(series?)
+    }
+
+    async fn page_totals(&self, tier: Tier, range: TimeRange) -> anyhow::Result<Vec<PageActivity>> {
+        let rows = sqlx::query(AssertSqlSafe(format!(
+            r#"select page, {}, {} from {} where bucket >= $1 and bucket < $2
+               group by page order by page collate "C""#,
+            bucket_totals("load_buckets"),
+            total("errors"),
+            page_table(tier),
+        )))
+        .bind(range.from)
+        .bind(range.to)
+        .fetch_all(&self.pool)
+        .await?;
+        let totals: sqlx::Result<Vec<PageActivity>> = rows
+            .iter()
+            .map(|row| {
+                let load_buckets: Vec<i64> = row.try_get("load_buckets")?;
+                Ok(PageActivity {
+                    page: row.try_get("page")?,
+                    load: Histogram::from_counts(&load_buckets),
+                    errors: non_negative_u64(row.try_get("errors")?),
+                })
+            })
+            .collect();
+        Ok(totals?)
+    }
+
     async fn logs(&self, query: &LogQuery) -> anyhow::Result<LogPage> {
         let mut connection = self.pool.acquire().await?;
         if query.query.is_none() {
@@ -745,6 +957,54 @@ impl OpsStore for PgOpsStore {
         })
     }
 
+    async fn record_active_users(&self, users: &[ActiveUser]) -> anyhow::Result<()> {
+        if users.is_empty() {
+            return Ok(());
+        }
+        let audiences: Vec<&str> = users.iter().map(|user| user.audience.as_str()).collect();
+        let ids: Vec<Uuid> = users.iter().map(|user| user.user_id).collect();
+        let times: Vec<OffsetDateTime> = users.iter().map(|user| user.last_seen_at).collect();
+        // 按主键排好再写:几个进程同时写同一批人,加锁的先后一致,不会互相等。
+        sqlx::query(
+            "insert into active_user (audience, user_id, last_seen_at) \
+             select * from unnest($1::text[], $2::uuid[], $3::timestamptz[]) as seen (audience, user_id, last_seen_at) \
+             order by audience, user_id \
+             on conflict (audience, user_id) do update \
+             set last_seen_at = greatest(active_user.last_seen_at, excluded.last_seen_at)",
+        )
+        .bind(&audiences)
+        .bind(&ids)
+        .bind(&times)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn online_users(
+        &self,
+        since: OffsetDateTime,
+        excluded: &[Uuid],
+    ) -> anyhow::Result<OnlineUsers> {
+        let rows = sqlx::query(
+            "select audience, count(*) as users from active_user \
+             where last_seen_at >= $1 and user_id <> all($2) group by audience",
+        )
+        .bind(since)
+        .bind(excluded)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut online = OnlineUsers::default();
+        for row in &rows {
+            let audience: String = row.try_get("audience")?;
+            let users = non_negative_u64(row.try_get("users")?);
+            match audience.parse()? {
+                Audience::Frontend => online.frontend = users,
+                Audience::Admin => online.admin = users,
+            }
+        }
+        Ok(online)
+    }
+
     async fn purge(&self, now: OffsetDateTime) -> anyhow::Result<PurgeCounts> {
         let minutes = self
             .delete_expired("metric_minute", "bucket", now - Retention::MINUTE)
@@ -761,7 +1021,29 @@ impl OpsStore for PgOpsStore {
         let logs = self
             .delete_expired("log_record", "ts", now - Retention::LOGS)
             .await?;
+        let gauge_minutes = self
+            .delete_expired("gauge_minute", "bucket", now - Retention::MINUTE)
+            .await?;
+        let gauge_hours = self
+            .delete_expired("gauge_hour", "bucket", now - Retention::HOUR)
+            .await?;
+        let markers = self
+            .delete_expired("marker", "at", now - Retention::HOUR)
+            .await?;
+        let page_minutes = self
+            .delete_expired("page_minute", "bucket", now - Retention::MINUTE)
+            .await?;
+        let page_hours = self
+            .delete_expired("page_hour", "bucket", now - Retention::HOUR)
+            .await?;
+        let active_users = self
+            .delete_expired("active_user", "last_seen_at", now - Retention::ACTIVE_USERS)
+            .await?;
         Ok(PurgeCounts {
+            active_users,
+            pages: page_minutes + page_hours,
+            gauges: gauge_minutes + gauge_hours,
+            markers,
             minutes,
             hours,
             details: routes + db_operations,

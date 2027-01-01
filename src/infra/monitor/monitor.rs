@@ -5,16 +5,20 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use std::{cmp, mem};
+use std::{cmp, iter, mem};
 
 use metrics_process::collector;
-use time::OffsetDateTime;
+use time::{Duration as TimeDuration, OffsetDateTime};
 
+use super::active_users::Audience;
+use super::assessment::SLOW_MS;
 use super::histogram::Histogram;
 use super::lock_or_reset;
+use super::logs::SLOW_REQUEST;
 use super::report::{
     DbOperationStats, DependencyCheck, HistoryPoint, InstanceReport, InstanceRole, OutboxStatus,
-    PoolStatus, ProcessStatus, ProjectorStatus, RouteStats, SseStatus, TrafficSummary,
+    PoolStatus, ProcessStatus, ProjectorStatus, RecentTraffic, RouteStats, SideTraffic, SseStatus,
+    TaskStatus, TrafficSummary,
 };
 use super::store::{DbOperationTotals, MinuteRecord, PeriodTotals, RouteTotals};
 
@@ -22,11 +26,22 @@ use super::store::{DbOperationTotals, MinuteRecord, PeriodTotals, RouteTotals};
 pub const SAMPLE_INTERVAL: Duration = Duration::from_secs(15);
 /// 内存里保留多久。
 pub const RETENTION: Duration = Duration::from_secs(3600);
+/// 「最近」是多久([`RecentTraffic`])。太短,请求少的时候一两个错误就把比例顶上去;太长,出事了半天才看得出来。
+const RECENT: Duration = Duration::from_secs(300);
+/// 出错(变慢)的时刻隔了这么久没再出现,就算另一回事。
+const SAME_INCIDENT: TimeDuration = TimeDuration::minutes(5);
+/// 后台任务的重启次数统计多久以内的。
+const RESTARTS_COUNTED: TimeDuration = TimeDuration::hours(24);
 /// 环形缓冲容量:保留期内的快照数 + 1 个基线。
 const CAPACITY: usize = (RETENTION.as_secs() / SAMPLE_INTERVAL.as_secs()) as usize + 1;
 
 /// 没匹配上任何路由的请求(404 扫描等)统一记成这个,防止任意 URL 把统计表撑爆。
 pub const UNMATCHED_ROUTE: &str = "unmatched";
+
+/// 客户端没等到结果就断开了(HTTP 没有这个状态码,沿用 nginx 的写法)。
+pub const CLIENT_CLOSED_REQUEST: u16 = 499;
+/// 我们自己超时放弃的。
+const REQUEST_TIMEOUT: u16 = 408;
 
 /// 进程全局单例。
 #[must_use]
@@ -42,12 +57,17 @@ struct RouteKey {
     route: String,
 }
 
+/// 分前台后台、分路由的累计。
+type Routes = BTreeMap<(Audience, RouteKey), RouteAccumulator>;
+
 /// 单个路由的累计计数。
 #[derive(Clone, Copy, Debug, Default)]
 struct RouteAccumulator {
     requests: u64,
     errors_4xx: u64,
     errors_5xx: u64,
+    /// 等了很久([`SLOW_REQUEST`])也没有结果的:客户端走了,或者我们超时放弃了。
+    unanswered: u64,
     latency: Histogram,
 }
 
@@ -57,7 +77,31 @@ impl RouteAccumulator {
             requests: self.requests.saturating_sub(earlier.requests),
             errors_4xx: self.errors_4xx.saturating_sub(earlier.errors_4xx),
             errors_5xx: self.errors_5xx.saturating_sub(earlier.errors_5xx),
+            unanswered: self.unanswered.saturating_sub(earlier.unanswered),
             latency: self.latency.since(&earlier.latency),
+        }
+    }
+
+    fn summary(&self) -> TrafficSummary {
+        TrafficSummary {
+            requests: self.requests,
+            errors_4xx: self.errors_4xx,
+            errors_5xx: self.errors_5xx,
+            p50_ms: self.latency.quantile(0.5),
+            p95_ms: self.latency.quantile(0.95),
+            p99_ms: self.latency.quantile(0.99),
+        }
+    }
+
+    fn route_stats(&self, key: &RouteKey) -> RouteStats {
+        RouteStats {
+            method: key.method.clone(),
+            route: key.route.clone(),
+            requests: self.requests,
+            errors_4xx: self.errors_4xx,
+            errors_5xx: self.errors_5xx,
+            p50_ms: self.latency.quantile(0.5),
+            p95_ms: self.latency.quantile(0.95),
         }
     }
 
@@ -65,6 +109,7 @@ impl RouteAccumulator {
         self.requests += other.requests;
         self.errors_4xx += other.errors_4xx;
         self.errors_5xx += other.errors_5xx;
+        self.unanswered += other.unanswered;
         self.latency.add(&other.latency);
     }
 }
@@ -95,7 +140,7 @@ struct Snapshot {
     at: OffsetDateTime,
     /// 取自哪一代 live。
     generation: LiveGeneration,
-    routes: BTreeMap<RouteKey, RouteAccumulator>,
+    routes: Routes,
     db_ops: BTreeMap<&'static str, Histogram>,
     /// outbox / projector 的计数,键见 [`counter_key`]。
     counters: BTreeMap<String, u64>,
@@ -129,10 +174,33 @@ struct ProjectorMeta {
     ack_pending: Option<u64>,
 }
 
+/// 一个后台任务的登记信息(同名的合在一起)。
+#[derive(Default)]
+struct TaskMeta {
+    /// 出错停下、还没重启的有几个。
+    stopped: u32,
+    /// 最近的重启时刻,旧的在前。
+    restarts: VecDeque<OffsetDateTime>,
+    last_run_at: Option<OffsetDateTime>,
+    last_count: Option<u64>,
+}
+
+impl TaskMeta {
+    fn forget_old_restarts(&mut self, now: OffsetDateTime) {
+        while self
+            .restarts
+            .front()
+            .is_some_and(|at| *at < now - RESTARTS_COUNTED)
+        {
+            self.restarts.pop_front();
+        }
+    }
+}
+
 /// 埋点写入的累计量与后台任务的登记信息。
 struct Live {
     generation: LiveGeneration,
-    routes: BTreeMap<RouteKey, RouteAccumulator>,
+    routes: Routes,
     db_ops: BTreeMap<&'static str, Histogram>,
     counters: BTreeMap<String, u64>,
     outbox: BTreeMap<&'static str, OutboxMeta>,
@@ -180,6 +248,7 @@ pub struct RequestOutcome<'request> {
     pub method: &'request str,
     /// 路由模板(没匹配上 = [`UNMATCHED_ROUTE`])。
     pub route: &'request str,
+    pub audience: Audience,
     pub status: u16,
     pub elapsed: Duration,
 }
@@ -243,11 +312,15 @@ pub struct ConsumerBacklog {
 pub struct Monitor {
     started_at: OffsetDateTime,
     in_flight: AtomicI64,
+    /// 上次采样以来在途请求最多有几个。高峰常常不到一秒,只在采样那一刻看一眼会漏掉。
+    in_flight_peak: AtomicI64,
     /// `live` 已经换过几代(锁中毒重置的次数),只在持 `live` 锁时递增。
     live_resets: AtomicU64,
     live: Mutex<Live>,
     /// 各 SSE 流当前的连接数。
     sse: Mutex<BTreeMap<&'static str, i64>>,
+    /// 后台任务。中毒 → 清空,任务下一次干活时补回来。
+    tasks: Mutex<BTreeMap<&'static str, TaskMeta>>,
     ring: Mutex<VecDeque<Snapshot>>,
     cpu: Mutex<CpuTracker>,
     /// 每分钟落盘用:上次落盘时的累计快照 + 这一分钟内各次采样读数的最大值。
@@ -352,9 +425,11 @@ impl Monitor {
         Self {
             started_at,
             in_flight: AtomicI64::new(0),
+            in_flight_peak: AtomicI64::new(0),
             live_resets: AtomicU64::new(0),
             live: Mutex::new(Live::new(generation)),
             sse: Mutex::new(BTreeMap::new()),
+            tasks: Mutex::new(BTreeMap::new()),
             ring: Mutex::new(fresh_ring(Snapshot::zero(generation))),
             cpu: Mutex::new(CpuTracker::default()),
             minute: Mutex::new(MinuteState::new(Snapshot::zero(generation))),
@@ -421,7 +496,8 @@ impl Monitor {
 
     /// 请求开始:在途数 +1,返回的守卫丢弃时 -1。
     pub fn request_started(&self) -> InFlightGuard<'_> {
-        self.in_flight.fetch_add(1, Ordering::Relaxed);
+        let in_flight = self.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
+        self.in_flight_peak.fetch_max(in_flight, Ordering::Relaxed);
         InFlightGuard(&self.in_flight)
     }
 
@@ -430,6 +506,7 @@ impl Monitor {
         let RequestOutcome {
             method,
             route,
+            audience,
             status,
             elapsed,
         } = outcome;
@@ -438,8 +515,16 @@ impl Monitor {
             method: method.to_owned(),
             route: route.to_owned(),
         };
-        let accumulator = live.routes.entry(key).or_default();
+        let accumulator = live.routes.entry((audience, key)).or_default();
         accumulator.requests += 1;
+        let gave_up = status == CLIENT_CLOSED_REQUEST;
+        if gave_up && elapsed < SLOW_REQUEST {
+            // 一闪而过就换了页:不是出错,也不知道本来要多久。
+            return;
+        }
+        if gave_up || status == REQUEST_TIMEOUT {
+            accumulator.unanswered += 1;
+        }
         match status {
             400..=499 => accumulator.errors_4xx += 1,
             500..=599 => accumulator.errors_5xx += 1,
@@ -545,6 +630,57 @@ impl Monitor {
         }
     }
 
+    // ── 后台任务 ──
+
+    fn tasks(&self) -> MutexGuard<'_, BTreeMap<&'static str, TaskMeta>> {
+        lock_or_reset(&self.tasks, BTreeMap::new)
+    }
+
+    /// 任务第一次启动:没干过活也在页面上占一行。
+    pub fn task_registered(&self, name: &'static str) {
+        self.tasks().entry(name).or_default();
+    }
+
+    /// 任务出错停下了。
+    pub fn task_failed(&self, name: &'static str) {
+        self.tasks().entry(name).or_default().stopped += 1;
+    }
+
+    /// 停下的任务重新启动了。
+    pub fn task_restarted(&self, name: &'static str) {
+        let now = OffsetDateTime::now_utc();
+        let mut tasks = self.tasks();
+        let task = tasks.entry(name).or_default();
+        task.stopped = task.stopped.saturating_sub(1);
+        task.restarts.push_back(now);
+        task.forget_old_restarts(now);
+    }
+
+    /// 任务干完了一轮活;`count` = 处理了多少条(没有这个说法的不给)。
+    pub fn task_ran(&self, name: &'static str, count: Option<u64>) {
+        let mut tasks = self.tasks();
+        let task = tasks.entry(name).or_default();
+        task.last_run_at = Some(OffsetDateTime::now_utc());
+        task.last_count = count;
+    }
+
+    fn task_statuses(&self, now: OffsetDateTime) -> Vec<TaskStatus> {
+        self.tasks()
+            .iter_mut()
+            .map(|(name, task)| {
+                task.forget_old_restarts(now);
+                TaskStatus {
+                    name: (*name).to_owned(),
+                    running: task.stopped == 0,
+                    restarts: task.restarts.len() as u64,
+                    last_restart_at: task.restarts.back().copied(),
+                    last_run_at: task.last_run_at,
+                    last_count: task.last_count,
+                }
+            })
+            .collect()
+    }
+
     // ── 采样 / 报告 ──
 
     /// 采一次进程资源;[`CpuUsage::Refresh`] 时用与上次采样的差算 CPU 占用。
@@ -613,7 +749,13 @@ impl Monitor {
     /// 存一份累计快照(采样任务每 [`SAMPLE_INTERVAL`] 调一次)。
     pub fn sample(&self, pools: &[PoolStatus]) {
         let process = self.process_status(CpuUsage::Refresh);
-        let snapshot = self.snapshot(OffsetDateTime::now_utc(), pools, &process);
+        let mut snapshot = self.snapshot(OffsetDateTime::now_utc(), pools, &process);
+        let gauges = &mut snapshot.gauges;
+        // 还没处理完的请求算进下一段的高峰。
+        let peak = self
+            .in_flight_peak
+            .swap(gauges.in_flight, Ordering::Relaxed);
+        gauges.in_flight = gauges.in_flight.max(peak);
         self.minute_for(&snapshot).0.peak.observe(&snapshot.gauges);
         let (mut ring, alignment) = self.ring_for(&snapshot);
         // Rebased:这份快照已经是基线;Stale:过时快照,不进缓冲。
@@ -625,13 +767,14 @@ impl Monitor {
         }
     }
 
-    /// 取出自上次以来的增量,作为 `bucket` 这一分钟的落盘记录(落盘任务每分钟调一次)。
+    /// 取出自上次以来的增量,作为 `bucket` 这一分钟的落盘记录(落盘任务每分钟调一次):整个进程一份在最前,
+    /// 前台、后台各一份只有请求(进程名见 [`Audience::instance_name`])。
     pub fn take_minute(
         &self,
         instance: &str,
         bucket: OffsetDateTime,
         pools: &[PoolStatus],
-    ) -> MinuteRecord {
+    ) -> Vec<MinuteRecord> {
         let process = self.process_status(CpuUsage::KeepLast);
         let current = self.snapshot(OffsetDateTime::now_utc(), pools, &process);
         let (mut minute, alignment) = self.minute_for(&current);
@@ -647,21 +790,31 @@ impl Monitor {
         };
         drop(minute);
 
-        let total = delta.route_total();
         let db = delta.db_total();
-        let routes: Vec<RouteTotals> = delta
-            .routes
-            .iter()
-            .filter(|(_, accumulator)| accumulator.requests > 0)
-            .map(|(key, accumulator)| RouteTotals {
-                method: key.method.clone(),
-                route: key.route.clone(),
-                requests: accumulator.requests,
-                errors_4xx: accumulator.errors_4xx,
-                errors_5xx: accumulator.errors_5xx,
-                latency: accumulator.latency,
-            })
-            .collect();
+        let requests_of = |side: Option<Audience>| -> (PeriodTotals, Vec<RouteTotals>) {
+            let total = delta.route_total(side);
+            let routes = delta
+                .routes_of(side)
+                .into_iter()
+                .map(|(key, accumulator)| RouteTotals {
+                    method: key.method.clone(),
+                    route: key.route.clone(),
+                    requests: accumulator.requests,
+                    errors_4xx: accumulator.errors_4xx,
+                    errors_5xx: accumulator.errors_5xx,
+                    latency: accumulator.latency,
+                })
+                .collect();
+            let totals = PeriodTotals {
+                requests: total.requests,
+                errors_4xx: total.errors_4xx,
+                errors_5xx: total.errors_5xx,
+                latency: total.latency,
+                ..Default::default()
+            };
+            (totals, routes)
+        };
+        let (requests, routes) = requests_of(None);
         let db_operations: Vec<DbOperationTotals> = delta
             .db_ops
             .iter()
@@ -671,14 +824,10 @@ impl Monitor {
                 latency: *histogram,
             })
             .collect();
-        MinuteRecord {
+        let whole = MinuteRecord {
             instance: instance.to_owned(),
             bucket,
             totals: PeriodTotals {
-                requests: total.requests,
-                errors_4xx: total.errors_4xx,
-                errors_5xx: total.errors_5xx,
-                latency: total.latency,
                 db_calls: db.total(),
                 db_latency: db,
                 outbox_published: delta.counter_sum("outbox", "published"),
@@ -692,10 +841,22 @@ impl Monitor {
                 projector_pending_max: peak.projector_pending,
                 rss_bytes_max: peak.rss_bytes,
                 cpu_percent_max: peak.cpu_percent,
+                ..requests
             },
             routes,
             db_operations,
-        }
+        };
+        let sides = Audience::ALL.map(|side| {
+            let (totals, routes) = requests_of(Some(side));
+            MinuteRecord {
+                instance: side.instance_name(instance),
+                bucket,
+                totals,
+                routes,
+                db_operations: Vec::new(),
+            }
+        });
+        iter::once(whole).chain(sides).collect()
     }
 
     /// 本进程的监控报告。`checks` / `pools` 由调用方(组合根,持有探针)现查现给。
@@ -722,12 +883,51 @@ impl Monitor {
         } else {
             Delta::between(&current, baseline)
         };
-        let history: Vec<HistoryPoint> = ring
+        let steps: Vec<(&Snapshot, Delta)> = ring
             .iter()
             .zip(ring.iter().skip(1))
-            .map(|(earlier, later)| Delta::between(later, earlier).history_point(later))
+            .map(|(earlier, later)| (later, Delta::between(later, earlier)))
+            .collect();
+        let history: Vec<HistoryPoint> = steps
+            .iter()
+            .map(|(later, delta)| delta.history_point(later))
             .collect();
         let window_seconds = (now - baseline.at).whole_seconds().max(0) as u64;
+        // 5 分钟前的那份快照;进程起来还不到 5 分钟就是最老的那份。
+        let recent_baseline = ring
+            .iter()
+            .rev()
+            .find(|snapshot| snapshot.at <= now - RECENT)
+            .unwrap_or(baseline);
+        let recent_delta = if alignment == Alignment::Stale {
+            Delta::empty()
+        } else {
+            Delta::between(&current, recent_baseline)
+        };
+        let recent_of = |side| RecentTraffic {
+            window_seconds: (now - recent_baseline.at).whole_seconds().max(0) as u64,
+            ..recent_delta.recent_traffic(side)
+        };
+        let recent = recent_of(None);
+        let sides = Audience::ALL
+            .map(|audience| {
+                let moments: Vec<(OffsetDateTime, RouteAccumulator)> = steps
+                    .iter()
+                    .map(|(later, delta)| (later.at, delta.route_total(Some(audience))))
+                    .collect();
+                SideTraffic {
+                    audience,
+                    recent: recent_of(Some(audience)),
+                    routes: window.route_stats(Some(audience)),
+                    failing_since: since_when(&moments, |total| total.errors_5xx > 0),
+                    unanswered_since: since_when(&moments, |total| total.unanswered > 0),
+                    slow_since: since_when(&moments, |total| {
+                        total.latency.quantile(0.95).unwrap_or_default() > SLOW_MS
+                    }),
+                }
+            })
+            .into();
+        drop(steps);
         drop(ring);
 
         let live = self.live();
@@ -764,22 +964,8 @@ impl Monitor {
             })
             .collect();
 
-        let total = window.route_total();
-        let mut routes: Vec<RouteStats> = window
-            .routes
-            .iter()
-            .filter(|(_, accumulator)| accumulator.requests > 0)
-            .map(|(key, accumulator)| RouteStats {
-                method: key.method.clone(),
-                route: key.route.clone(),
-                requests: accumulator.requests,
-                errors_4xx: accumulator.errors_4xx,
-                errors_5xx: accumulator.errors_5xx,
-                p50_ms: accumulator.latency.quantile(0.5),
-                p95_ms: accumulator.latency.quantile(0.95),
-            })
-            .collect();
-        routes.sort_by(|a, b| b.requests.cmp(&a.requests).then(a.route.cmp(&b.route)));
+        let total = window.route_total(None);
+        let routes = window.route_stats(None);
         let mut db_operations: Vec<DbOperationStats> = window
             .db_ops
             .iter()
@@ -807,26 +993,37 @@ impl Monitor {
             in_flight: current.gauges.in_flight,
             pools,
             sse,
-            traffic: TrafficSummary {
-                requests: total.requests,
-                errors_4xx: total.errors_4xx,
-                errors_5xx: total.errors_5xx,
-                p50_ms: total.latency.quantile(0.5),
-                p95_ms: total.latency.quantile(0.95),
-                p99_ms: total.latency.quantile(0.99),
-            },
+            traffic: total.summary(),
+            recent,
             routes,
+            sides,
             db_operations,
             outbox,
             projectors,
+            tasks: self.task_statuses(now),
             history,
         }
     }
 }
 
+/// 这一轮从什么时候开始:从最近往回找,中间隔了 [`SAME_INCIDENT`] 没出现就停。
+fn since_when(
+    moments: &[(OffsetDateTime, RouteAccumulator)],
+    happened: impl Fn(&RouteAccumulator) -> bool,
+) -> Option<OffsetDateTime> {
+    let mut started: Option<OffsetDateTime> = None;
+    for (at, _) in moments.iter().rev().filter(|(_, total)| happened(total)) {
+        if started.is_some_and(|later| later - *at > SAME_INCIDENT) {
+            break;
+        }
+        started = Some(*at);
+    }
+    started
+}
+
 /// 两份累计快照之差。
 struct Delta {
-    routes: BTreeMap<RouteKey, RouteAccumulator>,
+    routes: Routes,
     db_ops: BTreeMap<&'static str, Histogram>,
     counters: BTreeMap<String, u64>,
 }
@@ -887,12 +1084,57 @@ impl Delta {
             .sum()
     }
 
-    fn route_total(&self) -> RouteAccumulator {
+    /// 有请求的各路由;`None` = 两边合在一起。
+    fn routes_of(&self, side: Option<Audience>) -> BTreeMap<&RouteKey, RouteAccumulator> {
+        let mut routes: BTreeMap<&RouteKey, RouteAccumulator> = BTreeMap::new();
+        for ((audience, key), accumulator) in &self.routes {
+            if accumulator.requests > 0 && side.is_none_or(|side| side == *audience) {
+                routes.entry(key).or_default().add(accumulator);
+            }
+        }
+        routes
+    }
+
+    fn route_total(&self, side: Option<Audience>) -> RouteAccumulator {
         let mut total = RouteAccumulator::default();
-        for accumulator in self.routes.values() {
-            total.add(accumulator);
+        for ((audience, _), accumulator) in &self.routes {
+            if side.is_none_or(|side| side == *audience) {
+                total.add(accumulator);
+            }
         }
         total
+    }
+
+    /// 按请求数降序。
+    fn route_stats(&self, side: Option<Audience>) -> Vec<RouteStats> {
+        let mut routes: Vec<RouteStats> = self
+            .routes_of(side)
+            .into_iter()
+            .map(|(key, accumulator)| accumulator.route_stats(key))
+            .collect();
+        routes.sort_by(|a, b| b.requests.cmp(&a.requests).then(a.route.cmp(&b.route)));
+        routes
+    }
+
+    /// `window_seconds` 由调用方填。
+    fn recent_traffic(&self, side: Option<Audience>) -> RecentTraffic {
+        RecentTraffic {
+            window_seconds: 0,
+            traffic: self.route_total(side).summary(),
+            most_failing: self
+                .routes_of(side)
+                .into_iter()
+                .filter(|(_, accumulator)| accumulator.errors_5xx > 0)
+                .max_by_key(|(_, accumulator)| accumulator.errors_5xx)
+                .map(|(key, accumulator)| accumulator.route_stats(key)),
+            unanswered: self.route_total(side).unanswered,
+            most_unanswered: self
+                .routes_of(side)
+                .into_iter()
+                .filter(|(_, accumulator)| accumulator.unanswered > 0)
+                .max_by_key(|(_, accumulator)| accumulator.unanswered)
+                .map(|(key, accumulator)| accumulator.route_stats(key)),
+        }
     }
 
     fn db_total(&self) -> Histogram {
@@ -904,7 +1146,7 @@ impl Delta {
     }
 
     fn history_point(&self, snapshot: &Snapshot) -> HistoryPoint {
-        let total = self.route_total();
+        let total = self.route_total(None);
         let db = self.db_total();
         let gauges = snapshot.gauges;
         HistoryPoint {
@@ -933,6 +1175,16 @@ mod tests {
     use std::thread;
 
     use super::*;
+
+    /// 整个进程的那一份。
+    fn take_minute(
+        monitor: &Monitor,
+        instance: &str,
+        bucket: OffsetDateTime,
+        pools: &[PoolStatus],
+    ) -> MinuteRecord {
+        monitor.take_minute(instance, bucket, pools).remove(0)
+    }
 
     fn pool(in_use: u32, max: u32) -> PoolStatus {
         PoolStatus {
@@ -964,18 +1216,21 @@ mod tests {
     fn report_counts_requests_by_route_and_status() {
         let monitor = Monitor::new();
         monitor.record_request(RequestOutcome {
+            audience: Audience::Frontend,
             method: "GET",
             route: "/a",
             status: 200,
             elapsed: Duration::from_millis(3),
         });
         monitor.record_request(RequestOutcome {
+            audience: Audience::Frontend,
             method: "GET",
             route: "/a",
             status: 404,
             elapsed: Duration::from_millis(3),
         });
         monitor.record_request(RequestOutcome {
+            audience: Audience::Frontend,
             method: "POST",
             route: "/b",
             status: 500,
@@ -994,6 +1249,7 @@ mod tests {
     fn history_points_are_per_interval_deltas() {
         let monitor = Monitor::new();
         monitor.record_request(RequestOutcome {
+            audience: Audience::Frontend,
             method: "GET",
             route: "/a",
             status: 200,
@@ -1001,12 +1257,14 @@ mod tests {
         });
         monitor.sample(&[pool(1, 10)]);
         monitor.record_request(RequestOutcome {
+            audience: Audience::Frontend,
             method: "GET",
             route: "/a",
             status: 200,
             elapsed: Duration::from_millis(1),
         });
         monitor.record_request(RequestOutcome {
+            audience: Audience::Frontend,
             method: "GET",
             route: "/a",
             status: 200,
@@ -1020,10 +1278,71 @@ mod tests {
         assert_eq!(report.traffic.requests, 3, "窗口内全部请求");
     }
 
+    /// 「最近」只看 5 分钟:一小时窗口里早就过去的错误,不算现在不正常。
+    #[test]
+    fn recent_traffic_forgets_older_requests() {
+        let monitor = Monitor::new();
+        let request = |route, status| {
+            monitor.record_request(RequestOutcome {
+                audience: Audience::Frontend,
+                method: "GET",
+                route,
+                status,
+                elapsed: Duration::from_millis(1),
+            });
+        };
+        request("/old", 500);
+        monitor.sample(&[]);
+        for snapshot in monitor.ring.lock().unwrap().iter_mut() {
+            snapshot.at -= TimeDuration::minutes(6);
+        }
+        request("/new", 500);
+        request("/new", 500);
+        request("/other", 500);
+        request("/fine", 200);
+        let report = monitor.report(InstanceRole::Combined, vec![], vec![]);
+        assert_eq!(report.traffic.errors_5xx, 4);
+        assert_eq!(report.recent.traffic.requests, 4);
+        assert_eq!(report.recent.traffic.errors_5xx, 3);
+        let worst = report.recent.most_failing.unwrap();
+        assert_eq!((worst.route.as_str(), worst.errors_5xx), ("/new", 2));
+    }
+
+    #[test]
+    fn tasks_remember_restarts_for_a_day() {
+        let monitor = Monitor::new();
+        monitor.task_registered("quiet");
+        monitor.task_ran("worker", Some(7));
+        monitor.task_failed("worker");
+        let of = |name: &str| {
+            let report = monitor.report(InstanceRole::App, vec![], vec![]);
+            report
+                .tasks
+                .into_iter()
+                .find(|task| task.name == name)
+                .unwrap()
+        };
+        assert!(of("quiet").running && of("quiet").last_run_at.is_none());
+        assert!(!of("worker").running);
+        monitor.task_restarted("worker");
+        let worker = of("worker");
+        assert!(worker.running);
+        assert_eq!((worker.restarts, worker.last_count), (1, Some(7)));
+        monitor
+            .tasks
+            .lock()
+            .unwrap()
+            .get_mut("worker")
+            .unwrap()
+            .restarts[0] -= TimeDuration::hours(25);
+        assert_eq!(of("worker").restarts, 0);
+    }
+
     #[test]
     fn window_drops_evicted_samples() {
         let monitor = Monitor::new();
         monitor.record_request(RequestOutcome {
+            audience: Audience::Frontend,
             method: "GET",
             route: "/old",
             status: 200,
@@ -1033,6 +1352,7 @@ mod tests {
             monitor.sample(&[]);
         }
         monitor.record_request(RequestOutcome {
+            audience: Audience::Frontend,
             method: "GET",
             route: "/new",
             status: 200,
@@ -1079,12 +1399,14 @@ mod tests {
     fn take_minute_returns_increments_since_last_take() {
         let monitor = Monitor::new();
         monitor.record_request(RequestOutcome {
+            audience: Audience::Frontend,
             method: "GET",
             route: "/a",
             status: 200,
             elapsed: Duration::from_millis(2),
         });
         monitor.record_request(RequestOutcome {
+            audience: Audience::Frontend,
             method: "GET",
             route: "/a",
             status: 503,
@@ -1093,7 +1415,7 @@ mod tests {
         monitor.record_db("pg.widgets.list", Duration::from_millis(3));
         monitor.sample(&[pool(3, 10)]);
         let bucket = OffsetDateTime::now_utc();
-        let first = monitor.take_minute("combined", bucket, &[pool(1, 10)]);
+        let first = take_minute(&monitor, "combined", bucket, &[pool(1, 10)]);
         assert_eq!(first.totals.requests, 2);
         assert_eq!(first.totals.errors_5xx, 1);
         assert_eq!(first.totals.db_calls, 1);
@@ -1102,12 +1424,13 @@ mod tests {
         assert_eq!(first.db_operations[0].operation, "pg.widgets.list");
 
         monitor.record_request(RequestOutcome {
+            audience: Audience::Frontend,
             method: "GET",
             route: "/b",
             status: 200,
             elapsed: Duration::from_millis(2),
         });
-        let second = monitor.take_minute("combined", bucket, &[]);
+        let second = take_minute(&monitor, "combined", bucket, &[]);
         assert_eq!(second.totals.requests, 1, "只含上次之后的增量");
         assert_eq!(second.routes[0].route, "/b");
         assert_eq!(second.totals.pool_in_use_max, 0, "峰值每分钟重置");
@@ -1132,6 +1455,91 @@ mod tests {
         );
     }
 
+    /// 同一个接口两边都调:分开各算各的,合起来是两边之和。
+    #[test]
+    fn sides_are_counted_apart() {
+        let monitor = Monitor::new();
+        let request = |audience, route, status| {
+            monitor.record_request(RequestOutcome {
+                audience,
+                method: "GET",
+                route,
+                status,
+                elapsed: Duration::from_millis(1),
+            });
+        };
+        request(Audience::Frontend, "/shared", 200);
+        request(Audience::Admin, "/shared", 200);
+        request(Audience::Admin, "/shared", 500);
+        request(Audience::Admin, "/broken", 500);
+        monitor.sample(&[]);
+
+        let report = monitor.report(InstanceRole::App, vec![], vec![]);
+        assert_eq!(report.routes[0].requests, 3);
+        let [frontend, admin] = report.sides.as_slice() else {
+            panic!("{:?}", report.sides);
+        };
+        assert_eq!(frontend.recent.traffic.requests, 1);
+        assert_eq!(frontend.failing_since, None);
+        assert_eq!(admin.recent.traffic.errors_5xx, 2);
+        assert_eq!(admin.routes.len(), 2);
+        assert_eq!(admin.failing_since, Some(report.history[0].at));
+
+        let minute = monitor.take_minute("app", OffsetDateTime::now_utc(), &[pool(3, 10)]);
+        let seen: Vec<(&str, u64, u64)> = minute
+            .iter()
+            .map(|record| {
+                let PeriodTotals {
+                    requests,
+                    pool_in_use_max,
+                    ..
+                } = record.totals;
+                (record.instance.as_str(), requests, pool_in_use_max)
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [("app", 4, 3), ("app/frontend", 1, 0), ("app/admin", 3, 0)]
+        );
+    }
+
+    /// 隔了 5 分钟以上的那次是另一回事。
+    #[test]
+    fn an_incident_starts_after_a_quiet_spell() {
+        let moment = |seconds_ago: i64, errors_5xx| {
+            let total = RouteAccumulator {
+                errors_5xx,
+                ..Default::default()
+            };
+            (
+                OffsetDateTime::UNIX_EPOCH - TimeDuration::seconds(seconds_ago),
+                total,
+            )
+        };
+        let moments =
+            [(1000, 1), (600, 1), (450, 0), (300, 2), (0, 1)].map(|(ago, n)| moment(ago, n));
+        let failing = |total: &RouteAccumulator| total.errors_5xx > 0;
+        assert_eq!(since_when(&moments, failing), Some(moments[1].0));
+        assert_eq!(since_when(&moments[2..3], failing), None);
+    }
+
+    /// 两次采样之间的高峰要留下来,而且只算进那一格。
+    #[test]
+    fn concurrency_peaks_between_samples_are_kept() {
+        let monitor = Monitor::new();
+        let first = monitor.request_started();
+        drop([monitor.request_started(), monitor.request_started()]);
+        monitor.sample(&[]);
+        drop(first);
+        monitor.sample(&[]);
+        monitor.sample(&[]);
+        let report = monitor.report(InstanceRole::Combined, vec![], vec![]);
+        let peaks: Vec<i64> = report.history.iter().map(|point| point.in_flight).collect();
+        assert_eq!(peaks, [3, 1, 0]);
+        let minute = take_minute(&monitor, "app", OffsetDateTime::now_utc(), &[]);
+        assert_eq!(minute.totals.in_flight_max, 3);
+    }
+
     /// 让 `mutex` 中毒:另起一个线程持锁时 panic。
     fn poison<T: Send>(mutex: &Mutex<T>) {
         thread::scope(|scope| {
@@ -1149,6 +1557,7 @@ mod tests {
     fn requests(monitor: &Monitor, count: usize) {
         for _ in 0..count {
             monitor.record_request(RequestOutcome {
+                audience: Audience::Frontend,
                 method: "GET",
                 route: "/a",
                 status: 200,
@@ -1197,12 +1606,14 @@ mod tests {
         let bucket = OffsetDateTime::now_utc();
         requests(&monitor, 10);
         assert_eq!(
-            monitor.take_minute("combined", bucket, &[]).totals.requests,
+            take_minute(&monitor, "combined", bucket, &[])
+                .totals
+                .requests,
             10
         );
         requests(&monitor, 3);
         poison(&monitor.minute);
-        let spiked = monitor.take_minute("combined", bucket, &[]);
+        let spiked = take_minute(&monitor, "combined", bucket, &[]);
         assert_eq!(
             spiked.totals.requests, 0,
             "丢掉这一段,而不是把累计 13 条写成一分钟的量"
@@ -1211,7 +1622,9 @@ mod tests {
 
         requests(&monitor, 2);
         assert_eq!(
-            monitor.take_minute("combined", bucket, &[]).totals.requests,
+            take_minute(&monitor, "combined", bucket, &[])
+                .totals
+                .requests,
             2
         );
     }
@@ -1225,7 +1638,9 @@ mod tests {
         requests(&monitor, 5);
         monitor.sample(&[]);
         assert_eq!(
-            monitor.take_minute("combined", bucket, &[]).totals.requests,
+            take_minute(&monitor, "combined", bucket, &[])
+                .totals
+                .requests,
             5
         );
         requests(&monitor, 3);
@@ -1246,7 +1661,7 @@ mod tests {
 
         monitor.sample(&[]);
         requests(&monitor, 1);
-        let minute = monitor.take_minute("combined", bucket, &[]);
+        let minute = take_minute(&monitor, "combined", bucket, &[]);
         assert_eq!(minute.totals.requests, 2, "这一分钟只含新一代的增量");
         assert_eq!(
             monitor
@@ -1274,7 +1689,9 @@ mod tests {
         monitor.sample(&[]);
         let bucket = OffsetDateTime::now_utc();
         assert_eq!(
-            monitor.take_minute("combined", bucket, &[]).totals.requests,
+            take_minute(&monitor, "combined", bucket, &[])
+                .totals
+                .requests,
             1
         );
 

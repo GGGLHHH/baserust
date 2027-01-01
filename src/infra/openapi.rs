@@ -396,6 +396,7 @@ mod tests {
             "health",
             "readyz",
             "report_client_errors", // 前端错误上报:登录页也要能报,靠限流 + 截断设防
+            "report_page_timing",   // 页面打开时间:同上
             "admin_login",          // 验密后 handler 自查 admin:login,非表驱动
         ];
         let spec = serde_json::to_value(router::api_spec()).unwrap();

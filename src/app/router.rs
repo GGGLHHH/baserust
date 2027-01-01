@@ -31,7 +31,9 @@ use utoipa::OpenApi;
 use utoipa::openapi::OpenApi as OpenApiSpec;
 use utoipa_axum::router::OpenApiRouter;
 
-use crate::app::{AppState, account_platform_roles, client_errors, hidden_accounts, monitoring};
+use crate::app::{
+    AppState, account_platform_roles, client_errors, hidden_accounts, monitoring, page_timings,
+};
 use crate::features::{auth, auth_audit, content, profile, tenants, users, widget};
 use crate::health;
 use crate::infra::client_context::{self, TrustedHops};
@@ -87,7 +89,9 @@ pub fn build_router(state: AppState, config: &Config, mount: Mount) -> Router {
     let mut admin = OpenApiRouter::new();
     let mut admin_open = OpenApiRouter::new(); // admin 组闸外(admin_login)
     if needs_app {
-        public = public.merge(client_errors::public_router());
+        public = public
+            .merge(client_errors::public_router())
+            .merge(page_timings::public_router());
         frontend = frontend
             .merge(widget::router())
             .merge(content::router())
@@ -274,6 +278,7 @@ pub fn api_spec() -> OpenApiSpec {
                     "/public",
                     OpenApiRouter::new()
                         .merge(client_errors::public_router())
+                        .merge(page_timings::public_router())
                         .merge(auth::public_router()),
                 )
                 .nest(

@@ -82,6 +82,14 @@ jobs:
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@just
+      # 服务容器没法带启动参数,而 pg_stat_statements 只能在启动时加载:写进配置再重启一次(compose 里的 pg 直接带着)。
+      - name: Load pg_stat_statements
+        run: |
+          psql -h localhost -U baserust -d baserust -c "alter system set shared_preload_libraries = 'pg_stat_statements'"
+          docker restart ${{ job.services.postgres.id }}
+          timeout 60 bash -c 'until pg_isready -q -h localhost -U baserust; do sleep 1; done'
+        env:
+          PGPASSWORD: baserust
       # 和生产同一份建库脚本(role / schema / search_path,再拆 owner / 运行时 / system 账号)。
       - name: Create roles and schemas
         run: |

@@ -22,7 +22,7 @@ use tracing_subscriber::layer::Context;
 use tracing_subscriber::registry::LookupSpan;
 
 use super::lock_or_reset;
-use super::monitor::RequestOutcome;
+use super::monitor::{CLIENT_CLOSED_REQUEST, RequestOutcome};
 use super::store::{LogEntry, LogOrigin, Severity, classify_service};
 
 /// 队列容量:写库跟不上时最多积这么多条,再多就丢。
@@ -307,6 +307,7 @@ pub fn record_access(request_id: Option<String>, outcome: RequestOutcome<'_>) {
     let RequestOutcome {
         method,
         route,
+        audience,
         status,
         elapsed,
     } = outcome;
@@ -319,6 +320,11 @@ pub fn record_access(request_id: Option<String>, outcome: RequestOutcome<'_>) {
         (
             Severity::Error,
             format!("请求失败:{method} {route} 返回 {status}"),
+        )
+    } else if status == CLIENT_CLOSED_REQUEST {
+        (
+            Severity::Warn,
+            format!("请求没等到结果:{method} {route} 等了 {duration_ms:.0} ms 后断开"),
         )
     } else {
         (
@@ -344,12 +350,13 @@ pub fn record_access(request_id: Option<String>, outcome: RequestOutcome<'_>) {
         route: Some(route.to_owned()),
         status: Some(status),
         duration_ms: Some(duration_ms),
-        attributes: Map::new(),
+        attributes: Map::from_iter([("audience".to_owned(), audience.as_str().into())]),
     });
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::active_users::Audience;
     use super::*;
 
     #[test]
@@ -358,6 +365,7 @@ mod tests {
         record_access(
             None,
             RequestOutcome {
+                audience: Audience::Frontend,
                 method: "GET",
                 route: "/ok",
                 status: 200,
@@ -367,6 +375,7 @@ mod tests {
         record_access(
             Some("r1".into()),
             RequestOutcome {
+                audience: Audience::Frontend,
                 method: "GET",
                 route: "/boom",
                 status: 503,
@@ -376,10 +385,21 @@ mod tests {
         record_access(
             None,
             RequestOutcome {
+                audience: Audience::Frontend,
                 method: "POST",
                 route: "/slow",
                 status: 200,
                 elapsed: Duration::from_millis(1500),
+            },
+        );
+        record_access(
+            None,
+            RequestOutcome {
+                audience: Audience::Admin,
+                method: "GET",
+                route: "/stuck",
+                status: CLIENT_CLOSED_REQUEST,
+                elapsed: Duration::from_millis(2300),
             },
         );
         let failed = receiver.try_recv().unwrap();
@@ -391,6 +411,11 @@ mod tests {
         assert_eq!(
             (slow.severity, slow.route.as_deref()),
             (Severity::Warn, Some("/slow"))
+        );
+        let abandoned = receiver.try_recv().unwrap();
+        assert_eq!(
+            abandoned.body,
+            "请求没等到结果:GET /stuck 等了 2300 ms 后断开"
         );
         assert!(receiver.try_recv().is_err(), "正常请求不记");
     }

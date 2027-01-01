@@ -13,10 +13,12 @@ use axum::http::header::{AUTHORIZATION, COOKIE};
 use axum::middleware::Next;
 use axum::response::Response;
 use axum_extra::extract::cookie::Cookie;
+use time::OffsetDateTime;
 
 use super::auth_surface::AuthSurface;
 use crate::app::app_state::AppState;
 use crate::infra::authorization::TokenScope;
+use crate::infra::monitor::active_users::Audience;
 
 /// 鉴权:**httponly cookie 优先,`Authorization: Bearer` 兜底**。cookie 读请求所属那一边的
 /// (前台 / 后台各一对,见 [`AuthSurface`]),不回落到另一边的。
@@ -26,6 +28,8 @@ pub async fn authenticate(
     next: Next,
 ) -> Response {
     let surface = AuthSurface::from_request(request.extensions(), request.uri(), request.headers());
+    let audience = Audience::from(surface);
+    request.extensions_mut().insert(audience);
     let cookie = cookie_named(request.headers(), surface.access_cookie());
     let token = cookie
         .as_ref()
@@ -36,6 +40,11 @@ pub async fn authenticate(
     // 建 span 时从这里塞的 `AuthUser` 读出来(见 app::router)。
     let verified = token.and_then(|token| state.token_verifier.verify_with_scope(token).ok());
     if let Some(verified) = verified {
+        state.monitoring.active_users().record(
+            audience,
+            verified.user.id,
+            OffsetDateTime::now_utc(),
+        );
         request.extensions_mut().insert(verified.user);
         request.extensions_mut().insert(TokenScope(verified.scope));
         if let Some(tenant) = verified.tenant {

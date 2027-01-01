@@ -12,10 +12,16 @@
 //! 全项目的**锁中毒策略**(状态可丢弃 → 丢弃中毒状态、换新、清标记;绝不读中毒数据、不 panic)
 //! 写在 [`lock_or_reset()`] 上;保护可丢弃状态的 `Mutex` 都经它取锁。
 
+pub mod active_users;
+pub mod assessment;
+pub mod database_report;
 mod db_timing_layer;
+pub mod gauge;
 pub mod histogram;
+pub mod host_report;
 mod lock_or_reset;
 pub mod logs;
+pub mod marker;
 #[expect(
     clippy::module_inception,
     reason = "指南要求叶子模块按主要条目 `Monitor` 命名,而非叶子模块 `monitor` 只放声明与 re-export"

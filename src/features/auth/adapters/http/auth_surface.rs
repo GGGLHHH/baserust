@@ -21,6 +21,8 @@ use axum::http::header::REFERER;
 use axum::http::request::Parts;
 use axum::http::{Extensions, HeaderMap, Uri};
 
+use crate::infra::monitor::active_users::Audience;
+
 /// 前端声明所在页面属于哪一边的请求头。
 pub const SURFACE_HEADER: &str = "x-auth-surface";
 
@@ -86,6 +88,15 @@ impl AuthSurface {
 /// `x-auth-surface` 的取值不认识。
 #[derive(Debug)]
 pub struct UnknownAuthSurface;
+
+impl From<AuthSurface> for Audience {
+    fn from(surface: AuthSurface) -> Self {
+        match surface {
+            AuthSurface::Frontend => Audience::Frontend,
+            AuthSurface::Admin => Audience::Admin,
+        }
+    }
+}
 
 impl FromStr for AuthSurface {
     type Err = UnknownAuthSurface;

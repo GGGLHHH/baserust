@@ -184,9 +184,17 @@ fn spawn_background_tasks(
     });
     // 监控历史与日志:每分钟落盘、日志批量写入、保留期清理(存储是 ops 库,没配就是内存)。
     let setup = monitoring_setup.clone();
+    let flusher_probes = probes.clone();
     supervisor.spawn("monitoring_minute_flusher", move |shutdown| {
-        monitoring::run_minute_flusher(setup.clone(), probes.clone(), shutdown)
+        monitoring::run_minute_flusher(setup.clone(), flusher_probes.clone(), shutdown)
     });
+    // 服务器报告、数据库状况(只在提供监控页的进程里)。
+    if let Some(watch) = monitoring_setup.watch() {
+        let store = monitoring_setup.shared_store();
+        supervisor.spawn("monitoring_watch", move |shutdown| {
+            watch.clone().run(store.clone(), probes.clone(), shutdown)
+        });
+    }
     let setup = monitoring_setup.clone();
     supervisor.spawn("monitoring_log_writer", move |shutdown| {
         monitoring::run_log_writer(setup.clone(), shutdown)

@@ -12,6 +12,8 @@ use time::OffsetDateTime;
 use tokio::sync::watch;
 use tokio::time as tokio_time;
 
+use crate::infra::telemetry;
+
 /// 发件箱的行发布后留多久:和 JetStream 流的保留期一致,排查「事件发没发」时两边对得上。
 const OUTBOX_KEEP: time::Duration = time::Duration::days(7);
 /// 会话失效(撤销 / 过期)后留多久。
@@ -111,10 +113,12 @@ impl TableRetention {
     pub async fn run(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) {
         loop {
             match self.purge(OffsetDateTime::now_utc(), &shutdown).await {
-                Ok(deleted) if deleted > 0 => {
-                    tracing::info!(table = ?self.table, deleted, "保留期清理:删除过期行");
+                Ok(deleted) => {
+                    telemetry::task_ran("table_retention", Some(deleted));
+                    if deleted > 0 {
+                        tracing::info!(table = ?self.table, deleted, "保留期清理:删除过期行");
+                    }
                 }
-                Ok(_) => {}
                 Err(error) => {
                     tracing::warn!(table = ?self.table, %error, "保留期清理失败,下轮重试");
                 }

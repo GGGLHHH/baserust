@@ -3,11 +3,14 @@
 
 use std::time::{Duration, Instant};
 
-use async_nats::Client;
 use async_nats::connection::State as ConnectionState;
+use async_nats::{Client, jetstream};
 use futures_util::future;
+use reqwest::Client as HttpClient;
+use serde::Serialize;
 use sqlx::PgPool;
 use tokio::time;
+use utoipa::ToSchema;
 
 use crate::infra::monitor::report::PoolStatus;
 use crate::infra::redis_client::RedisClient;
@@ -47,6 +50,34 @@ pub struct Probes {
     pools: Vec<ProbePool>,
     nats: Option<Client>,
     redis: Option<RedisClient>,
+    object_storage: Option<ObjectStorageProbe>,
+}
+
+/// 对象存储(MinIO)的存活检查。
+#[derive(Clone)]
+struct ObjectStorageProbe {
+    client: HttpClient,
+    url: String,
+}
+
+/// Redis 用了多少。
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
+pub struct RedisUsage {
+    pub memory_bytes: u64,
+    /// 空 = 不限。
+    pub memory_limit_bytes: Option<u64>,
+    /// 查缓存时查到了的比例(0~1),从 Redis 启动累计。还没有人查过时为空。
+    pub hit_ratio: Option<f64>,
+    /// 内存满了被挤掉的键数,从 Redis 启动累计。
+    pub evicted_keys: u64,
+}
+
+/// NATS(JetStream)用了多少。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct NatsUsage {
+    pub storage_bytes: u64,
+    pub streams: u64,
+    pub consumers: u64,
 }
 
 /// 单项检查超时:依赖慢到这个程度,对放流量来说就等于挂了。
@@ -55,7 +86,42 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 impl Probes {
     #[must_use]
     pub fn new(pools: Vec<ProbePool>, nats: Option<Client>, redis: Option<RedisClient>) -> Self {
-        Self { pools, nats, redis }
+        Self {
+            pools,
+            nats,
+            redis,
+            object_storage: None,
+        }
+    }
+
+    /// 加上对象存储的检查。`endpoint` = S3 接口的地址。
+    #[must_use]
+    pub fn with_object_storage(mut self, endpoint: &str) -> Self {
+        self.object_storage = Some(ObjectStorageProbe {
+            client: HttpClient::new(),
+            url: format!("{}/minio/health/live", endpoint.trim_end_matches('/')),
+        });
+        self
+    }
+
+    /// Redis 的占用。没配、连不上都是空。
+    pub async fn redis_usage(&self) -> Option<RedisUsage> {
+        let info: String = self.redis.as_ref()?.query(&redis::cmd("INFO")).await.ok()?;
+        Some(redis_usage(&info))
+    }
+
+    /// NATS 的占用。没配、连不上都是空。
+    pub async fn nats_usage(&self) -> Option<NatsUsage> {
+        let context = jetstream::new(self.nats.clone()?);
+        let account = time::timeout(PROBE_TIMEOUT, context.query_account())
+            .await
+            .ok()?
+            .ok()?;
+        Some(NatsUsage {
+            storage_bytes: account.storage,
+            streams: account.streams as u64,
+            consumers: account.consumers as u64,
+        })
     }
 
     /// 检查全部依赖:每个连接池 `select 1`(并发)、NATS 连接状态、Redis `PING`。每项最多 2s。
@@ -103,6 +169,26 @@ impl Probes {
                 error,
             });
         }
+        if let Some(probe) = &self.object_storage {
+            let started = Instant::now();
+            let sent = probe.client.get(&probe.url).timeout(PROBE_TIMEOUT).send();
+            // 只看它答不答:别家的 S3 没有这个地址,答 403 / 404 也是活着。
+            let error = match sent.await {
+                Ok(response) if response.status().is_server_error() => {
+                    Some(format!("返回 HTTP {}", response.status().as_u16()))
+                }
+                Ok(_) => None,
+                Err(error) if error.is_timeout() => Some("超时".to_owned()),
+                Err(_) => Some("连接失败".to_owned()),
+            };
+            out.push(ProbeResult {
+                name: "object_storage".to_owned(),
+                ok: error.is_none(),
+                necessity: Necessity::Optional,
+                latency_ms: started.elapsed().as_millis() as u64,
+                error,
+            });
+        }
         out
     }
 
@@ -138,5 +224,47 @@ impl Probes {
             metrics::gauge!(DB_POOL_MAX, "pool" => name)
                 .set(pool.options().get_max_connections() as f64);
         }
+    }
+}
+
+/// 解析 Redis 的 `INFO`(一行一个 `名字:值`)。
+fn redis_usage(info: &str) -> RedisUsage {
+    let number = |wanted: &str| -> u64 {
+        info.lines()
+            .filter_map(|line| line.trim_end().split_once(':'))
+            .find(|(name, _)| *name == wanted)
+            .and_then(|(_, value)| value.parse().ok())
+            .unwrap_or_default()
+    };
+    let hits = number("keyspace_hits");
+    let lookups = hits + number("keyspace_misses");
+    let limit = number("maxmemory");
+    RedisUsage {
+        memory_bytes: number("used_memory"),
+        memory_limit_bytes: (limit > 0).then_some(limit),
+        hit_ratio: (lookups > 0).then(|| hits as f64 / lookups as f64),
+        evicted_keys: number("evicted_keys"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_redis_info() {
+        let info = "# Memory\r\nused_memory:2048\r\nused_memory_human:2.00K\r\nmaxmemory:4096\r\n\
+                    # Stats\r\nkeyspace_hits:93\r\nkeyspace_misses:7\r\nevicted_keys:5\r\n";
+        assert_eq!(
+            redis_usage(info),
+            RedisUsage {
+                memory_bytes: 2048,
+                memory_limit_bytes: Some(4096),
+                hit_ratio: Some(0.93),
+                evicted_keys: 5
+            }
+        );
+        let fresh = redis_usage("maxmemory:0\r\n");
+        assert_eq!((fresh.memory_limit_bytes, fresh.hit_ratio), (None, None));
     }
 }
